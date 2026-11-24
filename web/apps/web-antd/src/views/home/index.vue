@@ -13,7 +13,12 @@ import { requestClient } from '#/api/request';
 interface ModelMarketStat {
   calls: number;
   client_count: number;
+  direct_calls: number;
+  direct_count: number;
+  direct_tokens: number;
   model: string;
+  personal_calls: number;
+  personal_tokens: number;
   total_tokens: number;
   user_count: number;
 }
@@ -46,8 +51,26 @@ interface HomepageStats {
   contributor_rank: ContributorRankEntry[];
 }
 
+interface DirectSupplySummary {
+  cached: [number, number];
+  count: number;
+  healthy: number;
+  input: [number, number];
+  output: [number, number];
+  priced: number;
+}
+
+interface ClientModelEntry {
+  client?: {
+    status?: string;
+    user?: { id?: string };
+  };
+  model?: unknown;
+}
+
 interface MarketplaceModel {
-  client_models?: unknown[];
+  client_models?: ClientModelEntry[];
+  direct?: DirectSupplySummary;
   name: string;
   quantization?: string;
   size: string;
@@ -106,9 +129,11 @@ function getModelStat(name: string) {
   return homepage.value?.stats.model_stats.find((m) => m.model === name);
 }
 
+// 数字缩写：>= 10亿 用 B，>= 100万 用 M，>= 1000 用 K
 function formatNumber(n = 0) {
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(0)}K`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return String(n);
 }
 
@@ -118,9 +143,25 @@ function formatCurrency(n = 0) {
 }
 
 function formatCompact(n = 0) {
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return String(n);
+}
+
+// 直连供给：已注册的直连后端数量
+function directBackendCount(model: MarketplaceModel) {
+  return model.direct?.count ?? getModelStat(model.name)?.direct_count ?? 0;
+}
+
+// 个人供给：贡献该模型的去重用户数（贡献者）
+function personalContributorCount(model: MarketplaceModel) {
+  const contributors = new Set<string>();
+  for (const cm of model.client_models ?? []) {
+    const id = cm?.client?.user?.id;
+    if (id) contributors.add(id);
+  }
+  return contributors.size;
 }
 
 // ---- data loading ----
@@ -970,6 +1011,48 @@ watch(currentLang, () => {
                 <span class="label">{{ $t('page.home.metricClients') }}</span>
               </div>
             </div>
+            <div class="supply-split">
+              <div class="supply-item direct">
+                <span class="supply-label">
+                  <span class="supply-dot"></span>
+                  {{ $t('page.home.directBackend') }}
+                  <span class="supply-count" :title="$t('page.home.directBackends')">
+                    {{ directBackendCount(model) }}
+                  </span>
+                </span>
+                <span class="supply-values">
+                  <span class="sv">
+                    {{ formatNumber(getModelStat(model.name)?.direct_tokens) }}
+                    <span class="sv-unit">{{ $t('page.home.metricTokens') }}</span>
+                  </span>
+                  <span class="sv-sep">/</span>
+                  <span class="sv">
+                    {{ formatNumber(getModelStat(model.name)?.direct_calls) }}
+                    <span class="sv-unit">{{ $t('page.home.metricCalls') }}</span>
+                  </span>
+                </span>
+              </div>
+              <div class="supply-item personal">
+                <span class="supply-label">
+                  <span class="supply-dot"></span>
+                  {{ $t('page.home.personalBackend') }}
+                  <span class="supply-count" :title="$t('page.home.contributors')">
+                    {{ personalContributorCount(model) }}
+                  </span>
+                </span>
+                <span class="supply-values">
+                  <span class="sv">
+                    {{ formatNumber(getModelStat(model.name)?.personal_tokens) }}
+                    <span class="sv-unit">{{ $t('page.home.metricTokens') }}</span>
+                  </span>
+                  <span class="sv-sep">/</span>
+                  <span class="sv">
+                    {{ formatNumber(getModelStat(model.name)?.personal_calls) }}
+                    <span class="sv-unit">{{ $t('page.home.metricCalls') }}</span>
+                  </span>
+                </span>
+              </div>
+            </div>
             <div class="status"><span class="dot"></span> {{ $t('page.home.online') }}</div>
           </div>
         </div>
@@ -1257,6 +1340,21 @@ watch(currentLang, () => {
 .model-card .metric .icon { font-size: 0.7rem; display: block; opacity: 0.6; }
 .model-card .metric .value { font-weight: 700; font-size: 0.9rem; display: block; color: var(--text); }
 .model-card .metric .label { font-size: 0.55rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; display: block; }
+.model-card .supply-split { display: flex; flex-direction: column; gap: 4px; margin: 0 0 10px; }
+.model-card .supply-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 8px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); }
+.model-card .supply-item .supply-label { display: flex; align-items: center; gap: 5px; font-size: 0.6rem; color: var(--text-sec); text-transform: uppercase; letter-spacing: 0.03em; }
+.model-card .supply-item .supply-dot { width: 5px; height: 5px; border-radius: 50%; display: inline-block; }
+.model-card .supply-item.direct .supply-dot { background: var(--cyan); }
+.model-card .supply-item.personal .supply-dot { background: var(--purple); }
+.model-card .supply-item .supply-count { font-size: 0.55rem; font-weight: 700; line-height: 1.4; padding: 0 6px; border-radius: 100px; background: rgba(255, 255, 255, 0.06); color: var(--text-sec); letter-spacing: 0; }
+.model-card .supply-item.direct .supply-count { color: var(--cyan); background: rgba(34, 211, 238, 0.1); }
+.model-card .supply-item.personal .supply-count { color: var(--purple); background: rgba(139, 92, 246, 0.12); }
+.model-card .supply-item .supply-values { display: flex; align-items: baseline; gap: 3px; font-size: 0.72rem; font-weight: 700; }
+.model-card .supply-item .sv { display: inline-flex; align-items: baseline; gap: 2px; }
+.model-card .supply-item .sv-unit { font-size: 0.5rem; font-weight: 500; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.03em; }
+.model-card .supply-item.direct .supply-values { color: var(--cyan); }
+.model-card .supply-item.personal .supply-values { color: var(--purple); }
+.model-card .supply-item .sv-sep { color: var(--text-muted); font-weight: 400; }
 .model-card .status { display: flex; align-items: center; gap: 6px; font-size: 0.7rem; color: var(--green); margin-top: 2px; }
 .model-card .status .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--green); display: inline-block; }
 

@@ -31,6 +31,16 @@ func TestUsageSupplySeparation(t *testing.T) {
 	if market[0].DirectCount != 1 {
 		t.Fatalf("direct count = %d, want 1", market[0].DirectCount)
 	}
+	// 供给来源拆分：direct 1 次 / personal 1 次，空 client_id 不计入任何一方
+	if market[0].DirectCalls != 1 || market[0].DirectTokens != 12 {
+		t.Fatalf("direct split = %d calls / %d tokens, want 1 / 12", market[0].DirectCalls, market[0].DirectTokens)
+	}
+	if market[0].PersonalCalls != 1 || market[0].PersonalTokens != 12 {
+		t.Fatalf("personal split = %d calls / %d tokens, want 1 / 12", market[0].PersonalCalls, market[0].PersonalTokens)
+	}
+	if market[0].DirectCalls+market[0].PersonalCalls != 2 {
+		t.Fatalf("split calls must exclude empty client_id: direct=%d personal=%d", market[0].DirectCalls, market[0].PersonalCalls)
+	}
 	for _, getStats := range []func() (map[string]float64, error){
 		func() (map[string]float64, error) { return usageDB.GetUsageTotalStatsByUserID("consumer") },
 		func() (map[string]float64, error) { return usageDB.GetUsageStatsByUserID("consumer", start, end) },
