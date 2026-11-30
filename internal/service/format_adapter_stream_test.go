@@ -1,0 +1,632 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	configs "star-fire/config"
+	"star-fire/internal/models"
+	"star-fire/internal/service/format"
+	"star-fire/pkg/public"
+
+	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
+)
+
+func newStreamRouteServer(t *testing.T) *models.Server {
+	t.Helper()
+	// NewServer initializes the private routing and response-connection registries.
+	// Keep its database in one SQLite connection and start no optional background jobs.
+	old := configs.Config
+	configs.Config = configs.Configuration{
+		DBDriver: "sqlite", DBPath: ":memory:", DBMaxOpenConns: 1, DBMaxIdleConns: 1,
+		LBA: "round-robin", RoutingDefault: RoutingStability,
+	}
+	t.Cleanup(func() { configs.Config = old })
+	// The SQLite constructor creates ./data even for :memory:.
+	if err := os.Mkdir("data", 0755); err == nil {
+		t.Cleanup(func() { _ = os.Remove("data") })
+	} else if !os.IsExist(err) {
+		t.Fatal(err)
+	}
+	server := models.NewServer()
+	db, err := server.DB.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	configs.Config.DirectBackendsEnabled = true
+	return server
+}
+
+func serveStreamRequest(ctx context.Context, server *models.Server, model, userID string, w http.ResponseWriter) {
+	router := gin.New()
+	router.POST("/v1/responses", func(c *gin.Context) {
+		c.Set("user_id", userID)
+		HandleMultiFormatChatRequest(c, server, public.FormatResponses)
+	})
+	body := fmt.Sprintf(`{"model":%q,"input":"weather?","stream":true}`, model)
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+}
+
+type streamReplay struct {
+	via, end            string
+	frames              []string
+	engine, failWriteOn string
+	success             bool
+}
+
+func TestResponsesMixedToolTransports(t *testing.T) {
+	server := newStreamRouteServer(t)
+	frames := mixedToolChatFrames()
+	noFinish := slices.Clone(frames)
+	noFinish[2] = strings.Replace(noFinish[2], `,"finish_reason":"tool_calls"`, "", 1)
+	noToolID := slices.Clone(frames)
+	noToolID[0] = strings.Replace(noToolID[0], `"id":"call_7",`, "", 1)
+	// Old Ollama nodes combine the last delta, finish and usage, then leave the socket open.
+	combined := append(slices.Clone(frames[:2]), `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"北京\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}`)
+	for i, tc := range []streamReplay{
+		{via: "http", end: "done", frames: frames, success: true},
+		{via: "http", end: "eof", frames: frames, success: true},
+		{via: "ws", end: "done", frames: frames, success: true},
+		{via: "ws", end: "close", frames: frames, success: true},
+		{via: "ws", end: "done-without-finish", frames: noFinish, success: true},
+		{via: "ws", end: "done-missing-tool-id", frames: noToolID},
+		{via: "ws", end: "close-without-finish", frames: noFinish},
+		{via: "http", end: "truncated-after-finish", frames: frames},
+		{via: "ws", end: "disconnect-after-finish", frames: frames},
+		{via: "ws", end: "model-error", frames: combined, engine: "vllm"},
+		{via: "ws", end: "legacy-ollama", frames: combined, engine: "ollama", success: true},
+		{via: "http", end: "done", frames: frames, failWriteOn: "response.output_text.delta"},
+		{via: "ws", end: "done", frames: frames, failWriteOn: "response.completed"},
+		{via: "ws", end: "close-without-finish", frames: noFinish, failWriteOn: "response.failed"},
+	} {
+		name := tc.via + "/" + tc.end
+		if tc.failWriteOn != "" {
+			name += "/write-fails-on-" + tc.failWriteOn
+		}
+		t.Run(name, func(t *testing.T) {
+			userID := fmt.Sprintf("u%d", i+1)
+			seedStreamTestUser(t, server.DB, userID)
+			model := &public.Model{Name: fmt.Sprintf("stream-%d", i), UpstreamFormat: public.FormatOpenAI, Engine: tc.engine, IPPM: 2, OPPM: 6}
+			w := &streamTestWriter{ResponseRecorder: httptest.NewRecorder(), failOn: tc.failWriteOn}
+			var clientID string
+			if tc.via == "http" {
+				clientID = replayDirectStream(t, server, model, userID, tc, w)
+			} else {
+				clientID = replayNodeStream(t, server, model, userID, tc, w)
+			}
+			if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/event-stream" {
+				t.Fatalf("expected SSE, got HTTP %d, headers %v, body %s", w.Code, w.Header(), w.Body)
+			}
+			switch {
+			case tc.success:
+				assertMixedToolResponses(t, w.Body.String())
+			case tc.failWriteOn != "":
+				if !w.failed || w.writesAfterFailure != 0 {
+					t.Errorf("failed on %s = %t; writes after failure = %d", tc.failWriteOn, w.failed, w.writesAfterFailure)
+				}
+			default:
+				body := w.Body.String()
+				if strings.Contains(body, `"call_id":""`) || (tc.end == "done-missing-tool-id" && strings.Contains(body, `"type":"function_call"`)) {
+					t.Errorf("published a tool call without an upstream ID: %s", body)
+				}
+				if strings.Count(body, `"type":"response.failed"`) != 1 || strings.Contains(body, `"type":"response.completed"`) {
+					t.Errorf("expected only failed termination: %s", body)
+				}
+				const terminator = "data: [DONE]\n\n"
+				if strings.Count(body, terminator) != 1 || !strings.HasSuffix(body, terminator) {
+					t.Errorf("expected one [DONE] after failure: %s", body)
+				}
+			}
+			assertStreamBilling(t, server, userID, clientID, model.Name, tc.success)
+		})
+	}
+}
+
+func TestResponsesNodeReadTimeoutAfterPartialOutput(t *testing.T) {
+	server := newStreamRouteServer(t)
+	const userID, model, clientID = "timeout-user", "timeout-model", "timeout-node"
+	seedStreamTestUser(t, server.DB, userID)
+	gateway, node := streamSocketPair(t)
+
+	// Include finish and usage to verify that neither is enough to bill a timed-out stream.
+	deadline := time.Now().Add(5 * time.Second)
+	if err := node.SetWriteDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := node.WriteJSON(public.WSMessage{
+		Type:    public.MESSAGE_STREAM,
+		Content: json.RawMessage(`{"choices":[{"delta":{"content":"partial answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16}}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := gateway.SetReadDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	var first nodeResponseFrame
+	if err := gateway.ReadJSON(&first); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the node connected and the downstream request live. Only the next WS read times out.
+	if err := gateway.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", nil)
+	c.Set("user_id", userID)
+	handleMultiFormatResponse(c, server, "timeout-request", clientID, 2, 6, 0, model, first, gateway,
+		&format.ResponsesConverter{}, &format.OpenAIConverter{}, public.FormatOpenAI, "vllm")
+
+	body := w.Body.String()
+	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/event-stream" || !w.Flushed {
+		t.Fatalf("expected flushed SSE, got HTTP %d, headers %v, body %s", w.Code, w.Header(), body)
+	}
+	const failure = `"type":"response.failed"`
+	const done = "data: [DONE]\n\n"
+	beforeFailure, failedFrame, failed := strings.Cut(body, failure)
+	_, afterFailure, separated := strings.Cut(failedFrame, "\n\n")
+	if !failed || !strings.Contains(beforeFailure, `"type":"response.output_text.delta"`) || !strings.Contains(beforeFailure, `"delta":"partial answer"`) {
+		t.Errorf("expected partial text before the failure: %s", body)
+	}
+	if !separated || afterFailure != done || strings.Count(body, failure) != 1 || strings.Count(body, done) != 1 ||
+		strings.Contains(body, `"type":"response.completed"`) || strings.Contains(body, `"type":"response.incomplete"`) {
+		t.Errorf("expected only one failure followed by one [DONE]: %s", body)
+	}
+	assertReplayBilling(t, server, userID, clientID, model, nil)
+}
+
+type replayUsage struct {
+	Input  int `json:"input_tokens"`
+	Output int `json:"output_tokens"`
+	Total  int `json:"total_tokens"`
+}
+
+type wantReplayItem struct {
+	kind, callID, name, value string
+}
+
+type responsesReplaySample struct {
+	name, status, incompleteReason string
+	frames                         []string
+	items                          []wantReplayItem
+	usage                          replayUsage
+}
+
+func TestResponsesParallelAndLengthTransports(t *testing.T) {
+	server := newStreamRouteServer(t)
+	textSample := func(finish, status, reason string) responsesReplaySample {
+		return responsesReplaySample{
+			name: finish, status: status, incompleteReason: reason,
+			frames: []string{
+				`{"choices":[{"delta":{"content":"partial "}}]}`,
+				fmt.Sprintf(`{"choices":[{"delta":{"content":"answer"},"finish_reason":%q}]}`, finish),
+				`{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16}}`,
+			},
+			items: []wantReplayItem{{kind: "message", value: "partial answer"}},
+			usage: replayUsage{Input: 12, Output: 4, Total: 16},
+		}
+	}
+	for _, sample := range []responsesReplaySample{
+		{
+			name: "parallel-tools", status: "completed",
+			frames: []string{
+				`{"choices":[{"delta":{"content":"Checking "}}]}`,
+				`{"choices":[{"delta":{"content":"both.","tool_calls":[{"index":0,"id":"call_weather","function":{"name":"get_weather","arguments":"{\"city\":"}},{"index":1,"id":"call_clock","function":{"name":"get_time","arguments":"{\"zone\":"}}]}}]}`,
+				`{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"Etc/"}},{"index":0,"function":{"arguments":"\"Oslo\"}"}}]}}]}`,
+				`{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"UTC\"}"}}]},"finish_reason":"tool_calls"}]}`,
+				`{"choices":[],"usage":{"prompt_tokens":17,"completion_tokens":9,"total_tokens":26}}`,
+			},
+			items: []wantReplayItem{
+				{kind: "message", value: "Checking both."},
+				{kind: "function_call", callID: "call_weather", name: "get_weather", value: `{"city":"Oslo"}`},
+				{kind: "function_call", callID: "call_clock", name: "get_time", value: `{"zone":"Etc/UTC"}`},
+			},
+			usage: replayUsage{Input: 17, Output: 9, Total: 26},
+		},
+		textSample("length", "incomplete", "max_output_tokens"),
+		textSample("stop", "completed", ""),
+	} {
+		for _, via := range []string{"http", "ws"} {
+			t.Run(sample.name+"/"+via, func(t *testing.T) {
+				name := sample.name + "-" + via
+				userID := "user-" + name
+				seedStreamTestUser(t, server.DB, userID)
+				model := &public.Model{Name: name, UpstreamFormat: public.FormatOpenAI, IPPM: 2, OPPM: 6}
+				w := httptest.NewRecorder()
+				replay := replayDirectStream
+				if via == "ws" {
+					replay = replayNodeStream
+				}
+				clientID := replay(t, server, model, userID, streamReplay{frames: sample.frames, end: "done", success: true}, w)
+				t.Run("billing", func(t *testing.T) { assertReplayBilling(t, server, userID, clientID, name, &sample.usage) })
+				assertResponsesReplay(t, w, sample)
+			})
+		}
+	}
+}
+
+type replayItem struct {
+	ID, Type, Name, Arguments string
+	CallID                    string `json:"call_id"`
+	Content                   []struct{ Type, Text string }
+}
+
+func (want wantReplayItem) check(t *testing.T, event string, i int, item replayItem) {
+	t.Helper()
+	if item.Type != want.kind || item.CallID != want.callID || item.Name != want.name {
+		t.Errorf("%s output[%d] identity = (%q, %q, %q), want (%q, %q, %q)", event, i, item.Type, item.CallID, item.Name, want.kind, want.callID, want.name)
+	}
+	if event == "response.output_item.added" {
+		return
+	}
+	if want.kind == "message" {
+		if len(item.Content) != 1 || item.Content[0].Type != "output_text" || item.Content[0].Text != want.value {
+			t.Errorf("%s output[%d] content = %+v, want output_text %q", event, i, item.Content, want.value)
+		}
+	} else if item.Arguments != want.value {
+		t.Errorf("%s output[%d] %s arguments = %q, want %q", event, i, want.callID, item.Arguments, want.value)
+	}
+}
+
+func assertResponsesReplay(t *testing.T, w *httptest.ResponseRecorder, want responsesReplaySample) {
+	t.Helper()
+	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("expected SSE, got HTTP %d, headers %v, body %s", w.Code, w.Header(), w.Body)
+	}
+	var terminal, done bool
+	seenIDs := make(map[string]bool)
+	slots := make([]struct {
+		id, deltas string
+		closed     bool
+	}, len(want.items))
+	for _, line := range strings.Split(w.Body.String(), "\n") {
+		data, ok := strings.CutPrefix(line, "data:")
+		if !ok {
+			continue
+		}
+		data = strings.TrimSpace(data)
+		if done || (terminal && data != "[DONE]") {
+			t.Fatalf("unexpected data after stream termination: %s", data)
+		}
+		if data == "[DONE]" {
+			done = true
+			continue
+		}
+		var e struct {
+			Type, Delta string
+			ItemID      string `json:"item_id"`
+			OutputIndex *int   `json:"output_index"`
+			Item        replayItem
+			Response    struct {
+				Status            string
+				IncompleteDetails struct{ Reason string } `json:"incomplete_details"`
+				Usage             replayUsage
+				Output            []replayItem
+			}
+		}
+		if err := json.Unmarshal([]byte(data), &e); err != nil {
+			t.Fatalf("invalid SSE data %q: %v", data, err)
+		}
+		switch e.Type {
+		case "response.completed", "response.incomplete", "response.failed":
+			terminal = true
+			r := e.Response
+			if e.Type != "response."+want.status || r.Status != want.status || r.IncompleteDetails.Reason != want.incompleteReason {
+				t.Errorf("terminal event/status/reason = %s/%s/%q, want response.%s/%s/%q", e.Type, r.Status, r.IncompleteDetails.Reason, want.status, want.status, want.incompleteReason)
+			}
+			if r.Usage != want.usage {
+				t.Errorf("terminal usage = %+v, want %+v", r.Usage, want.usage)
+			}
+			if len(r.Output) != len(slots) {
+				t.Errorf("terminal output has %d items, want %d", len(r.Output), len(slots))
+			}
+			for i, slot := range slots {
+				if !slot.closed || slot.deltas != want.items[i].value {
+					t.Errorf("output[%d] closed=%t, deltas=%q, want closed with %q", i, slot.closed, slot.deltas, want.items[i].value)
+				}
+				if i < len(r.Output) {
+					if r.Output[i].ID != slot.id {
+						t.Errorf("terminal output[%d].id = %q, want %q", i, r.Output[i].ID, slot.id)
+					}
+					want.items[i].check(t, e.Type, i, r.Output[i])
+				}
+			}
+			continue
+		case "response.output_item.added", "response.output_item.done", "response.output_text.delta", "response.function_call_arguments.delta":
+		default:
+			continue
+		}
+		if e.OutputIndex == nil || *e.OutputIndex < 0 || *e.OutputIndex >= len(slots) {
+			t.Errorf("unexpected output_index: %s", data)
+			continue
+		}
+		i := *e.OutputIndex
+		slot := &slots[i]
+		switch e.Type {
+		case "response.output_item.added":
+			if want.items[i].kind == "function_call" && slots[0].deltas != want.items[0].value {
+				t.Errorf("%s started after text %q, want %q", e.Item.CallID, slots[0].deltas, want.items[0].value)
+			}
+			if e.Item.ID == "" || seenIDs[e.Item.ID] || slot.id != "" {
+				t.Errorf("empty or duplicate output item: %s", data)
+			}
+			slot.id = e.Item.ID
+			seenIDs[slot.id] = true
+			want.items[i].check(t, e.Type, i, e.Item)
+		case "response.output_item.done":
+			if slot.id == "" || e.Item.ID != slot.id || slot.closed {
+				t.Errorf("unexpected item completion: %s", data)
+			}
+			slot.closed = true
+			want.items[i].check(t, e.Type, i, e.Item)
+		default:
+			text := e.Type == "response.output_text.delta"
+			if slot.id == "" || e.ItemID != slot.id || slot.closed || text != (want.items[i].kind == "message") {
+				t.Errorf("misrouted delta: %s", data)
+			}
+			slot.deltas += e.Delta
+		}
+	}
+	if !terminal || !done {
+		t.Errorf("expected a terminal event followed by [DONE], got terminal=%t done=%t", terminal, done)
+	}
+}
+
+func replayDirectStream(t *testing.T, server *models.Server, model *public.Model, userID string, tc streamReplay, w http.ResponseWriter) string {
+	t.Helper()
+	body := chatSSE(tc.frames, tc.end == "done")
+	upstream := mockDirectBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if tc.end == "truncated-after-finish" {
+			// net/http reports unexpected EOF even though all four data frames arrived intact.
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)+1))
+		}
+		_, _ = io.WriteString(w, body)
+	})
+	backend := &models.DirectBackend{ID: model.Name, BaseURL: upstream.URL, Enabled: true, Format: public.FormatOpenAI, Models: []*public.Model{model}}
+	registerDirectBackend(t, server, backend)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	serveStreamRequest(ctx, server, model.Name, userID, w)
+	return "direct:" + backend.ID
+}
+
+func streamSocketPair(t *testing.T) (gateway, node *websocket.Conn) {
+	t.Helper()
+	accepted := make(chan *websocket.Conn, 1)
+	upgrader := websocket.Upgrader{}
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("websocket upgrade: %v", err)
+			return
+		}
+		accepted <- conn
+	}))
+	t.Cleanup(h.Close)
+	node, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(h.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway = <-accepted
+	t.Cleanup(func() { _ = node.Close(); _ = gateway.Close() })
+	return gateway, node
+}
+
+func replayNodeStream(t *testing.T, server *models.Server, model *public.Model, userID string, tc streamReplay, w http.ResponseWriter) string {
+	t.Helper()
+	control, nodeControl := streamSocketPair(t)
+	response, nodeResponse := streamSocketPair(t)
+	owner := seedStreamTestUser(t, server.DB, "owner-"+model.Name)
+	client := &models.Client{ID: "node-" + model.Name, User: owner, UserID: owner.ID, Models: []*public.Model{model}, Status: "online", ControlConn: control}
+	if err := server.ClientDB.SaveClient(client); err != nil {
+		t.Fatal(err)
+	}
+	server.RegisterModel(model, client)
+	t.Cleanup(func() { server.RemoveClient(model.Name, client.ID) })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	deadline, _ := ctx.Deadline()
+	_ = nodeControl.SetReadDeadline(deadline)
+	_ = nodeResponse.SetWriteDeadline(deadline)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		serveStreamRequest(ctx, server, model.Name, userID, w)
+	}()
+	defer func() {
+		cancel()
+		_ = response.Close()
+		<-done
+	}()
+
+	var req public.WSMessage
+	if err := nodeControl.ReadJSON(&req); err != nil || req.Type != public.MESSAGE || req.Format != public.FormatOpenAI || req.FingerPrint == "" {
+		t.Fatalf("invalid node request: %+v, err %v", req, err)
+	}
+	server.AddRespClient(req.FingerPrint, response)
+	server.NotifyRespClientReady(req.FingerPrint)
+	send := func(typ string, content any) {
+		t.Helper()
+		if err := nodeResponse.WriteJSON(public.WSMessage{Type: typ, Content: content, FingerPrint: req.FingerPrint}); err != nil {
+			t.Fatalf("send %s: %v", typ, err)
+		}
+	}
+	for _, frame := range tc.frames {
+		send(public.MESSAGE_STREAM, json.RawMessage(frame))
+	}
+	switch tc.end {
+	case "done", "done-without-finish", "done-missing-tool-id":
+		send(public.CLOSE, public.ChatStreamDone)
+	case "close", "close-without-finish":
+		send(public.CLOSE, nil)
+	case "disconnect-after-finish":
+		_ = nodeResponse.Close()
+	case "model-error":
+		send(public.MODEL_ERROR, "local upstream error")
+	case "legacy-ollama": // no CLOSE; old nodes wait for the gateway to close the socket
+	default:
+		t.Fatalf("unknown node termination %q", tc.end)
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatalf("handler did not terminate on %s", tc.end)
+	}
+	if _, ok := server.GetRespClient(req.FingerPrint); ok || client.GetActiveConnections() != 0 {
+		t.Error("node response connection still registered after the request")
+	}
+	if tc.success {
+		// Billing also notifies the node asynchronously. Wait before closing the control socket and DB.
+		var income public.WSMessage
+		if err := nodeControl.ReadJSON(&income); err != nil || income.Type != public.INCOME {
+			t.Errorf("expected node income update, got %+v, err %v", income, err)
+		}
+	}
+	return client.ID
+}
+
+type streamTestWriter struct {
+	*httptest.ResponseRecorder
+	failOn             string
+	failed             bool
+	writesAfterFailure int
+}
+
+func (w *streamTestWriter) Write(p []byte) (int, error) {
+	if w.failed {
+		w.writesAfterFailure++
+		return 0, io.ErrClosedPipe
+	}
+	if w.failOn != "" && strings.Contains(string(p), `"type":"`+w.failOn+`"`) {
+		w.failed = true
+		return 0, io.ErrClosedPipe
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func (w *streamTestWriter) WriteString(s string) (int, error) { return w.Write([]byte(s)) }
+
+func assertMixedToolResponses(t *testing.T, body string) {
+	t.Helper()
+	type item struct {
+		ID, Type, Name, Arguments string
+		CallID                    string `json:"call_id"`
+		Content                   []struct{ Text string }
+	}
+	var text, toolID string
+	var args []string
+	var added, completed, done int
+	for _, line := range strings.Split(body, "\n") {
+		data, ok := strings.CutPrefix(line, "data: ")
+		if !ok {
+			continue
+		}
+		if data == "[DONE]" {
+			done++
+			continue
+		}
+		if completed > 0 || done > 0 {
+			t.Fatalf("event after stream termination: %s", data)
+		}
+		var e struct {
+			Type, Delta string
+			Item        item
+			ItemID      string `json:"item_id"`
+			Index       int    `json:"output_index"`
+			Response    struct {
+				Status string
+				Output []item
+				Usage  struct {
+					Input  int `json:"input_tokens"`
+					Output int `json:"output_tokens"`
+					Total  int `json:"total_tokens"`
+				}
+			}
+		}
+		if err := json.Unmarshal([]byte(data), &e); err != nil {
+			t.Fatal(err)
+		}
+		switch e.Type {
+		case "response.failed":
+			t.Fatalf("unexpected failure: %s", data)
+		case "response.output_item.added":
+			added++
+			if e.Item.Type == "function_call" {
+				if toolID != "" || e.Item.ID == "" || e.Item.CallID != "call_7" || e.Item.Name != "get_weather" || e.Index != 1 {
+					t.Fatalf("wrong tool item: %s", data)
+				}
+				toolID = e.Item.ID
+			}
+		case "response.output_text.delta":
+			text += e.Delta
+		case "response.function_call_arguments.delta":
+			if toolID == "" || e.ItemID != toolID || e.Index != 1 {
+				t.Fatalf("wrong tool for argument delta: %s", data)
+			}
+			if e.Delta != "" {
+				args = append(args, e.Delta)
+			}
+		case "response.completed":
+			completed++
+			out, usage := e.Response.Output, e.Response.Usage
+			if len(out) != 2 || out[0].Type != "message" || len(out[0].Content) != 1 || out[0].Content[0].Text != "查一下天气" || out[1].Type != "function_call" || out[1].ID != toolID || out[1].CallID != "call_7" || out[1].Name != "get_weather" || out[1].Arguments != `{"city":"北京"}` {
+				t.Fatalf("wrong completed output: %s", data)
+			}
+			if e.Response.Status != "completed" || usage.Input != 10 || usage.Output != 3 || usage.Total != 13 {
+				t.Fatalf("wrong completed status or usage: %s", data)
+			}
+		}
+	}
+	if text != "查一下天气" || added != 2 || completed != 1 || done != 1 || !slices.Equal(args, []string{`{"city":`, `"北京"}`}) {
+		t.Fatalf("text=%q added=%d completed=%d done=%d argument deltas=%q", text, added, completed, done, args)
+	}
+}
+
+func assertStreamBilling(t *testing.T, server *models.Server, userID, clientID, model string, success bool) {
+	t.Helper()
+	var want *replayUsage
+	if success {
+		want = &replayUsage{Input: 10, Output: 3, Total: 13}
+	}
+	assertReplayBilling(t, server, userID, clientID, model, want)
+}
+
+func assertReplayBilling(t *testing.T, server *models.Server, userID, clientID, model string, want *replayUsage) {
+	t.Helper()
+	usages, count, err := server.TokenUsageDB.GetUserTokenUsagePaged(userID, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cost float64
+	if want != nil {
+		cost = float64(want.Input*2+want.Output*6) / 1e6
+		if count != 1 || len(usages) != 1 {
+			t.Fatalf("usage rows = %d, want exactly one", count)
+		}
+		u := usages[0]
+		if u.ClientID != clientID || u.Model != model || u.InputTokens != want.Input || u.OutputTokens != want.Output || u.TotalTokens != want.Total || math.Abs(u.Cost-cost) > 1e-12 {
+			t.Errorf("wrong usage record for %s/%s: %+v, want %+v costing %g", clientID, model, u, *want, cost)
+		}
+	} else if count != 0 {
+		t.Errorf("failed request recorded %d usage rows", count)
+	}
+	balance, spent, err := server.UserDB.GetBalance(userID)
+	if err != nil || math.Abs(balance-(1000-cost)) > 1e-10 || math.Abs(spent-cost) > 1e-12 {
+		t.Errorf("balance=%v spent=%v err=%v, want balance=%v spent=%v", balance, spent, err, 1000-cost, cost)
+	}
+}

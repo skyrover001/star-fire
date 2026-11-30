@@ -256,7 +256,11 @@ func (h *TokenUsageHandler) GetUserIncome(c *gin.Context) {
 
 	// 先找到该用户所有的 client
 	userClients, err := h.server.ClientDB.GetClientsByUserID(userIDStr)
-	if userClients == nil || len(userClients) == 0 {
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "query clients failed"})
+		return
+	}
+	if len(userClients) == 0 {
 		c.JSON(http.StatusOK, gin.H{
 			"total": 0,
 			"page":  1,
@@ -318,7 +322,11 @@ func (h *TokenUsageHandler) GetUserIncomeStats(c *gin.Context) {
 	}
 
 	userClients, err := h.server.ClientDB.GetClientsByUserID(userIDStr)
-	if userClients == nil || len(userClients) == 0 {
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "query clients failed"})
+		return
+	}
+	if len(userClients) == 0 {
 		c.JSON(http.StatusOK, gin.H{
 			"total_income":  0,
 			"total_calls":   0,
@@ -359,7 +367,11 @@ func (h *TokenUsageHandler) GetUserIncomeTrend(c *gin.Context) {
 	}
 
 	userClients, err := h.server.ClientDB.GetClientsByUserID(userIDStr)
-	if userClients == nil || len(userClients) == 0 {
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "query clients failed"})
+		return
+	}
+	if len(userClients) == 0 {
 		c.JSON(http.StatusOK, gin.H{
 			"total": 0,
 			"data":  []string{},
@@ -398,7 +410,11 @@ func (h *TokenUsageHandler) GetUserIncomeModels(c *gin.Context) {
 	}
 
 	userClients, err := h.server.ClientDB.GetClientsByUserID(userIDStr)
-	if userClients == nil || len(userClients) == 0 {
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "query clients failed"})
+		return
+	}
+	if len(userClients) == 0 {
 		c.JSON(http.StatusOK, gin.H{
 			"total": 0,
 			"data":  []string{},

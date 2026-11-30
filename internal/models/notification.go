@@ -1,6 +1,7 @@
 package models
 
 import (
+	"log"
 	"time"
 
 	"gorm.io/gorm"
@@ -23,7 +24,9 @@ type NotificationDB struct {
 }
 
 func NewNotificationDB(db *gorm.DB) *NotificationDB {
-	db.AutoMigrate(&Notification{})
+	if err := db.AutoMigrate(&Notification{}); err != nil {
+		log.Fatalf("迁移Notification表失败: %v", err)
+	}
 	return &NotificationDB{db: db}
 }
 

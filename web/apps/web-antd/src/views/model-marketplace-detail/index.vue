@@ -1,8 +1,8 @@
 <template>
-  <div class="w-full">
+  <div class="w-full min-w-0 overflow-x-hidden">
     <!-- 页面头部 -->
-    <div class="mb-6 flex items-center justify-between">
-      <div class="flex items-center space-x-4">
+    <div class="mb-6 flex items-center justify-between gap-4">
+      <div class="flex min-w-0 flex-1 items-center space-x-4">
         <button
           @click="goBack"
           class="flex items-center space-x-2 px-4 py-2 text-sm font-medium text-[var(--text-primary)] bg-[var(--hover-bg)] rounded-lg hover:bg-[var(--border-color)] transition-colors"
@@ -12,8 +12,8 @@
           </svg>
           <span>{{ $t('business.marketplace.back') }}</span>
         </button>
-        <div>
-          <h1 class="text-3xl font-bold text-[var(--text-primary)]">
+        <div class="min-w-0">
+          <h1 class="truncate text-3xl font-bold text-[var(--text-primary)]" :title="modelName">
             {{ modelName }}
           </h1>
           <p class="mt-1 text-[var(--text-secondary)]">
@@ -136,15 +136,15 @@
       </div>
     </div>
 
-    <section v-if="directLoading || directError || directBackends.length" class="mb-6 border-y border-[var(--border-color)] py-5">
+    <section v-if="directLoading || directError || directBackends.length" class="mb-6 rounded-xl border border-[var(--border-color)] bg-[var(--content-bg)] p-5">
       <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
         <h3 class="text-lg font-semibold text-[var(--text-primary)]">{{ $t('business.supply.directSupply') }}</h3>
         <span class="text-sm text-[var(--text-secondary)]">{{ $t('business.supply.directBackends') }}: {{ directBackends.length }} · {{ $t('business.supply.healthy') }}: {{ directBackends.filter(backend => backend.healthy && !backend.in_cooldown).length }}</span>
       </div>
       <p v-if="directError" role="alert" class="mb-3 text-sm text-red-500">{{ $t('business.supply.loadError') }}</p>
       <p v-if="directLoading && !directBackends.length" class="py-4 text-sm text-[var(--text-secondary)]">{{ $t('business.marketplace.loading') }}</p>
-      <div v-if="directBackends.length" class="overflow-x-auto">
-        <table class="w-full min-w-[1200px] text-left text-sm">
+      <div v-if="directBackends.length" class="overflow-x-auto rounded-lg border border-[var(--border-color)]">
+        <table class="w-full min-w-[680px] text-left text-sm">
           <thead class="bg-[var(--hover-bg)] text-[var(--text-secondary)]">
             <tr>
               <th class="p-3">{{ $t('business.supply.name') }}</th>
@@ -152,13 +152,13 @@
               <th class="p-3">{{ $t('business.marketplace.pricing') }} (¥/M)</th>
               <th class="p-3">{{ $t('business.supply.load') }}</th>
               <th class="p-3">{{ $t('business.supply.ttft') }}</th>
-              <th class="p-3">{{ $t('business.supply.responseLatency') }}</th>
-              <th class="p-3">{{ $t('business.supply.healthLatency') }}</th>
+              <th class="p-3 hidden lg:table-cell">{{ $t('business.supply.responseLatency') }}</th>
+              <th class="p-3 hidden 2xl:table-cell">{{ $t('business.supply.healthLatency') }}</th>
               <th class="p-3" :title="$t('business.supply.billedRequests')">{{ $t('business.supply.calls') }}</th>
               <th class="p-3">{{ $t('business.supply.tokens') }}</th>
-              <th class="p-3">{{ $t('business.supply.cacheHit') }}</th>
-              <th class="p-3">{{ $t('business.supply.reliability') }}</th>
-              <th class="p-3">{{ $t('business.supply.lastUsed') }}</th>
+              <th class="p-3 hidden 2xl:table-cell">{{ $t('business.supply.cacheHit') }}</th>
+              <th class="p-3 hidden xl:table-cell">{{ $t('business.supply.reliability') }}</th>
+              <th class="p-3 hidden xl:table-cell">{{ $t('business.supply.lastUsed') }}</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-[var(--border-color)] text-[var(--text-primary)]">
@@ -168,13 +168,13 @@
               <td class="p-3 whitespace-nowrap"><template v-if="backend.priced"><div>{{ $t('business.marketplace.input') }} {{ backend.ippm }}</div><div>{{ $t('business.marketplace.output') }} {{ backend.oppm }}</div><div>{{ $t('business.marketplace.cached') }} {{ backend.cippm }}</div></template><span v-else>{{ $t('business.supply.unpriced') }}</span></td>
               <td class="p-3 whitespace-nowrap">{{ backend.active_conns }} / {{ backend.max_conns }}</td>
               <td class="p-3 whitespace-nowrap">{{ formatLatency(backend.ttft_ms) }}</td>
-              <td class="p-3 whitespace-nowrap">{{ formatLatency(backend.response_latency_ms) }}</td>
-              <td class="p-3 whitespace-nowrap">{{ formatLatency(backend.health_latency_ms) }}</td>
+              <td class="p-3 hidden whitespace-nowrap lg:table-cell">{{ formatLatency(backend.response_latency_ms) }}</td>
+              <td class="p-3 hidden whitespace-nowrap 2xl:table-cell">{{ formatLatency(backend.health_latency_ms) }}</td>
               <td class="p-3">{{ formatNumber(backend.calls) }}</td>
               <td class="p-3" :title="`${$t('business.marketplace.input')}: ${backend.input_tokens}; ${$t('business.marketplace.output')}: ${backend.output_tokens}; ${$t('business.marketplace.cached')}: ${backend.cached_tokens}`">{{ formatTokens(backend.total_tokens) }}</td>
-              <td class="p-3">{{ (backend.cache_hit_ema * 100).toFixed(1) }}%</td>
-              <td class="p-3" :title="`${backend.recent_failures}`">{{ (backend.reliability_ema * 100).toFixed(1) }}%</td>
-              <td class="p-3 whitespace-nowrap">{{ backend.last_used ? formatDate(backend.last_used) : '-' }}</td>
+              <td class="p-3 hidden 2xl:table-cell">{{ (backend.cache_hit_ema * 100).toFixed(1) }}%</td>
+              <td class="p-3 hidden xl:table-cell" :title="`${backend.recent_failures}`">{{ (backend.reliability_ema * 100).toFixed(1) }}%</td>
+              <td class="p-3 hidden whitespace-nowrap xl:table-cell">{{ backend.last_used ? formatDate(backend.last_used) : '-' }}</td>
             </tr>
           </tbody>
         </table>

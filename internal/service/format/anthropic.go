@@ -147,12 +147,14 @@ func (c *AnthropicConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 	for _, m := range req.Messages {
 		blocks := parseAnthropicContent(m.Content)
 
-		// Anthropic 的 tool_result 出现在 role=user 消息中。含 tool_result 的
-		// 消息转成 role=tool 消息（与 OpenAI/Responses 语义对齐）。
-		if hasToolResult(blocks) {
-			for _, b := range blocks {
-				if b.Type != "tool_result" {
-					continue
+		cm := public.CanonicalMessage{Role: m.Role}
+		for _, b := range blocks {
+			switch b.Type {
+			case "tool_result":
+				// Canonical 给每个结果一个 tool 消息，前后的普通块各自保留在原位。
+				if len(cm.Content) > 0 {
+					cr.Messages = append(cr.Messages, cm)
+					cm = public.CanonicalMessage{Role: m.Role}
 				}
 				cr.Messages = append(cr.Messages, public.CanonicalMessage{
 					Role:       "tool",
@@ -164,13 +166,7 @@ func (c *AnthropicConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 						IsError: b.IsError,
 					}},
 				})
-			}
-			continue
-		}
-
-		cm := public.CanonicalMessage{Role: m.Role}
-		for _, b := range blocks {
-			if b.Type == "tool_use" {
+			case "tool_use":
 				cm.Content = append(cm.Content, public.CanonicalContent{
 					Type:  "tool_use",
 					ID:    b.ID,
@@ -182,11 +178,13 @@ func (c *AnthropicConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 					Name:      b.Name,
 					Arguments: marshalString(rawToArgsString(b.Input)),
 				})
-				continue
+			default:
+				cm.Content = append(cm.Content, anthropicBlockToCanonical(b))
 			}
-			cm.Content = append(cm.Content, anthropicBlockToCanonical(b))
 		}
-		cr.Messages = append(cr.Messages, cm)
+		if len(cm.Content) > 0 || len(blocks) == 0 {
+			cr.Messages = append(cr.Messages, cm)
+		}
 	}
 
 	return cr, nil
@@ -467,11 +465,20 @@ type anthropicUserWriter struct {
 	reasoning   string
 	functionIDs []string
 
-	blockIndex   int
-	blockStarted bool
+	// Anthropic 的内容块不能交错。正文即时下发，工具按首次出现顺序缓冲，
+	// 流结束时逐个下发完整的块。
+	blockIndex   int    // 当前打开的块序号
+	blockCount   int    // 已分配的块数
+	blockStarted bool   // 是否有块处于打开状态
 	blockType    string // "text" | "tool_use"
-	toolID       string
-	toolName     string
+	tools        []*anthropicStreamTool
+}
+
+type anthropicStreamTool struct {
+	index *int
+	id    string
+	name  string
+	args  strings.Builder
 }
 
 func (w *anthropicUserWriter) Write(ev *public.CanonicalStreamEvent) ([][]byte, error) {
@@ -494,14 +501,11 @@ func (w *anthropicUserWriter) Write(ev *public.CanonicalStreamEvent) ([][]byte, 
 		if ev.Text != "" {
 			w.hasText = true
 		}
-		if !w.started {
-			return w.startAndText(ev.Text)
-		}
 		var out [][]byte
-		// 若当前 block 不是 text（例如之前是 tool_use），先关闭并开启新的 text block。
-		if closeEvt := w.ensureBlock("text", "", ""); closeEvt != nil {
-			out = append(out, closeEvt...)
+		if !w.started {
+			out = append(out, w.startMessage()...)
 		}
+		out = append(out, w.ensureTextBlock()...)
 		out = append(out, marshalStream(map[string]any{
 			"type":  "content_block_delta",
 			"index": w.blockIndex,
@@ -513,29 +517,16 @@ func (w *anthropicUserWriter) Write(ev *public.CanonicalStreamEvent) ([][]byte, 
 		if ev.ToolCall == nil {
 			return nil, nil
 		}
-		if ev.ToolCall.ID != "" {
-			w.recordFunctionID(ev.ToolCall.ID)
-		}
-		if !w.started {
-			return w.startAndTool(ev.ToolCall)
-		}
-		var out [][]byte
-		// 新工具调用（携带 id）→ 开启新的 tool_use block。
-		if ev.ToolCall.ID != "" {
-			if closeEvt := w.ensureBlock("tool_use", ev.ToolCall.ID, ev.ToolCall.Name); closeEvt != nil {
-				out = append(out, closeEvt...)
-			}
-		}
-		out = append(out, marshalStream(map[string]any{
-			"type":  "content_block_delta",
-			"index": w.blockIndex,
-			"delta": map[string]any{"type": "input_json_delta", "partial_json": rawToString(ev.ToolCall.Arguments)},
-		}))
-		return out, nil
+		return nil, w.bufferTool(ev.ToolCall)
 
 	case public.StreamEventDone:
 		if w.finished {
 			return nil, nil
+		}
+		for _, tool := range w.tools {
+			if strings.TrimSpace(tool.id) == "" || strings.TrimSpace(tool.name) == "" {
+				return nil, errors.New("anthropic: missing tool call ID or name")
+			}
 		}
 		w.finished = true
 		var out [][]byte
@@ -544,6 +535,7 @@ func (w *anthropicUserWriter) Write(ev *public.CanonicalStreamEvent) ([][]byte, 
 		if !w.started {
 			out = append(out, w.startMessage()...)
 		}
+		// 先关闭仍打开的块，再整块下发缓冲的工具调用，保证块之间不交错。
 		if w.blockStarted {
 			out = append(out, marshalStream(map[string]any{
 				"type":  "content_block_stop",
@@ -551,6 +543,7 @@ func (w *anthropicUserWriter) Write(ev *public.CanonicalStreamEvent) ([][]byte, 
 			}))
 			w.blockStarted = false
 		}
+		out = append(out, w.flushTools()...)
 		stopReason := canonicalFinishToAnthropicStopReasonWithStops(w.finishReason, w.stopSequences, w.hasText)
 		out = append(out,
 			marshalStream(map[string]any{
@@ -619,55 +612,6 @@ func (w *anthropicUserWriter) recordFunctionID(id string) {
 	w.functionIDs = append(w.functionIDs, id)
 }
 
-// startAndText 在尚未发送 message_start 时，先合成 message_start + text block。
-func (w *anthropicUserWriter) startAndText(text string) ([][]byte, error) {
-	out := w.startMessage()
-	w.blockIndex = 0
-	w.blockStarted = true
-	w.blockType = "text"
-	out = append(out,
-		marshalStream(map[string]any{
-			"type":          "content_block_start",
-			"index":         0,
-			"content_block": map[string]any{"type": "text", "text": ""},
-		}),
-		marshalStream(map[string]any{
-			"type":  "content_block_delta",
-			"index": 0,
-			"delta": map[string]any{"type": "text_delta", "text": text},
-		}),
-	)
-	return out, nil
-}
-
-// startAndTool 在尚未发送 message_start 时，先合成 message_start + tool_use block。
-func (w *anthropicUserWriter) startAndTool(tc *public.CanonicalToolCall) ([][]byte, error) {
-	out := w.startMessage()
-	w.blockIndex = 0
-	w.blockStarted = true
-	w.blockType = "tool_use"
-	w.toolID = tc.ID
-	w.toolName = tc.Name
-	out = append(out, marshalStream(map[string]any{
-		"type":  "content_block_start",
-		"index": 0,
-		"content_block": map[string]any{
-			"type":  "tool_use",
-			"id":    tc.ID,
-			"name":  tc.Name,
-			"input": map[string]any{},
-		},
-	}))
-	if len(tc.Arguments) > 0 {
-		out = append(out, marshalStream(map[string]any{
-			"type":  "content_block_delta",
-			"index": 0,
-			"delta": map[string]any{"type": "input_json_delta", "partial_json": rawToString(tc.Arguments)},
-		}))
-	}
-	return out, nil
-}
-
 // startMessage 合成 message_start 事件，返回单元素切片。
 func (w *anthropicUserWriter) startMessage() [][]byte {
 	w.started = true
@@ -692,18 +636,11 @@ func (w *anthropicUserWriter) startMessage() [][]byte {
 	})}
 }
 
-// ensureBlock 确保当前 content block 与期望类型一致；不一致时关闭旧 block 并
-// 开启新 block。返回需要下发的合成事件（含可能的 content_block_stop + start）。
-func (w *anthropicUserWriter) ensureBlock(blockType, toolID, toolName string) [][]byte {
-	// 同类型（且同工具）→ 无需切换。
-	sameBlock := w.blockStarted && w.blockType == blockType
-	if blockType == "tool_use" {
-		sameBlock = sameBlock && w.toolID == toolID
-	}
-	if sameBlock {
+// ensureTextBlock 确保当前打开的是 text block；需要时先关闭旧块再开新块。
+func (w *anthropicUserWriter) ensureTextBlock() [][]byte {
+	if w.blockStarted && w.blockType == "text" {
 		return nil
 	}
-
 	var out [][]byte
 	if w.blockStarted {
 		out = append(out, marshalStream(map[string]any{
@@ -711,30 +648,89 @@ func (w *anthropicUserWriter) ensureBlock(blockType, toolID, toolName string) []
 			"index": w.blockIndex,
 		}))
 	}
-	w.blockIndex++
+	w.blockIndex = w.blockCount
+	w.blockCount++
 	w.blockStarted = true
-	w.blockType = blockType
-	w.toolID = toolID
-	w.toolName = toolName
+	w.blockType = "text"
+	out = append(out, marshalStream(map[string]any{
+		"type":          "content_block_start",
+		"index":         w.blockIndex,
+		"content_block": map[string]any{"type": "text", "text": ""},
+	}))
+	return out
+}
 
-	if blockType == "tool_use" {
+func (w *anthropicUserWriter) bufferTool(tc *public.CanonicalToolCall) error {
+	var tool *anthropicStreamTool
+	for _, candidate := range w.tools {
+		matchesID := tc.ID != "" && candidate.id == tc.ID
+		matchesIndex := tc.Index != nil && candidate.index != nil && *tc.Index == *candidate.index
+		if matchesID || matchesIndex {
+			if tool != nil {
+				return errors.New("anthropic: tool call ID and index refer to different calls")
+			}
+			tool = candidate
+		}
+	}
+	if tc.ID == "" && tc.Index == nil {
+		if len(w.tools) != 1 {
+			return errors.New("anthropic: cannot attribute tool fragment without ID or index")
+		}
+		tool = w.tools[0]
+	}
+	if tool == nil {
+		tool = &anthropicStreamTool{}
+		w.tools = append(w.tools, tool)
+	}
+	if tc.ID != "" && tool.id != "" && tc.ID != tool.id ||
+		tc.Index != nil && tool.index != nil && *tc.Index != *tool.index ||
+		tc.Name != "" && tool.name != "" && tc.Name != tool.name {
+		return errors.New("anthropic: conflicting tool call identity")
+	}
+	if tc.Index != nil && tool.index == nil {
+		index := *tc.Index
+		tool.index = &index
+	}
+	if tc.ID != "" {
+		tool.id = tc.ID
+		w.recordFunctionID(tc.ID)
+	}
+	if tc.Name != "" {
+		tool.name = tc.Name
+	}
+	tool.args.WriteString(rawToString(tc.Arguments))
+	return nil
+}
+
+// flushTools 按首次出现顺序把缓冲的工具调用整块下发（start + delta×N + stop）。
+func (w *anthropicUserWriter) flushTools() [][]byte {
+	var out [][]byte
+	for _, tool := range w.tools {
+		index := w.blockCount
+		w.blockCount++
 		out = append(out, marshalStream(map[string]any{
 			"type":  "content_block_start",
-			"index": w.blockIndex,
+			"index": index,
 			"content_block": map[string]any{
 				"type":  "tool_use",
-				"id":    toolID,
-				"name":  toolName,
+				"id":    tool.id,
+				"name":  tool.name,
 				"input": map[string]any{},
 			},
 		}))
-	} else {
+		if args := tool.args.String(); args != "" {
+			out = append(out, marshalStream(map[string]any{
+				"type":  "content_block_delta",
+				"index": index,
+				"delta": map[string]any{"type": "input_json_delta", "partial_json": args},
+			}))
+		}
 		out = append(out, marshalStream(map[string]any{
-			"type":          "content_block_start",
-			"index":         w.blockIndex,
-			"content_block": map[string]any{"type": "text", "text": ""},
+			"type":  "content_block_stop",
+			"index": index,
 		}))
 	}
+	w.tools = nil
 	return out
 }
 
@@ -751,11 +747,31 @@ type anthropicAccumulator struct {
 	cachedTokens int
 	stopReason   string
 	done         bool
+
+	// blocks 记录 content block 序号 → 工具身份，使 input_json_delta 分片能带上
+	// 完整 ID/名称与 Chat 工具序号（Anthropic 的块序号含正文块，不能直接当工具序号）。
+	blocks    map[int]*streamTool
+	toolCount int
+}
+
+// toolBlock 返回指定块序号的工具状态；块未登记时按出现顺序补登记。
+func (a *anthropicAccumulator) toolBlock(index int) *streamTool {
+	if a.blocks == nil {
+		a.blocks = map[int]*streamTool{}
+	}
+	if tool, ok := a.blocks[index]; ok {
+		return tool
+	}
+	tool := &streamTool{index: a.toolCount}
+	a.toolCount++
+	a.blocks[index] = tool
+	return tool
 }
 
 func (a *anthropicAccumulator) Feed(data []byte) ([]*public.CanonicalStreamEvent, error) {
 	var ev struct {
 		Type         string                 `json:"type"`
+		Index        int                    `json:"index"`
 		Delta        json.RawMessage        `json:"delta"`
 		Usage        *anthropicUsage        `json:"usage"`
 		ContentBlock *anthropicContentBlock `json:"content_block"`
@@ -782,14 +798,10 @@ func (a *anthropicAccumulator) Feed(data []byte) ([]*public.CanonicalStreamEvent
 
 	case "content_block_start":
 		if ev.ContentBlock != nil && ev.ContentBlock.Type == "tool_use" {
-			return []*public.CanonicalStreamEvent{{
-				Type: public.StreamEventToolCallDelta,
-				ToolCall: &public.CanonicalToolCall{
-					ID:        ev.ContentBlock.ID,
-					Name:      ev.ContentBlock.Name,
-					Arguments: marshalString(""),
-				},
-			}}, nil
+			tool := a.toolBlock(ev.Index)
+			tool.id = ev.ContentBlock.ID
+			tool.name = ev.ContentBlock.Name
+			return []*public.CanonicalStreamEvent{tool.delta("")}, nil
 		}
 		return nil, nil
 
@@ -806,12 +818,7 @@ func (a *anthropicAccumulator) Feed(data []byte) ([]*public.CanonicalStreamEvent
 		case "text_delta":
 			return []*public.CanonicalStreamEvent{{Type: public.StreamEventTextDelta, Text: delta.Text}}, nil
 		case "input_json_delta":
-			return []*public.CanonicalStreamEvent{{
-				Type: public.StreamEventToolCallDelta,
-				ToolCall: &public.CanonicalToolCall{
-					Arguments: marshalString(delta.PartialJSON),
-				},
-			}}, nil
+			return []*public.CanonicalStreamEvent{a.toolBlock(ev.Index).delta(delta.PartialJSON)}, nil
 		}
 		return nil, nil
 
@@ -870,15 +877,6 @@ func (a *anthropicAccumulator) buildUsage() public.CanonicalUsage {
 }
 
 // ---- 块映射辅助 ----
-
-func hasToolResult(blocks []anthropicContentBlock) bool {
-	for _, b := range blocks {
-		if b.Type == "tool_result" {
-			return true
-		}
-	}
-	return false
-}
 
 // parseAnthropicSystem 解析 system 字段（string 或 block 数组）。
 func parseAnthropicSystem(raw json.RawMessage) []public.CanonicalContent {

@@ -350,7 +350,7 @@ func (e *Engine) HandleChat(ctx context.Context, fingerprint string,
 	request *public.ExtendedChatRequest, responseConn *websocket.Conn) error {
 	// think 开关
 	think := &api.ThinkValue{}
-	if strings.Index(request.Model, "qwen") >= 0 || strings.Index(request.Model, "DeepSeek v3.1") >= 0 || strings.Index(request.Model, "DeepSeek v3.2-exp") >= 0 {
+	if strings.Contains(request.Model, "qwen") || strings.Contains(request.Model, "DeepSeek v3.1") || strings.Contains(request.Model, "DeepSeek v3.2-exp") {
 		// qwen系列 支持think 开关的用 enable_thinking (true | false) ，需要将openai API reasoning_effort
 		if request.ReasoningEffort == "none" || request.ReasoningEffort == "" {
 			think.Value = false
@@ -386,9 +386,6 @@ func (e *Engine) HandleChat(ctx context.Context, fingerprint string,
 		Tools: make([]api.Tool, 0, len(request.Tools)),
 	}
 	for _, tool := range request.Tools {
-		if &tool == nil {
-			continue
-		}
 		ollamaTool, err := convertOpenAIToolToOllama(tool)
 		if err != nil {
 			log.Printf("convert tool error: %v", err)

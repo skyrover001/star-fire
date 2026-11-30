@@ -18,8 +18,6 @@ import (
 // 数据库驱动抽象层：默认零配置 SQLite，通过环境变量一键切换 MySQL。
 // 业务层（各 *DB 结构）只依赖 *gorm.DB，无需感知驱动差异。
 
-const mysqlDefaultStringSize = 191 // varchar(191)，兼容 767B/3072B 索引长度限制
-
 // IsMySQL 返回当前配置是否使用 MySQL。
 func IsMySQL() bool {
 	return configs.Config.DBDriver == "mysql"

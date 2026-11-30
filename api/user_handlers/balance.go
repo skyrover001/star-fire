@@ -166,10 +166,10 @@ func (h *BalanceHandler) GetRechargeHistory(c *gin.Context) {
 	page := 1
 	size := 10
 	if p, ok := c.GetQuery("page"); ok {
-		fmt.Sscanf(p, "%d", &page)
+		_, _ = fmt.Sscanf(p, "%d", &page)
 	}
 	if s, ok := c.GetQuery("size"); ok {
-		fmt.Sscanf(s, "%d", &size)
+		_, _ = fmt.Sscanf(s, "%d", &size)
 	}
 	if page < 1 {
 		page = 1

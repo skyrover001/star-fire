@@ -61,7 +61,7 @@ func HandleChatRequest(c *gin.Context, server *models.Server) {
 	// 直连上游，避免视频 part 丢失。
 	var rawBody []byte
 	if rb, rerr := io.ReadAll(c.Request.Body); rerr == nil {
-		rawBody = rb
+		rawBody = normalizeChatToolIDs(rb)
 		c.Request.Body = io.NopCloser(bytes.NewReader(rawBody))
 	}
 
@@ -150,7 +150,7 @@ func HandleChatRequest(c *gin.Context, server *models.Server) {
 		estimatedTokens := models.EstimateTokens(request.Messages)
 
 		// 限流 key：优先用 API Key，其次用用户 ID
-		limitKey := userIDStr
+		var limitKey string
 		if apiKeyID, ok := c.Get("api_key_id"); ok && apiKeyID.(string) != "" {
 			limitKey = "key:" + apiKeyID.(string)
 		} else {
@@ -182,6 +182,105 @@ func HandleChatRequest(c *gin.Context, server *models.Server) {
 	}
 
 	handleChatWithRetry(c, server, extendedRequest, userIDStr)
+}
+
+// normalizeChatToolIDs 修复 /chat/completions 历史中缺失的工具调用 ID。
+//
+// 调用方（如 OpenCode）可能把"模型调用了不存在的工具"记录成 tool_call.id 为空、
+// tool 结果 tool_call_id 为空的条目。这类历史原样转发给 responses 型上游会被
+// 以 "Missing required parameter: 'input[N].call_id'" 拒绝。
+//
+// 此处对 messages 做归一：为空 tool_calls[].id 合成稳定 id，并让紧随其后的
+// role=tool 消息的 tool_call_id 复用同一个 id（按消息顺序配对）。assistant 的
+// tool_calls[].id 与对应 tool 消息必须使用同一合成值，否则会造成 id 不匹配。
+func normalizeChatToolIDs(raw []byte) []byte {
+	if len(raw) == 0 {
+		return raw
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return raw
+	}
+	msgsRaw, ok := root["messages"]
+	if !ok {
+		return raw
+	}
+	var msgs []map[string]json.RawMessage
+	if err := json.Unmarshal(msgsRaw, &msgs); err != nil {
+		return raw
+	}
+
+	changed := false
+	var pending []string
+	used := 0
+	for _, m := range msgs {
+		var role string
+		if r, ok := m["role"]; ok {
+			_ = json.Unmarshal(r, &role)
+		}
+
+		// 非 tool 消息 → 关闭配对窗口（tool 消息只与紧邻其前的 assistant 配对）。
+		if role != "tool" {
+			pending = pending[:0]
+			used = 0
+		}
+
+		if role == "tool" {
+			var tid string
+			if r, ok := m["tool_call_id"]; ok {
+				_ = json.Unmarshal(r, &tid)
+			}
+			if strings.TrimSpace(tid) == "" && used < len(pending) {
+				tid = pending[used]
+				used++
+				m["tool_call_id"], _ = json.Marshal(tid)
+				changed = true
+			}
+			continue
+		}
+
+		tcRaw, ok := m["tool_calls"]
+		if !ok {
+			continue
+		}
+		var tcs []map[string]json.RawMessage
+		if err := json.Unmarshal(tcRaw, &tcs); err != nil || len(tcs) == 0 {
+			continue
+		}
+		tcModified := false
+		for _, tc := range tcs {
+			var id string
+			if r, ok := tc["id"]; ok {
+				_ = json.Unmarshal(r, &id)
+			}
+			if strings.TrimSpace(id) == "" {
+				id = "call_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+				tc["id"], _ = json.Marshal(id)
+				tcModified = true
+			}
+			pending = append(pending, id)
+		}
+		if tcModified {
+			if b, err := json.Marshal(tcs); err == nil {
+				m["tool_calls"] = b
+				changed = true
+			}
+		}
+	}
+
+	if !changed {
+		return raw
+	}
+	nb, err := json.Marshal(msgs)
+	if err != nil {
+		return raw
+	}
+	root["messages"] = nb
+	out, err := json.Marshal(root)
+	if err != nil {
+		return raw
+	}
+	return out
 }
 
 // handleChatWithRetry 在"第一个 token 前"对失败的请求进行自动重试。
@@ -772,7 +871,9 @@ func handleStreamChatResponse(c *gin.Context, server *models.Server, fingerPrint
 				chatResponse.Usage.TotalTokens, cachedTokens, clientID, ippm, oppm, cippm)
 
 			// 收到 usage 后发送 [DONE] 并结束
-			_, err = c.Writer.Write([]byte("data: [DONE]\n\n"))
+			if _, werr := c.Writer.Write([]byte("data: [DONE]\n\n")); werr != nil {
+				log.Println("Error while writing [DONE]:", werr)
+			}
 			c.Writer.Flush()
 			cleanupChatRequest(server, fingerPrint, clientID, conn)
 			return true
@@ -803,7 +904,9 @@ func handleStreamChatResponse(c *gin.Context, server *models.Server, fingerPrint
 				recordTokenUsage(c, server, fingerPrint, reqModel,
 					promptTokens, completionTokens, totalTokens, cachedTokens, clientID, ippm, oppm, cippm)
 
-				_, err = c.Writer.Write([]byte("data: [DONE]\n\n"))
+				if _, werr := c.Writer.Write([]byte("data: [DONE]\n\n")); werr != nil {
+					log.Println("Error while writing [DONE]:", werr)
+				}
 				c.Writer.Flush()
 				cleanupChatRequest(server, fingerPrint, clientID, conn)
 				return true

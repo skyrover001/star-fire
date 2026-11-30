@@ -314,6 +314,108 @@ func TestOpenAIConverter_ParseUpstreamStreamEvent_ToolCalls(t *testing.T) {
 	}
 }
 
+func TestChatAccumulatorMixedFrame(t *testing.T) {
+	c := &OpenAIConverter{}
+	acc := c.NewStreamAccumulator()
+	frame := []byte(`{"choices":[{"delta":{"reasoning_content":"thought","reasoning":"alias","content":"answer","tool_calls":[{"index":0,"id":"c0","function":{"name":"f0"}},{"index":1,"id":"c1","function":{"name":"f1","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"total_tokens":5}}`)
+	if _, err := c.ParseUpstreamStreamEvent(frame); err == nil {
+		t.Fatal("single-event API silently accepted mixed frame")
+	}
+	evs, err := acc.Feed(frame)
+	if err != nil || len(evs) != 4 {
+		t.Fatalf("mixed frame: %#v, %v", evs, err)
+	}
+	if evs[0].Type != public.StreamEventThinkingDelta || evs[0].Text != "thought" || evs[1].Type != public.StreamEventTextDelta || evs[1].Text != "answer" {
+		t.Fatalf("unexpected thinking/text: %+v %+v", evs[0], evs[1])
+	}
+	for i, ev := range evs[2:] {
+		if ev.Type != public.StreamEventToolCallDelta || ev.ToolCall == nil || ev.ToolCall.ID != "c"+strconv.Itoa(i) || ev.ToolCall.Name != "f"+strconv.Itoa(i) {
+			t.Fatalf("tool %d: %+v", i, ev)
+		}
+	}
+	done, err := acc.Flush()
+	if err != nil || done == nil || done.Type != public.StreamEventDone || done.FinishReason != "tool_calls" || done.Usage == nil || done.Usage.TotalTokens != 5 {
+		t.Fatalf("finish: %+v, %v", done, err)
+	}
+	if again, err := acc.Feed([]byte("[DONE]")); len(again) != 0 || err != nil {
+		t.Fatalf("duplicate done: %v, %v", again, err)
+	}
+	if again, err := acc.Flush(); again != nil || err != nil {
+		t.Fatalf("duplicate flush: %v, %v", again, err)
+	}
+}
+
+func TestChatAccumulatorLateIdentity(t *testing.T) {
+	c := &OpenAIConverter{}
+	a, b := c.NewStreamAccumulator(), c.NewStreamAccumulator()
+	feed := func(acc StreamAccumulator, tool string) []*public.CanonicalStreamEvent {
+		t.Helper()
+		evs, err := acc.Feed([]byte(`{"choices":[{"delta":{"tool_calls":[` + tool + `]}}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return evs
+	}
+	if got := feed(a, `{"index":7,"function":{"arguments":"a"}}`); len(got) != 0 {
+		t.Fatal("published anonymous tool")
+	}
+	if got := feed(b, `{"index":7,"id":"other","function":{"name":"g"}}`); len(got) != 1 {
+		t.Fatal("second stream did not start its own tool")
+	}
+	if got := feed(a, `{"id":"call","function":{"arguments":"b"}}`); len(got) != 0 {
+		t.Fatal("published unnamed tool")
+	}
+	got := feed(a, `{"function":{"name":"f","arguments":"c"}}`)
+	if len(got) != 3 {
+		t.Fatalf("expected three buffered/live fragments, got %d", len(got))
+	}
+	for i, want := range []string{"a", "b", "c"} {
+		tc := got[i].ToolCall
+		if tc == nil || tc.ID != "call" || tc.Name != "f" || rawToString(tc.Arguments) != want {
+			t.Fatalf("fragment %d: %+v", i, tc)
+		}
+	}
+	if got := feed(a, `{"id":"call","function":{"name":"f"}}`); len(got) != 0 {
+		t.Fatalf("repeated metadata emitted %d events", len(got))
+	}
+	if got := feed(b, `{"function":{"arguments":"x"}}`); len(got) != 1 || got[0].ToolCall.ID != "other" || got[0].ToolCall.Name != "g" {
+		t.Fatalf("cross-stream identity leak: %+v", got)
+	}
+	if got, err := a.Feed([]byte("[DONE]")); len(got) != 1 || got[0].Type != public.StreamEventDone || err != nil {
+		t.Fatalf("explicit terminal without finish_reason: %v, %v", got, err)
+	}
+}
+
+func TestChatAccumulatorInvalidIdentity(t *testing.T) {
+	for _, tc := range []struct{ name, first, next, want string }{
+		{"missing-id", `{"index":3,"function":{"name":"f","arguments":"x"}}`, "", "missing ID for tool index 3"},
+		{"missing-name", `{"index":3,"id":"c"}`, "", "missing name for tool index 3"},
+		{"conflicting-id", `{"index":0,"id":"a"}`, `{"index":0,"id":"b"}`, "conflicting ID"},
+		{"conflicting-name", `{"index":0,"id":"a","function":{"name":"f"}}`, `{"index":0,"function":{"name":"g"}}`, "conflicting name"},
+		{"ambiguous-index", `{"index":0,"id":"a"},{"index":1,"id":"b"}`, `{"function":{"arguments":"x"}}`, "ambiguous"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			acc := (&OpenAIConverter{}).NewStreamAccumulator()
+			feed := func(calls string) ([]*public.CanonicalStreamEvent, error) {
+				return acc.Feed([]byte(`{"choices":[{"delta":{"tool_calls":[` + calls + `]}}]}`))
+			}
+			if _, err := feed(tc.first); err != nil {
+				t.Fatal(err)
+			}
+			var events []*public.CanonicalStreamEvent
+			var err error
+			if tc.next == "" {
+				events, err = acc.Feed([]byte("[DONE]"))
+			} else {
+				events, err = feed(tc.next)
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) || len(events) != 0 {
+				t.Fatalf("got %v, %v; want %q", events, err, tc.want)
+			}
+		})
+	}
+}
+
 // TestOpenAIConverter_BuildUserStreamEvent 验证 Canonical 事件 → OpenAI chunk 的逆向。
 func TestOpenAIConverter_BuildUserStreamEvent(t *testing.T) {
 	c := &OpenAIConverter{}

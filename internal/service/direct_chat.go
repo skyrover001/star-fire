@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -113,6 +114,9 @@ func handleDirectChat(c *gin.Context, server *models.Server, b *models.DirectBac
 	startedAt := time.Now()
 	resp, err := client.Do(httpReq)
 	if err != nil {
+		if c.Request.Context().Err() != nil {
+			return true
+		}
 		log.Printf("direct %s: request error: %v", b.ID, err)
 		b.IncrFailures()
 		b.UpdateReliability(0)
@@ -211,127 +215,102 @@ func handleDirectNonStream(c *gin.Context, server *models.Server, b *models.Dire
 	return true
 }
 
-// handleDirectStream 流式：逐行读 SSE → 原样写 + Flush；解析 usage 尾块计费。
-// 若已写出至少一个 chunk 后断流：终止流（写 [DONE]），done=true（不可重试）。
+// handleDirectStream 透传 Chat SSE，或经每流累积器转成用户格式。成功收尾后计费一次。
+// 已开始写响应时，失败按用户格式终止，不重试。
 func handleDirectStream(c *gin.Context, server *models.Server, b *models.DirectBackend,
 	resp *http.Response, model, userIDStr string, userConv format.Converter, startedAt time.Time) bool {
 
 	reader := bufio.NewReader(resp.Body)
 	var usage *openai.Usage
-	wroteAny := false
-	finishReason := ""
-	completed := false
-	latencyObserved := false
-	var upstreamConv format.Converter
-	var userWriter format.UserStreamWriter
-	if userConv != nil {
-		var err error
-		upstreamConv, err = format.GetConverter(public.FormatOpenAI)
-		if err != nil {
-			log.Printf("direct %s: get OpenAI converter error: %v", b.ID, err)
-			// 我方适配器错误，非后端过错，不采样可靠性
-			return false
+	var acc format.ChatStreamAccumulator
+	userWriter := newUserStreamWriter(c, userConv, model)
+	ctx := c.Request.Context()
+
+	upstreamFailure := func(err error) bool {
+		if ctx.Err() != nil {
+			return true
 		}
-		c.Writer.Header().Set("Content-Type", "text/event-stream")
-		c.Writer.Header().Set("Cache-Control", "no-cache")
-		c.Writer.Header().Set("Connection", "keep-alive")
-		userWriter = newUserStreamWriter(c, userConv, model)
-	}
-	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	c.Writer.Header().Set("Cache-Control", "no-cache")
-	c.Writer.Header().Set("Connection", "keep-alive")
-	failStream := func(err error) bool {
 		log.Printf("direct %s: stream failed: %v", b.ID, err)
 		b.IncrFailures()
 		b.UpdateReliability(0)
-		if wroteAny {
-			if userConv != nil {
-				finishUserStream(c, userConv, userWriter, true)
-			} else {
-				_, _ = c.Writer.Write([]byte("data: [DONE]\n\n"))
-				c.Writer.Flush()
-			}
-		}
-		return wroteAny
-	}
-
-	for {
-		line, err := reader.ReadBytes('\n')
-		if err != nil && len(line) == 0 {
-			if err == io.EOF && completed {
-				break
-			}
-			return failStream(err)
-		}
-
-		line = bytes.TrimSpace(line)
-		if len(line) == 0 {
-			continue
-		}
-		if !bytes.HasPrefix(line, []byte("data: ")) {
-			continue
-		}
-		data := bytes.TrimPrefix(line, []byte("data: "))
-
-		if bytes.Equal(data, []byte("[DONE]")) {
-			completed = true
-			break
-		}
-		var chunk openai.ChatCompletionStreamResponse
-		if err := json.Unmarshal(data, &chunk); err != nil {
-			return failStream(err)
-		}
-		if chunk.Usage != nil {
-			usage = chunk.Usage
-		}
-		if !latencyObserved && len(chunk.Choices) > 0 {
-			b.ObserveRequestLatency(time.Since(startedAt).Seconds()*1000, true)
-			latencyObserved = true
-		}
-		if len(chunk.Choices) > 0 && chunk.Choices[0].FinishReason != "" {
-			finishReason = string(chunk.Choices[0].FinishReason)
-			completed = true
+		if !c.Writer.Written() {
+			return false
 		}
 		if userConv == nil {
-			if _, werr := c.Writer.Write(append(append([]byte("data: "), data...), '\n', '\n')); werr != nil {
-				log.Printf("direct %s: write to user error: %v", b.ID, werr)
-				// 用户侧断连，非后端过错，不采样可靠性
-				return true
-			}
-			wroteAny = true
-			c.Writer.Flush()
+			_ = writeRawChatSSE(c, []byte(public.ChatStreamDone))
 		} else {
-			ev, convErr := upstreamConv.ParseUpstreamStreamEvent(data)
-			if convErr != nil {
-				return failStream(convErr)
-			}
-			if ev != nil && ev.Type == public.StreamEventDone {
-				continue
-			}
-			// writeUserStreamEvent 返回 true 表示适配层/用户侧错误（非后端过错），
-			// 有意不采样可靠性、不 ResetFailures；后端过错由上游读取错误路径处理。
-			if writeUserStreamEvent(c, server, "", "", 0, 0, 0, model, ev, userConv, nil, userWriter) {
-				return true
-			}
-			wroteAny = c.Writer.Written()
+			_ = finishUserStream(c, userConv, userWriter, true)
 		}
-
+		return true
 	}
-	if userConv != nil {
-		done := &public.CanonicalStreamEvent{Type: public.StreamEventDone, FinishReason: finishReason}
-		if usage != nil {
-			done.Usage = &public.CanonicalUsage{InputTokens: usage.PromptTokens, OutputTokens: usage.CompletionTokens, TotalTokens: usage.TotalTokens}
-			if usage.PromptTokensDetails != nil {
-				done.Usage.CachedTokens = usage.PromptTokensDetails.CachedTokens
-			}
-		}
-		writeUserStreamEvent(c, server, "", "", 0, 0, 0, model, done, userConv, nil, userWriter)
-		if c.GetBool("user_stream_error") {
+	sawFinish, latencyObserved := false, false
+	for {
+		data, err := public.ReadChatStreamData(reader)
+		if ctx.Err() != nil {
 			return true
 		}
-	} else {
-		_, _ = c.Writer.Write([]byte("data: [DONE]\n\n"))
-		c.Writer.Flush()
+		if err != nil && err != io.EOF {
+			return upstreamFailure(err)
+		}
+		explicitDone := bytes.Equal(data, []byte(public.ChatStreamDone))
+		terminal := explicitDone || err == io.EOF
+		var events []*public.CanonicalStreamEvent
+		if terminal {
+			if userConv != nil {
+				if explicitDone {
+					events, err = acc.Feed(data)
+				} else {
+					var done *public.CanonicalStreamEvent
+					done, err = acc.Flush()
+					events = []*public.CanonicalStreamEvent{done}
+				}
+				if err != nil {
+					return upstreamFailure(err)
+				}
+			} else if !explicitDone && !sawFinish {
+				return upstreamFailure(io.ErrUnexpectedEOF)
+			}
+			data = []byte(public.ChatStreamDone)
+		} else {
+			chunk, err := public.DecodeChatStreamChunk(data)
+			if err != nil {
+				return upstreamFailure(err)
+			}
+			if u := chunk.EffectiveUsage(); u != nil {
+				usage = u
+			}
+			if len(chunk.Choices) != 0 {
+				if !latencyObserved {
+					b.ObserveRequestLatency(time.Since(startedAt).Seconds()*1000, true)
+					latencyObserved = true
+				}
+				sawFinish = sawFinish || chunk.Choices[0].FinishReason != ""
+			}
+			if userConv != nil {
+				events, err = acc.FeedChunk(chunk)
+				if err != nil {
+					return upstreamFailure(err)
+				}
+			}
+		}
+		if userConv == nil {
+			if err := writeRawChatSSE(c, data); err != nil {
+				return true
+			}
+		} else {
+			for _, ev := range events {
+				if err := writeUserStreamEvent(c, server, ev, userConv, userWriter); err != nil {
+					log.Printf("direct %s: user stream: %v", b.ID, err)
+					if !errors.Is(err, errUserStreamWrite) && ctx.Err() == nil {
+						_ = finishUserStream(c, userConv, userWriter, true)
+					}
+					return true
+				}
+			}
+		}
+		if terminal {
+			break
+		}
 	}
 
 	// 计费
@@ -339,6 +318,13 @@ func handleDirectStream(c *gin.Context, server *models.Server, b *models.DirectB
 	b.ResetFailures()
 	b.UpdateReliability(1)
 	return true
+}
+
+func writeRawChatSSE(c *gin.Context, data []byte) error {
+	if err := writeUserSSE(c, nil, data); err != nil {
+		return err
+	}
+	return flushUserSSE(c)
 }
 
 // recordDirectUsage 计费：与 WS 路径 recordTokenUsage 一致，clientID 用 "direct:"+ID。

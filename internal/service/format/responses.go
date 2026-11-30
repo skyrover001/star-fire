@@ -3,6 +3,7 @@ package format
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 
 	"star-fire/pkg/public"
@@ -606,11 +607,18 @@ func (c *ResponsesConverter) BuildUserStreamEvent(ev *public.CanonicalStreamEven
 			"delta": rawToString(ev.ToolCall.Arguments),
 		})
 	case public.StreamEventDone:
+		status := canonicalFinishToResponsesStatus(ev.FinishReason)
+		evType := "response.completed"
+		response := map[string]any{"status": status}
+		if status == "incomplete" {
+			evType = "response.incomplete"
+			response["incomplete_details"] = map[string]any{
+				"reason": responsesIncompleteReason(ev.FinishReason),
+			}
+		}
 		return json.Marshal(map[string]any{
-			"type": "response.completed",
-			"response": map[string]any{
-				"status": canonicalFinishToResponsesStatus(ev.FinishReason),
-			},
+			"type":     evType,
+			"response": response,
 		})
 	default:
 		return json.Marshal(map[string]any{"type": "response.failed"})
@@ -635,18 +643,25 @@ func (w *responsesUserWriter) SetModel(model string) {
 // 一个响应可包含多个 output item（例如“文本 + 工具调用”，或一次多个工具调用），
 // 每个 item 单独累积、按 output_index 递增，最终在 response.completed 中按序输出。
 type responsesUserWriter struct {
-	started       bool
-	createdSent   bool
-	usage         public.CanonicalUsage
-	finishReason  string
-	model         string
-	responseID    string
-	createdAt     int64
-	reasoning     string                 // 累积的 reasoning_content（思考模型工具循环回传）
-	functionID    string                 // 最近一次 tool_call_id（reasoning 回传用）
-	functionIDs   []string               // 本流出现过的全部 tool_call_id（按每个调用回传同一段 reasoning）
-	items         []*responsesStreamItem // 已完成的 output item（按序）
-	current       *responsesStreamItem   // 当前进行中的 item（可能为 nil）
+	started      bool
+	createdSent  bool
+	usage        public.CanonicalUsage
+	finishReason string
+	model        string
+	responseID   string
+	createdAt    int64
+	reasoning    string   // 累积的 reasoning_content（思考模型工具循环回传）
+	functionID   string   // 最近一次 tool_call_id（reasoning 回传用）
+	functionIDs  []string // 本流出现过的全部 tool_call_id（按每个调用回传同一段 reasoning）
+	// slots 按首次出现顺序保存全部 output item（含尚未关闭的），下标即稳定的
+	// output_index。并行工具调用交错时每个调用有自己的槽，参数只写入自己的槽，
+	// 不会因为切换而提前关闭或重建。
+	slots []*responsesStreamItem
+	// currentMessage 是当前打开的 message item（同一时刻最多一个）。
+	currentMessage *responsesStreamItem
+	// toolSlots 按首次出现顺序保存工具 item；toolsByIndex 按 Chat 工具序号索引。
+	toolSlots     []*responsesStreamItem
+	toolsByIndex  map[int]*responsesStreamItem
 	completedSent bool
 }
 
@@ -660,6 +675,8 @@ type responsesStreamItem struct {
 	functionArgs string
 	functionID   string
 	toolType     string // function | web_search | custom | tool_search | namespace | ...
+	outputIndex  int    // 在 response.output 中的稳定下标（= 槽位序号）
+	closed       bool   // 是否已发出 output_item.done
 	// freeformBuffering 为 true 时，工具调用参数不逐帧下发，而是累积后在
 	// item 关闭时提取 input 字段并作为单帧发送。用于 apply_patch 等 FREEFORM
 	// 工具：模型按注入的 schema 生成 {"input":"<content>"}，网关需还原为
@@ -687,50 +704,54 @@ func (w *responsesUserWriter) Write(ev *public.CanonicalStreamEvent) ([][]byte, 
 			w.startResponse()
 		}
 		var out [][]byte
-		// 当前不是 message item → 先收尾，再开新的 message item。
-		if w.current == nil || w.current.itemType != "message" {
-			out = append(out, w.closeCurrentItem()...)
+		// 当前没有打开的 message → 开一个新的 message item。
+		if w.currentMessage == nil {
 			out = append(out, w.openMessageItem()...)
 		}
-		w.current.text += ev.Text
-		out = append(out, w.buildTextDeltaEvent(ev.Text))
+		w.currentMessage.text += ev.Text
+		out = append(out, w.buildTextDeltaEvent(w.currentMessage, ev.Text))
 		return out, nil
 
 	case public.StreamEventToolCallDelta:
+		tc := ev.ToolCall
 		if !w.started {
 			w.startResponse()
 		}
-		tc := ev.ToolCall
 		args := ""
 		if tc != nil {
 			args = rawToString(tc.Arguments)
 		}
 		var out [][]byte
-		// 新工具调用（当前非 function item，或 call_id 变化）→ 先收尾再开新 function item。
-		if w.current == nil || w.current.itemType == "message" ||
-			(tc != nil && tc.ID != "" && w.current.functionID != tc.ID) {
-			out = append(out, w.closeCurrentItem()...)
-			out = append(out, w.openFunctionItem(tc)...)
+		slot := w.resolveToolSlot(tc)
+		if slot == nil {
+			// 无法归属到已有工具槽 → 必须开启新 item，此时 call_id 不可缺失。
+			if tc == nil || strings.TrimSpace(tc.ID) == "" || strings.TrimSpace(tc.Name) == "" {
+				return nil, errors.New("responses: cannot start a tool call without call_id/name")
+			}
+			out = append(out, w.closeMessage()...)
+			var opened [][]byte
+			slot, opened = w.openFunctionItem(tc)
+			out = append(out, opened...)
 		}
 		if tc != nil {
 			if tc.Name != "" {
-				w.current.functionName = tc.Name
-				w.current.toolType = inferToolType(tc.Name)
+				slot.functionName = tc.Name
+				slot.toolType = inferToolType(tc.Name)
 				// 检测 FREEFORM 工具：apply_patch 等工具的参数需缓冲后提取 input 字段。
 				if isFreeformTool(tc.Name, nil) {
-					w.current.freeformBuffering = true
+					slot.freeformBuffering = true
 				}
 			}
 			if tc.ID != "" {
-				w.current.functionID = tc.ID
+				slot.functionID = tc.ID
 				w.functionID = tc.ID
 				w.recordFunctionID(tc.ID)
 			}
-			w.current.functionArgs += args
+			slot.functionArgs += args
 		}
-		// FREEFORM 工具：不逐帧下发参数，累积后在 closeCurrentItem 提取 input。
-		if !w.current.freeformBuffering {
-			out = append(out, w.buildFunctionDeltaEvent(args))
+		// FREEFORM 工具：不逐帧下发参数，累积后在收尾时提取 input。
+		if !slot.freeformBuffering {
+			out = append(out, w.buildFunctionDeltaEventFor(slot, slot.outputIndex, args))
 		}
 		return out, nil
 
@@ -741,7 +762,7 @@ func (w *responsesUserWriter) Write(ev *public.CanonicalStreamEvent) ([][]byte, 
 			// 空回复时也必须先发 response.created，再发 response.completed。
 			out = append(out, w.ensureResponseCreated()...)
 		}
-		out = append(out, w.closeCurrentItem()...)
+		out = append(out, w.closeAllItems()...)
 		out = append(out, w.buildCompletedEvent()...)
 		w.completedSent = true
 		return out, nil
@@ -795,7 +816,7 @@ func (w *responsesUserWriter) Flush() ([][]byte, error) {
 		w.startResponse()
 	}
 	out := w.ensureResponseCreated()
-	out = append(out, w.closeCurrentItem()...)
+	out = append(out, w.closeAllItems()...)
 	out = append(out, w.buildCompletedEvent()...)
 	w.completedSent = true
 	return out, nil
@@ -808,9 +829,11 @@ func (w *responsesUserWriter) startResponse() {
 	w.createdAt = timeNowUnix()
 }
 
-// curOutputIndex 返回当前 item 的 output_index（= 已完成的 item 数量）。
-func (w *responsesUserWriter) curOutputIndex() int {
-	return len(w.items)
+// addSlot 把新 item 追加到槽位表，返回其稳定 output_index。
+func (w *responsesUserWriter) addSlot(it *responsesStreamItem) int {
+	it.outputIndex = len(w.slots)
+	w.slots = append(w.slots, it)
+	return it.outputIndex
 }
 
 // ensureResponseCreated 确保 response.created 仅发出一次。
@@ -847,16 +870,18 @@ func (w *responsesUserWriter) ensureResponseCreated() [][]byte {
 // openMessageItem 开启一个新的 message item（含 content_part）。
 func (w *responsesUserWriter) openMessageItem() [][]byte {
 	out := w.ensureResponseCreated()
-	w.current = &responsesStreamItem{
+	it := &responsesStreamItem{
 		itemType: "message",
 		id:       "msg_" + randSuffix(),
 	}
-	out = append(out, w.buildOutputItemAdded(), w.buildContentPartAdded())
+	w.addSlot(it)
+	w.currentMessage = it
+	out = append(out, w.buildOutputItemAdded(it), w.buildContentPartAdded(it))
 	return out
 }
 
-// openFunctionItem 开启一个新的工具调用 item。
-func (w *responsesUserWriter) openFunctionItem(tc *public.CanonicalToolCall) [][]byte {
+// openFunctionItem 开启一个新的工具调用 item，返回该槽位与事件。
+func (w *responsesUserWriter) openFunctionItem(tc *public.CanonicalToolCall) (*responsesStreamItem, [][]byte) {
 	out := w.ensureResponseCreated()
 	name, id, toolType := "", "", "function"
 	if tc != nil {
@@ -864,36 +889,105 @@ func (w *responsesUserWriter) openFunctionItem(tc *public.CanonicalToolCall) [][
 		// 防御纵深：name 为空时兜底为 "function"，避免向 Codex 输出空 name 的
 		// function_call item（与 openai.go BuildUpstreamRequest 的兜底保持一致）。
 		// 正常情况下上游解析层（ParseRequest / responsesMessageToCanonical）已保证
-		// name 非空，此处仅作为最后一道闸，防止未来解析层被绕过时静默产出空 name。
-		if strings.TrimSpace(name) == "" {
-			name = "function"
-		}
+		// // name 非空，此处仅作为最后一道闸，防止未来解析层被绕过时静默产出空 name。
+		// if strings.TrimSpace(name) == "" {
+		// 	name = "function"
+		// }
 		toolType = inferToolType(name)
 	}
-	w.current = &responsesStreamItem{
+	it := &responsesStreamItem{
 		itemType:     mappedToolItemType(toolType),
 		id:           "fc_" + randSuffix(),
 		functionName: name,
 		functionID:   id,
 		toolType:     toolType,
 	}
+	w.addSlot(it)
+	w.toolSlots = append(w.toolSlots, it)
+	if tc != nil && tc.Index != nil {
+		if w.toolsByIndex == nil {
+			w.toolsByIndex = make(map[int]*responsesStreamItem)
+		}
+		w.toolsByIndex[*tc.Index] = it
+	}
 	if id != "" {
 		w.functionID = id
 		w.recordFunctionID(id)
 	}
-	out = append(out, w.buildOutputItemAdded())
+	out = append(out, w.buildOutputItemAdded(it))
+	return it, out
+}
+
+// resolveToolSlot 把工具增量归属到已有槽位。
+// 优先按 Chat 工具序号（Index）匹配；其次按 call_id 匹配；两者都缺失时在只有
+// 一个未关闭工具槽的情况下兜底（兼容上游续帧不带身份）。
+func (w *responsesUserWriter) resolveToolSlot(tc *public.CanonicalToolCall) *responsesStreamItem {
+	if tc == nil {
+		return w.soleOpenToolSlot()
+	}
+	if tc.Index != nil {
+		if it := w.toolsByIndex[*tc.Index]; it != nil && !it.closed {
+			return it
+		}
+		// 序号已知但无对应槽位 → 这是一个新调用，必须开启新 item。
+		return nil
+	}
+	if tc.ID != "" {
+		for _, it := range w.toolSlots {
+			if !it.closed && it.functionID == tc.ID {
+				return it
+			}
+		}
+		return nil
+	}
+	return w.soleOpenToolSlot()
+}
+
+// soleOpenToolSlot 返回唯一未关闭的工具槽；存在多个候选时返回 nil（无法安全归属）。
+func (w *responsesUserWriter) soleOpenToolSlot() *responsesStreamItem {
+	var found *responsesStreamItem
+	for _, it := range w.toolSlots {
+		if it.closed {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = it
+	}
+	return found
+}
+
+// closeMessage 收尾当前打开的 message item（若有）。
+func (w *responsesUserWriter) closeMessage() [][]byte {
+	if w.currentMessage == nil {
+		return nil
+	}
+	cur := w.currentMessage
+	w.currentMessage = nil
+	return w.closeItem(cur)
+}
+
+// closeAllItems 按槽位顺序收尾全部未关闭 item，每项只关闭一次。
+func (w *responsesUserWriter) closeAllItems() [][]byte {
+	var out [][]byte
+	for _, it := range w.slots {
+		if it.closed {
+			continue
+		}
+		out = append(out, w.closeItem(it)...)
+	}
+	w.currentMessage = nil
 	return out
 }
 
-// closeCurrentItem 收尾当前 item（message 额外发 output_text.done / content_part.done），
-// 归入 items 并返回事件。
-func (w *responsesUserWriter) closeCurrentItem() [][]byte {
-	if w.current == nil {
+// closeItem 收尾单个 item（message 额外发 output_text.done / content_part.done）。
+func (w *responsesUserWriter) closeItem(cur *responsesStreamItem) [][]byte {
+	if cur == nil || cur.closed {
 		return nil
 	}
-	cur := w.current
-	w.current = nil
-	idx := w.curOutputIndex()
+	cur.closed = true
+	idx := cur.outputIndex
 	var out [][]byte
 	if cur.itemType == "message" {
 		out = append(out, w.buildTextDone(cur, idx), w.buildContentPartDone(cur, idx))
@@ -907,7 +1001,6 @@ func (w *responsesUserWriter) closeCurrentItem() [][]byte {
 		}
 	}
 	out = append(out, w.buildOutputItemDone(cur, idx))
-	w.items = append(w.items, cur)
 	return out
 }
 
@@ -956,20 +1049,20 @@ func streamItemToMap(it *responsesStreamItem) map[string]any {
 	return item
 }
 
-func (w *responsesUserWriter) buildOutputItemAdded() []byte {
+func (w *responsesUserWriter) buildOutputItemAdded(it *responsesStreamItem) []byte {
 	item := map[string]any{
-		"id":     w.current.id,
-		"type":   w.current.itemType,
+		"id":     it.id,
+		"type":   it.itemType,
 		"status": "in_progress",
 	}
-	if w.current.itemType == "message" {
+	if it.itemType == "message" {
 		item["role"] = "assistant"
 		item["content"] = []any{}
 	} else {
-		item["name"] = w.current.functionName
-		item["call_id"] = w.current.functionID
+		item["name"] = it.functionName
+		item["call_id"] = it.functionID
 		// 不同工具类型使用各自的字段约定（in_progress 阶段先给空值占位）。
-		switch w.current.itemType {
+		switch it.itemType {
 		case "custom_tool_call":
 			item["input"] = ""
 		case "web_search_call":
@@ -980,19 +1073,19 @@ func (w *responsesUserWriter) buildOutputItemAdded() []byte {
 	}
 	ev := map[string]any{
 		"type":         "response.output_item.added",
-		"output_index": w.curOutputIndex(),
+		"output_index": it.outputIndex,
 		"item":         item,
 	}
 	b, _ := json.Marshal(ev)
 	return b
 }
 
-func (w *responsesUserWriter) buildContentPartAdded() []byte {
+func (w *responsesUserWriter) buildContentPartAdded(it *responsesStreamItem) []byte {
 	ev := map[string]any{
 		"type":          "response.content_part.added",
-		"item_id":       w.current.id,
-		"output_index":  w.curOutputIndex(),
-		"content_index": w.current.contentIndex,
+		"item_id":       it.id,
+		"output_index":  it.outputIndex,
+		"content_index": it.contentIndex,
 		"part": map[string]any{
 			"type":        "output_text",
 			"text":        "",
@@ -1003,38 +1096,21 @@ func (w *responsesUserWriter) buildContentPartAdded() []byte {
 	return b
 }
 
-func (w *responsesUserWriter) buildTextDeltaEvent(delta string) []byte {
+func (w *responsesUserWriter) buildTextDeltaEvent(it *responsesStreamItem, delta string) []byte {
 	ev := map[string]any{
 		"type":          "response.output_text.delta",
-		"item_id":       w.current.id,
-		"output_index":  w.curOutputIndex(),
-		"content_index": w.current.contentIndex,
+		"item_id":       it.id,
+		"output_index":  it.outputIndex,
+		"content_index": it.contentIndex,
 		"delta":         delta,
 	}
 	b, _ := json.Marshal(ev)
 	return b
 }
 
-// buildFunctionDeltaEvent 构建工具调用参数增量事件。
+// buildFunctionDeltaEventFor 构建工具调用参数增量事件。
 // custom_tool_call 用 response.custom_tool_call_input.delta（Codex 要求），
 // 其他用 response.function_call_arguments.delta。
-func (w *responsesUserWriter) buildFunctionDeltaEvent(delta string) []byte {
-	evType := "response.function_call_arguments.delta"
-	if w.current != nil && w.current.itemType == "custom_tool_call" {
-		evType = "response.custom_tool_call_input.delta"
-	}
-	ev := map[string]any{
-		"type":         evType,
-		"item_id":      w.current.id,
-		"output_index": w.curOutputIndex(),
-		"delta":        delta,
-	}
-	b, _ := json.Marshal(ev)
-	return b
-}
-
-// buildFunctionDeltaEventFor 与 buildFunctionDeltaEvent 类似，但使用指定的 item 和 index。
-// 用于 closeCurrentItem 中 w.current 已被置 nil 的场景（如 FREEFORM 工具提取后下发）。
 func (w *responsesUserWriter) buildFunctionDeltaEventFor(cur *responsesStreamItem, idx int, delta string) []byte {
 	evType := "response.function_call_arguments.delta"
 	if cur.itemType == "custom_tool_call" {
@@ -1088,15 +1164,15 @@ func (w *responsesUserWriter) buildOutputItemDone(cur *responsesStreamItem, idx 
 	return b
 }
 
-// buildCompletedEvent 合成 response.completed，output 按序包含所有 item。
+// buildCompletedEvent 合成终止事件，output 按槽位顺序包含所有 item。
+// 正常结束发 response.completed；被 max_output_tokens / 内容过滤截断时发
+// response.incomplete，否则客户端看到的是“完成但输出为空”，既无法判断被截断
+// 也无法据此重试。
 func (w *responsesUserWriter) buildCompletedEvent() [][]byte {
-	output := make([]any, 0, len(w.items))
-	for _, it := range w.items {
+	output := make([]any, 0, len(w.slots))
+	for _, it := range w.slots {
 		output = append(output, streamItemToMap(it))
 	}
-	// 注意：不能硬编码 "completed"。上游 finish_reason=length（如 max_output_tokens
-	// 过小、被推理过程吃满）时必须是 incomplete，否则客户端看到的是
-	// “完成但输出为空”，既无法判断被截断也无法据此重试。
 	status := canonicalFinishToResponsesStatus(w.finishReason)
 	response := map[string]any{
 		"id":         w.responseID,
@@ -1112,13 +1188,15 @@ func (w *responsesUserWriter) buildCompletedEvent() [][]byte {
 			"input_tokens_details": map[string]any{"cached_tokens": w.usage.CachedTokens},
 		},
 	}
+	evType := "response.completed"
 	if status == "incomplete" {
+		evType = "response.incomplete"
 		response["incomplete_details"] = map[string]any{
 			"reason": responsesIncompleteReason(w.finishReason),
 		}
 	}
 	completed := map[string]any{
-		"type":     "response.completed",
+		"type":     evType,
 		"response": response,
 	}
 	b, _ := json.Marshal(completed)
@@ -1135,48 +1213,167 @@ type responsesAccumulator struct {
 	done            bool
 	toolsByOutput   map[int]*responseStreamTool
 	toolsByItemID   map[string]*responseStreamTool
-	pendingArgs     map[int]string
+	pendingArgs     []responseToolArgs
+	nextToolIndex   int
+	frameNumber     uint64
 }
 
 type responseStreamTool struct {
-	callID string
-	name   string
-	args   string
+	streamTool
+	responseToolRef
+	args responseArgsState
+}
+
+type responseToolRef struct {
+	ItemID      string `json:"item_id"`
+	OutputIndex *int   `json:"output_index"`
+}
+
+func (ref responseToolRef) matches(other responseToolRef) bool {
+	return (ref.ItemID != "" && ref.ItemID == other.ItemID) ||
+		(ref.OutputIndex != nil && other.OutputIndex != nil && *ref.OutputIndex == *other.OutputIndex)
+}
+
+func (ref *responseToolRef) merge(other responseToolRef) error {
+	if (ref.ItemID != "" && other.ItemID != "" && ref.ItemID != other.ItemID) ||
+		(ref.OutputIndex != nil && other.OutputIndex != nil && *ref.OutputIndex != *other.OutputIndex) {
+		return errors.New("responses: conflicting tool item_id and output_index")
+	}
+	if ref.ItemID == "" {
+		ref.ItemID = other.ItemID
+	}
+	if ref.OutputIndex == nil {
+		ref.OutputIndex = other.OutputIndex
+	}
+	return nil
+}
+
+type responseStreamToolItem struct {
+	Type      string          `json:"type"`
+	ID        string          `json:"id"`
+	CallID    string          `json:"call_id"`
+	Name      string          `json:"name"`
+	Arguments *string         `json:"arguments"`
+	Input     *string         `json:"input"`
+	Action    json.RawMessage `json:"action"`
+}
+
+func (item responseStreamToolItem) argumentSnapshot() *string {
+	if item.Type == "custom_tool_call" && item.Input != nil {
+		return item.Input
+	}
+	if item.Arguments != nil && (item.Type != "web_search_call" || *item.Arguments != "") {
+		return item.Arguments
+	}
+	if len(item.Action) > 0 && string(item.Action) != "null" {
+		args := string(compactJSON(item.Action))
+		return &args
+	}
+	return item.Arguments
+}
+
+type responseArgsKind uint8
+
+const (
+	responseArgsDelta responseArgsKind = iota
+	responseArgsSnapshot
+	responseArgsLegacyCustomDone
+)
+
+type responseToolArgs struct {
+	responseToolRef
+	value *string
+	kind  responseArgsKind
+	frame uint64
+}
+
+func (part responseToolArgs) hasArguments() bool {
+	return part.value != nil && (part.kind == responseArgsSnapshot || *part.value != "")
+}
+
+type responseArgsState struct {
+	value     string
+	lastFrame uint64
+}
+
+func (s *responseArgsState) apply(part responseToolArgs, initial bool) error {
+	if !part.hasArguments() {
+		return nil
+	}
+	next := *part.value
+	switch part.kind {
+	case responseArgsSnapshot:
+		// 迟到的 output_item.added 可能只携带已处理参数的初始前缀。
+		if initial && strings.HasPrefix(s.value, next) {
+			return nil
+		}
+		if !strings.HasPrefix(next, s.value) {
+			return errors.New("responses: conflicting tool arguments snapshot")
+		}
+	case responseArgsLegacyCustomDone:
+		// 兼容旧供应商在 arguments 中发送完整输入或尾段。
+		if strings.HasSuffix(s.value, next) {
+			return nil
+		}
+		if !strings.HasPrefix(next, s.value) {
+			next = s.value + next
+		}
+	default:
+		next = s.value + next
+	}
+	if next != s.value {
+		if part.frame < s.lastFrame {
+			return errors.New("responses: cannot insert tool arguments before already emitted arguments")
+		}
+		s.value, s.lastFrame = next, part.frame
+	}
+	return nil
 }
 
 func (a *responsesAccumulator) Feed(data []byte) ([]*public.CanonicalStreamEvent, error) {
 	var ev struct {
-		Type        string          `json:"type"`
-		Delta       string          `json:"delta"`
-		Arguments   string          `json:"arguments"`
-		ItemID      string          `json:"item_id"`
-		OutputIndex *int            `json:"output_index"`
-		Response    json.RawMessage `json:"response"`
-		Item        json.RawMessage `json:"item"`
+		responseToolRef
+		Type      string          `json:"type"`
+		Delta     string          `json:"delta"`
+		Arguments *string         `json:"arguments"`
+		Input     *string         `json:"input"`
+		Response  json.RawMessage `json:"response"`
+		Item      json.RawMessage `json:"item"`
 	}
 	if err := json.Unmarshal(data, &ev); err != nil {
 		return nil, err
 	}
+	a.frameNumber++
 
 	switch ev.Type {
 	case "response.output_text.delta":
 		return []*public.CanonicalStreamEvent{{Type: public.StreamEventTextDelta, Text: ev.Delta}}, nil
 
 	case "response.output_item.added", "response.output_item.done":
-		var item responsesItem
+		var item responseStreamToolItem
 		if err := json.Unmarshal(ev.Item, &item); err != nil {
 			return nil, err
 		}
 		if item.Type == "function_call" || item.Type == "custom_tool_call" || item.Type == "web_search_call" {
-			return a.addTool(item, ev.OutputIndex)
+			return a.addTool(item, ev.responseToolRef, ev.Type == "response.output_item.added")
 		}
 		return nil, nil
 
 	case "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
-		return a.addToolArgs(ev.ItemID, ev.OutputIndex, ev.Delta)
+		return a.addToolArgs(ev.responseToolRef, &ev.Delta, responseArgsDelta)
 
-	case "response.function_call_arguments.done", "response.custom_tool_call_input.done":
-		return a.completeToolArgs(ev.ItemID, ev.OutputIndex, ev.Arguments)
+	case "response.function_call_arguments.done":
+		// 标准字段是 arguments；部分供应商用 input 承载完整快照。
+		if ev.Arguments != nil {
+			return a.addToolArgs(ev.responseToolRef, ev.Arguments, responseArgsSnapshot)
+		}
+		return a.addToolArgs(ev.responseToolRef, ev.Input, responseArgsSnapshot)
+
+	case "response.custom_tool_call_input.done":
+		if ev.Input != nil {
+			return a.addToolArgs(ev.responseToolRef, ev.Input, responseArgsSnapshot)
+		}
+		return a.addToolArgs(ev.responseToolRef, ev.Arguments, responseArgsLegacyCustomDone)
 
 	case "response.completed", "response.incomplete", "response.done":
 		a.done = true
@@ -1214,106 +1411,147 @@ func (a *responsesAccumulator) Feed(data []byte) ([]*public.CanonicalStreamEvent
 	}
 }
 
-func (a *responsesAccumulator) addTool(item responsesItem, outputIndex *int) ([]*public.CanonicalStreamEvent, error) {
+func (a *responsesAccumulator) addTool(item responseStreamToolItem, ref responseToolRef, initial bool) ([]*public.CanonicalStreamEvent, error) {
+	if err := ref.merge(responseToolRef{ItemID: item.ID}); err != nil {
+		return nil, err
+	}
+	if ref.ItemID == "" && ref.OutputIndex == nil {
+		return nil, errors.New("responses: tool item is missing item_id and output_index")
+	}
+	tool, err := a.findTool(&ref)
+	if err != nil {
+		return nil, err
+	}
+	part := responseToolArgs{responseToolRef: ref, value: item.argumentSnapshot(), kind: responseArgsSnapshot, frame: a.frameNumber}
+	ref, args, err := a.reconcileToolArgs(tool, part, initial)
+	if err != nil {
+		return nil, err
+	}
+	if tool == nil {
+		id := firstNonEmpty(item.CallID, ref.ItemID)
+		if strings.TrimSpace(id) == "" {
+			return nil, errors.New("responses: missing tool call ID")
+		}
+		tool = &responseStreamTool{streamTool: streamTool{id: id, index: a.nextToolIndex}}
+		a.nextToolIndex++
+	}
+	if tool.name == "" {
+		tool.name = item.Name
+		tool.toolType = inferToolType(item.Name)
+	}
+	return a.publishToolArgs(tool, ref, args), nil
+}
+
+func (a *responsesAccumulator) findTool(ref *responseToolRef) (*responseStreamTool, error) {
+	tool := a.toolsByItemID[ref.ItemID]
+	if ref.OutputIndex != nil {
+		if indexed := a.toolsByOutput[*ref.OutputIndex]; indexed != nil {
+			if tool != nil && tool != indexed {
+				return nil, errors.New("responses: tool item_id and output_index refer to different calls")
+			}
+			tool = indexed
+		}
+	}
+	if tool != nil {
+		if err := ref.merge(tool.responseToolRef); err != nil {
+			return nil, err
+		}
+	}
+	return tool, nil
+}
+
+func (a *responsesAccumulator) addToolArgs(ref responseToolRef, value *string, kind responseArgsKind) ([]*public.CanonicalStreamEvent, error) {
+	part := responseToolArgs{responseToolRef: ref, value: value, kind: kind, frame: a.frameNumber}
+	if ref.ItemID == "" && ref.OutputIndex == nil {
+		if part.hasArguments() {
+			return nil, errors.New("responses: tool arguments are missing item_id and output_index")
+		}
+		return nil, nil
+	}
+	tool, err := a.findTool(&part.responseToolRef)
+	if err != nil {
+		return nil, err
+	}
+	if tool == nil {
+		// 即使没有参数，同时携带两种标识的帧也可能用于关联早到分片。
+		if part.hasArguments() || (ref.ItemID != "" && ref.OutputIndex != nil) {
+			a.pendingArgs = append(a.pendingArgs, part)
+		}
+		return nil, nil
+	}
+	ref, args, err := a.reconcileToolArgs(tool, part, false)
+	if err != nil {
+		return nil, err
+	}
+	return a.publishToolArgs(tool, ref, args), nil
+}
+
+func (a *responsesAccumulator) reconcileToolArgs(tool *responseStreamTool, part responseToolArgs, initial bool) (responseToolRef, responseArgsState, error) {
+	ref := part.responseToolRef
+	var args responseArgsState
+	if tool != nil {
+		args = tool.args
+	}
+	// 先补齐标识，再从头按到达顺序对账。最早的分片可能只携带刚补齐的标识。
+	if ref.ItemID == "" || ref.OutputIndex == nil {
+		for _, pending := range a.pendingArgs {
+			if ref.matches(pending.responseToolRef) {
+				if err := ref.merge(pending.responseToolRef); err != nil {
+					return ref, args, err
+				}
+				if ref.ItemID != "" && ref.OutputIndex != nil {
+					break
+				}
+			}
+		}
+	}
+	replay := func(state responseArgsState) (responseArgsState, error) {
+		for _, pending := range a.pendingArgs {
+			if !ref.matches(pending.responseToolRef) {
+				continue
+			}
+			if err := ref.merge(pending.responseToolRef); err != nil {
+				return state, err
+			}
+			if err := state.apply(pending, false); err != nil {
+				return state, err
+			}
+		}
+		return state, nil
+	}
+	reconciled, err := replay(args)
+	if err == nil {
+		err = reconciled.apply(part, initial)
+	}
+	if err != nil && tool == nil && initial && part.value != nil && *part.value != "" {
+		// 登记帧可能提供缓冲增量之前的初始参数。尚未写出时才允许补前缀。
+		reconciled, err = replay(responseArgsState{value: *part.value})
+	}
+	return ref, reconciled, err
+}
+
+func (a *responsesAccumulator) publishToolArgs(tool *responseStreamTool, ref responseToolRef, args responseArgsState) []*public.CanonicalStreamEvent {
 	if a.toolsByOutput == nil {
 		a.toolsByOutput = make(map[int]*responseStreamTool)
 		a.toolsByItemID = make(map[string]*responseStreamTool)
 	}
-	if a.pendingArgs == nil {
-		a.pendingArgs = make(map[int]string)
+	if ref.OutputIndex != nil {
+		a.toolsByOutput[*ref.OutputIndex] = tool
 	}
-	itemID := item.ID
-	tool := a.toolsByItemID[itemID]
-	if tool == nil && outputIndex != nil {
-		tool = a.toolsByOutput[*outputIndex]
+	if ref.ItemID != "" {
+		a.toolsByItemID[ref.ItemID] = tool
 	}
-	if tool == nil {
-		tool = &responseStreamTool{}
-	}
-	tool.callID = firstNonEmpty(item.CallID, item.ID)
-	tool.name = item.Name
-	args := streamToolArgs(item)
-	if args != "" {
-		tool.args = args
-	}
-	if outputIndex != nil {
-		a.toolsByOutput[*outputIndex] = tool
-		if pending := a.pendingArgs[*outputIndex]; pending != "" {
-			tool.args += pending
-			delete(a.pendingArgs, *outputIndex)
-		}
-	}
-	if itemID != "" {
-		a.toolsByItemID[itemID] = tool
-	}
+	tool.responseToolRef = ref
+	a.pendingArgs = slices.DeleteFunc(a.pendingArgs, func(part responseToolArgs) bool {
+		return ref.matches(part.responseToolRef)
+	})
 	a.sawFunctionCall = true
-	return []*public.CanonicalStreamEvent{{
-		Type:     public.StreamEventToolCallDelta,
-		ToolCall: &public.CanonicalToolCall{ID: tool.callID, Name: tool.name, Arguments: marshalString(tool.args)},
-	}}, nil
-}
-
-func (a *responsesAccumulator) addToolArgs(itemID string, outputIndex *int, args string) ([]*public.CanonicalStreamEvent, error) {
-	if args == "" {
-		return nil, nil
+	suffix := args.value[len(tool.args.value):]
+	tool.args = args
+	if tool.started && suffix == "" {
+		return nil
 	}
-	var tool *responseStreamTool
-	if itemID != "" && a.toolsByItemID != nil {
-		tool = a.toolsByItemID[itemID]
-	}
-	if tool == nil && outputIndex != nil && a.toolsByOutput != nil {
-		tool = a.toolsByOutput[*outputIndex]
-	}
-	if tool == nil {
-		if outputIndex != nil {
-			if a.pendingArgs == nil {
-				a.pendingArgs = make(map[int]string)
-			}
-			a.pendingArgs[*outputIndex] += args
-		}
-		return nil, nil
-	}
-	tool.args += args
-	return []*public.CanonicalStreamEvent{{
-		Type:     public.StreamEventToolCallDelta,
-		ToolCall: &public.CanonicalToolCall{Arguments: marshalString(args)},
-	}}, nil
-}
-
-func (a *responsesAccumulator) completeToolArgs(itemID string, outputIndex *int, args string) ([]*public.CanonicalStreamEvent, error) {
-	if args == "" {
-		return nil, nil
-	}
-	var tool *responseStreamTool
-	if itemID != "" && a.toolsByItemID != nil {
-		tool = a.toolsByItemID[itemID]
-	}
-	if tool == nil && outputIndex != nil && a.toolsByOutput != nil {
-		tool = a.toolsByOutput[*outputIndex]
-	}
-	if tool == nil {
-		return a.addToolArgs(itemID, outputIndex, args)
-	}
-	if tool.args == args || strings.HasSuffix(tool.args, args) {
-		return nil, nil
-	}
-	if strings.HasPrefix(args, tool.args) {
-		return a.addToolArgs(itemID, outputIndex, args[len(tool.args):])
-	}
-	return a.addToolArgs(itemID, outputIndex, args)
-}
-
-func streamToolArgs(item responsesItem) string {
-	if item.Type == "custom_tool_call" && item.Input != "" {
-		return item.Input
-	}
-	if item.Arguments != "" {
-		return item.Arguments
-	}
-	if len(item.Action) > 0 {
-		return string(compactJSON(item.Action))
-	}
-	return ""
+	return []*public.CanonicalStreamEvent{tool.delta(suffix)}
 }
 
 func (a *responsesAccumulator) Flush() (*public.CanonicalStreamEvent, error) {
