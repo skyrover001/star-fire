@@ -27,7 +27,9 @@ type TrendDB struct {
 
 // NewTrendDB initializes a new TrendDB instance and migrates the Trend model.
 func NewTrendDB(db *gorm.DB) *TrendDB {
-	db.AutoMigrate(&Trend{})
+	if err := db.AutoMigrate(&Trend{}); err != nil {
+		log.Fatalf("迁移Trend表失败: %v", err)
+	}
 	return &TrendDB{db: db}
 }
 

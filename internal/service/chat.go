@@ -150,7 +150,7 @@ func HandleChatRequest(c *gin.Context, server *models.Server) {
 		estimatedTokens := models.EstimateTokens(request.Messages)
 
 		// 限流 key：优先用 API Key，其次用用户 ID
-		limitKey := userIDStr
+		var limitKey string
 		if apiKeyID, ok := c.Get("api_key_id"); ok && apiKeyID.(string) != "" {
 			limitKey = "key:" + apiKeyID.(string)
 		} else {
@@ -871,7 +871,9 @@ func handleStreamChatResponse(c *gin.Context, server *models.Server, fingerPrint
 				chatResponse.Usage.TotalTokens, cachedTokens, clientID, ippm, oppm, cippm)
 
 			// 收到 usage 后发送 [DONE] 并结束
-			_, err = c.Writer.Write([]byte("data: [DONE]\n\n"))
+			if _, werr := c.Writer.Write([]byte("data: [DONE]\n\n")); werr != nil {
+				log.Println("Error while writing [DONE]:", werr)
+			}
 			c.Writer.Flush()
 			cleanupChatRequest(server, fingerPrint, clientID, conn)
 			return true
@@ -902,7 +904,9 @@ func handleStreamChatResponse(c *gin.Context, server *models.Server, fingerPrint
 				recordTokenUsage(c, server, fingerPrint, reqModel,
 					promptTokens, completionTokens, totalTokens, cachedTokens, clientID, ippm, oppm, cippm)
 
-				_, err = c.Writer.Write([]byte("data: [DONE]\n\n"))
+				if _, werr := c.Writer.Write([]byte("data: [DONE]\n\n")); werr != nil {
+					log.Println("Error while writing [DONE]:", werr)
+				}
 				c.Writer.Flush()
 				cleanupChatRequest(server, fingerPrint, clientID, conn)
 				return true

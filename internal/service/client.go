@@ -291,12 +291,3 @@ func handleChatMessage(client *models.Client, message public.WSMessage) {
 		client.MessageChan <- &chatResponse
 	}
 }
-
-func getClientByFingerprint(server *models.Server, fingerprint string) (*models.Client, error) {
-	clientID, err := server.ClientFingerprintDB.GetClientID(fingerprint)
-	if err != nil {
-		return nil, fmt.Errorf("获取客户端ID失败: %w", err)
-	}
-
-	return server.ClientDB.GetClient(clientID)
-}

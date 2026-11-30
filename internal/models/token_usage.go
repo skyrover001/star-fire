@@ -49,10 +49,11 @@ type TokenUsageDB struct {
 // NewTokenUsageDB
 func NewTokenUsageDB(db *gorm.DB) *TokenUsageDB {
 	// AutoMigrate will create the table if it doesn't exist
-	err := db.AutoMigrate(&TokenUsage{})
+	if err := db.AutoMigrate(&TokenUsage{}); err != nil {
+		return nil
+	}
 	// and ModelPrice{}
-	err = db.AutoMigrate(&ModelPrice{})
-	if err != nil {
+	if err := db.AutoMigrate(&ModelPrice{}); err != nil {
 		return nil
 	}
 

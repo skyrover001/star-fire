@@ -829,11 +829,6 @@ func (w *responsesUserWriter) startResponse() {
 	w.createdAt = timeNowUnix()
 }
 
-// curOutputIndex 返回下一个新 item 的 output_index（= 已分配的槽位数量）。
-func (w *responsesUserWriter) curOutputIndex() int {
-	return len(w.slots)
-}
-
 // addSlot 把新 item 追加到槽位表，返回其稳定 output_index。
 func (w *responsesUserWriter) addSlot(it *responsesStreamItem) int {
 	it.outputIndex = len(w.slots)

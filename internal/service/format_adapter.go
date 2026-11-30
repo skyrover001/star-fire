@@ -119,7 +119,7 @@ func HandleMultiFormatChatRequest(c *gin.Context, server *models.Server, userFor
 		membership := server.UserDB.GetEffectiveMembership(userIDStr)
 		cfg := rateLimitConfigFor(membership)
 		estimatedTokens := estimateCanonicalTokens(canonical)
-		limitKey := userIDStr
+		var limitKey string
 		if apiKeyID, ok := c.Get("api_key_id"); ok && apiKeyID.(string) != "" {
 			limitKey = "key:" + apiKeyID.(string)
 		} else {

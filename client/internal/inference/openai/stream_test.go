@@ -244,7 +244,7 @@ func TestNodeSDKPreflight(t *testing.T) {
 		model string
 		want  error
 	}{
-		{openai.GPT3Davinci, openai.ErrChatCompletionInvalidModel},
+		{"davinci", openai.ErrChatCompletionInvalidModel},
 		{openai.O3, openai.ErrReasoningModelMaxTokensDeprecated},
 	} {
 		t.Run(tt.model, func(t *testing.T) {

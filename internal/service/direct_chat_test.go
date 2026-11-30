@@ -469,7 +469,9 @@ func TestDirectChatMixedToolStream(t *testing.T) {
 	body := chatSSE(mixedToolChatFrames(), true)
 	upstream := mockDirectBackend(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		io.WriteString(w, body)
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Errorf("write body: %v", err)
+		}
 	})
 	ctx, recorder := newDirectGin()
 	backend := &models.DirectBackend{ID: "mixed", BaseURL: upstream.URL}

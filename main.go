@@ -379,7 +379,9 @@ func main() {
 		log.Println("Shutting down server...")
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			log.Printf("Server shutdown error: %v", err)
+		}
 	}()
 
 	log.Println("Starting server on", configs.Config.ServerPort)
