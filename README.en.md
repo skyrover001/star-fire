@@ -88,8 +88,9 @@ Run `make install` to compile and install. After completion, you will find execu
 2. Go to the Model Marketplace page, click "Register to Star Fire", and obtain a registration token
 3. Register the client:
 
-    - **Windows:** `starfire.exe -host {host} -token {register token} -ippm {input prices per million tokens, default 4.0} -oppm {output prices per million tokens, default 8.0}`
-    - **macOS:** `starfire -host {host} -token {register token} -ippm {input prices per million tokens, default 4.0} -oppm {output prices per million tokens, default 8.0}`
+    - **Windows:** `starfire.exe -host (host) -token {register token} -config ./config.json`
+    - **macOS:** `starfire -host (host) -token {register token} -config ./config.json`
+    - **Linux:** `./starfire -host (host) -token {register token} -config ./config.json`
 
 4. Run a model locally with ollama; the client will automatically push model info to the server and begin serving
 5. Check the Revenue page to view earnings from all your shared models
@@ -121,9 +122,9 @@ Price priority (highest to lowest): command-line flags > environment variables >
 1. Browse and select a model on the Model Marketplace page
 2. Go to the API Keys page to create and obtain an API key
 3. Use `/v1/models` to list all available models
-4. Use `/v1/chat/completions` for chatting
+4. Use `/v1/chat/completions` for OpenAI format, `/v1/responses` for Anthropic format, or `/v1/messages` for other formats, all models support all formats, and support streaming chat
 5. Check the Usage page to view your model usage details
 
 ### Demo
 
-http://111.228.58.164/
+http://43.142.192.254
