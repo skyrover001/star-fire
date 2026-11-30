@@ -3,6 +3,7 @@ package models
 import (
 	"errors"
 	"fmt"
+	"log"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -37,7 +38,9 @@ type UserDB struct {
 
 // NewUserDB
 func NewUserDB(db *gorm.DB) *UserDB {
-	db.AutoMigrate(&User{})
+	if err := db.AutoMigrate(&User{}); err != nil {
+		log.Fatalf("迁移User表失败: %v", err)
+	}
 	return &UserDB{db: db}
 }
 

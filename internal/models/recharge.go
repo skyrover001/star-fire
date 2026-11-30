@@ -2,6 +2,7 @@ package models
 
 import (
 	"errors"
+	"log"
 	"time"
 
 	"gorm.io/gorm"
@@ -27,7 +28,9 @@ type RechargeDB struct {
 
 // NewRechargeDB initializes a new RechargeDB
 func NewRechargeDB(db *gorm.DB) *RechargeDB {
-	db.AutoMigrate(&RechargeRecord{})
+	if err := db.AutoMigrate(&RechargeRecord{}); err != nil {
+		log.Fatalf("迁移RechargeRecord表失败: %v", err)
+	}
 	return &RechargeDB{db: db}
 }
 

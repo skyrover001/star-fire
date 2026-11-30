@@ -79,6 +79,9 @@ func (c *OpenAIConverter) ParseRequest(body []byte) (*public.CanonicalRequest, e
 		cr.Tools = append(cr.Tools, ct)
 	}
 
+	var pendingToolIDs []string
+	pendingUsed := 0
+
 	for _, m := range req.Messages {
 		// developer 视同 system（OpenAI Responses 的 developer 角色承载系统指令）。
 		if m.Role == openai.ChatMessageRoleSystem || m.Role == "developer" {
@@ -89,26 +92,51 @@ func (c *OpenAIConverter) ParseRequest(body []byte) (*public.CanonicalRequest, e
 
 		cm := public.CanonicalMessage{Role: m.Role, Name: m.Name}
 
+		if m.Role != openai.ChatMessageRoleTool {
+			pendingToolIDs = pendingToolIDs[:0]
+			pendingUsed = 0
+		}
+
 		if m.Role == openai.ChatMessageRoleTool {
 			// tool 消息：content 包成 tool_result 块，关联 tool_use id。
-			cm.ToolCallID = m.ToolCallID
+			// cm.ToolCallID = m.ToolCallID
+			// cm.Content = []public.CanonicalContent{{
+			// 	Type:    "tool_result",
+			// 	ID:      m.ToolCallID,
+			// 	Content: messageToBlocks(m),
+			// }}
+			id := strings.TrimSpace(m.ToolCallID)
+			if id == "" && pendingUsed < len(pendingToolIDs) {
+				// 兜底：tool 消息缺少 tool_call_id 时（如 Codex CLI 对不支持的
+				// 工具调用生成的 "unsupported call" 结果），从前面的 assistant
+				// 消息中找一个尚未被 tool 消息匹配的 tool_call.id 来关联。
+				id = pendingToolIDs[pendingUsed]
+				pendingUsed++
+			}
+			cm.ToolCallID = id
 			cm.Content = []public.CanonicalContent{{
 				Type:    "tool_result",
-				ID:      m.ToolCallID,
+				ID:      id,
 				Content: messageToBlocks(m),
 			}}
 		} else {
 			cm.Content = messageToBlocks(m)
 			// assistant 的工具调用：同时填充 Content 的 tool_use 块与 ToolCalls。
 			for _, tc := range m.ToolCalls {
+				id := strings.TrimSpace(tc.ID)
+				if id == "" {
+					// 兜底：确保 tool_call.id 非空。
+					id = "call_" + randSuffix()
+				}
+				pendingToolIDs = append(pendingToolIDs, id)
 				cm.ToolCalls = append(cm.ToolCalls, public.CanonicalToolCall{
-					ID:        tc.ID,
+					ID:        id,
 					Name:      tc.Function.Name,
 					Arguments: marshalString(tc.Function.Arguments),
 				})
 				cm.Content = append(cm.Content, public.CanonicalContent{
 					Type:  "tool_use",
-					ID:    tc.ID,
+					ID:    id,
 					Name:  tc.Function.Name,
 					Input: parseArgsToInput(tc.Function.Arguments),
 				})
@@ -522,27 +550,6 @@ func extractOpenAIReasoningField(data []byte) string {
 	return resp.Choices[0].Message.Reasoning
 }
 
-// extractStreamReasoningDelta 从原始流式 chunk JSON 中提取新版 vLLM 后端的
-// reasoning delta 字段（choices[0].delta.reasoning）。go-openai 只解析
-// delta.reasoning_content，新版后端改用 reasoning 字段名，SDK 不解析会导致
-// 思考增量被静默丢弃。这里从原始 JSON 兜底提取。
-func extractStreamReasoningDelta(line []byte) string {
-	var chunk struct {
-		Choices []struct {
-			Delta struct {
-				Reasoning string `json:"reasoning"`
-			} `json:"delta"`
-		} `json:"choices"`
-	}
-	if json.Unmarshal(line, &chunk) != nil {
-		return ""
-	}
-	if len(chunk.Choices) == 0 {
-		return ""
-	}
-	return chunk.Choices[0].Delta.Reasoning
-}
-
 // ParseUpstreamResponse 解析 OpenAI Chat 响应 → Canonical。
 func (c *OpenAIConverter) ParseUpstreamResponse(data []byte) (*public.CanonicalResponse, error) {
 	var resp openai.ChatCompletionResponse
@@ -630,67 +637,6 @@ func (c *OpenAIConverter) BuildResponse(cr *public.CanonicalResponse) ([]byte, e
 	return json.Marshal(resp)
 }
 
-// ParseUpstreamStreamEvent 解析单个 OpenAI 流式事件 → Canonical 流式事件。
-//
-// 输入 line 是单个 SSE 事件的 JSON payload（不含 `data: ` 前缀）或终止标记 `[DONE]`。
-// 本方法无状态：每个 chunk 独立转换，tool call 参数分片直出（不跨事件累积），
-// 累积拼接由消费方（适配层）完成。`[DONE]` 不产出事件（终止信息已由 usage/finish_reason
-// chunk 表达）。
-func (c *OpenAIConverter) ParseUpstreamStreamEvent(line []byte) (*public.CanonicalStreamEvent, error) {
-	s := strings.TrimSpace(string(line))
-	if s == "[DONE]" {
-		return nil, nil
-	}
-
-	var chunk openai.ChatCompletionStreamResponse
-	if err := json.Unmarshal(line, &chunk); err != nil {
-		return nil, err
-	}
-
-	// 带 usage 的结束 chunk（stream_options.include_usage=true）。
-	if chunk.Usage != nil {
-		u := usageToCanonical(*chunk.Usage)
-		ev := &public.CanonicalStreamEvent{Type: public.StreamEventDone, Usage: &u}
-		if len(chunk.Choices) > 0 {
-			ev.FinishReason = string(chunk.Choices[0].FinishReason)
-		}
-		return ev, nil
-	}
-
-	if len(chunk.Choices) == 0 {
-		return nil, nil
-	}
-
-	delta := chunk.Choices[0].Delta
-	finishReason := string(chunk.Choices[0].FinishReason)
-
-	if delta.ReasoningContent != "" {
-		return &public.CanonicalStreamEvent{Type: public.StreamEventThinkingDelta, Text: delta.ReasoningContent}, nil
-	}
-	// 新版 vLLM 后端的 reasoning delta 字段（go-openai 不解析，从原始 JSON 兜底提取）。
-	if rc := extractStreamReasoningDelta(line); rc != "" {
-		return &public.CanonicalStreamEvent{Type: public.StreamEventThinkingDelta, Text: rc}, nil
-	}
-	if delta.Content != "" {
-		return &public.CanonicalStreamEvent{Type: public.StreamEventTextDelta, Text: delta.Content}, nil
-	}
-	if len(delta.ToolCalls) > 0 {
-		tc := delta.ToolCalls[0]
-		return &public.CanonicalStreamEvent{
-			Type: public.StreamEventToolCallDelta,
-			ToolCall: &public.CanonicalToolCall{
-				ID:        tc.ID,
-				Name:      tc.Function.Name,
-				Arguments: marshalString(tc.Function.Arguments),
-			},
-		}, nil
-	}
-	if finishReason != "" {
-		return &public.CanonicalStreamEvent{Type: public.StreamEventDone, FinishReason: finishReason}, nil
-	}
-	return nil, nil
-}
-
 // BuildUserStreamEvent 将 Canonical 流式事件 → OpenAI 流式 chunk。
 func (c *OpenAIConverter) BuildUserStreamEvent(ev *public.CanonicalStreamEvent) ([]byte, error) {
 	chunk := openai.ChatCompletionStreamResponse{
@@ -710,16 +656,14 @@ func (c *OpenAIConverter) BuildUserStreamEvent(ev *public.CanonicalStreamEvent) 
 			Delta: openai.ChatCompletionStreamChoiceDelta{ReasoningContent: ev.Text},
 		}}
 	case public.StreamEventToolCallDelta:
-		if ev.ToolCall != nil {
+		if tc := ev.ToolCall; tc != nil {
+			call := openai.ToolCall{Index: tc.Index, Type: openai.ToolTypeFunction,
+				Function: openai.FunctionCall{Arguments: rawToString(tc.Arguments)}}
+			if !tc.Continuation {
+				call.ID, call.Function.Name = tc.ID, tc.Name
+			}
 			chunk.Choices = []openai.ChatCompletionStreamChoice{{
-				Index: 0,
-				Delta: openai.ChatCompletionStreamChoiceDelta{
-					ToolCalls: []openai.ToolCall{{
-						ID:       ev.ToolCall.ID,
-						Type:     openai.ToolTypeFunction,
-						Function: openai.FunctionCall{Name: ev.ToolCall.Name, Arguments: rawToString(ev.ToolCall.Arguments)},
-					}},
-				},
+				Index: 0, Delta: openai.ChatCompletionStreamChoiceDelta{ToolCalls: []openai.ToolCall{call}},
 			}}
 		}
 	case public.StreamEventDone:

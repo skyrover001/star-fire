@@ -49,10 +49,11 @@ type TokenUsageDB struct {
 // NewTokenUsageDB
 func NewTokenUsageDB(db *gorm.DB) *TokenUsageDB {
 	// AutoMigrate will create the table if it doesn't exist
-	err := db.AutoMigrate(&TokenUsage{})
+	if err := db.AutoMigrate(&TokenUsage{}); err != nil {
+		return nil
+	}
 	// and ModelPrice{}
-	err = db.AutoMigrate(&ModelPrice{})
-	if err != nil {
+	if err := db.AutoMigrate(&ModelPrice{}); err != nil {
 		return nil
 	}
 
@@ -731,6 +732,11 @@ type ModelMarketStat struct {
 	DirectCount  int64  `json:"direct_count"`
 	UserCount    int64  `json:"user_count"`
 	LastUsed     string `json:"last_used"`
+	// 供给来源拆分：direct（平台直连后端）vs personal（众包个人客户端）
+	DirectCalls    int64 `json:"direct_calls"`
+	DirectTokens   int64 `json:"direct_tokens"`
+	PersonalCalls  int64 `json:"personal_calls"`
+	PersonalTokens int64 `json:"personal_tokens"`
 }
 
 // PublicHomepageStats is the read-only aggregate displayed on the public landing page.
@@ -979,7 +985,11 @@ func (tdb *TokenUsageDB) GetModelMarketStats(startTime, endTime time.Time) ([]Mo
 			COUNT(DISTINCT CASE WHEN client_id <> '' AND client_id NOT LIKE 'direct:%' THEN client_id END) as client_count,
 			COUNT(DISTINCT CASE WHEN client_id LIKE 'direct:%' THEN client_id END) as direct_count,
 			COUNT(DISTINCT user_id) as user_count,
-			MAX(timestamp) as last_used
+			MAX(timestamp) as last_used,
+			SUM(CASE WHEN client_id LIKE 'direct:%' THEN 1 ELSE 0 END) as direct_calls,
+			SUM(CASE WHEN client_id LIKE 'direct:%' THEN total_tokens ELSE 0 END) as direct_tokens,
+			SUM(CASE WHEN client_id <> '' AND client_id NOT LIKE 'direct:%' THEN 1 ELSE 0 END) as personal_calls,
+			SUM(CASE WHEN client_id <> '' AND client_id NOT LIKE 'direct:%' THEN total_tokens ELSE 0 END) as personal_tokens
 		`).
 		Where("timestamp BETWEEN ? AND ?", startTime, endTime).
 		Group("model").

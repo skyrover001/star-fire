@@ -22,7 +22,8 @@ type Converter interface {
 	BuildUpstreamRequest(canonical *public.CanonicalRequest) ([]byte, error)
 	// ParseUpstreamResponse 解析上游格式响应 → Canonical。
 	ParseUpstreamResponse(data []byte) (*public.CanonicalResponse, error)
-	// ParseUpstreamStreamEvent 解析上游 SSE 事件 → Canonical 流式事件。
+	// ParseUpstreamStreamEvent 解析独立的单事件帧。完整流应优先使用
+	// AccumulatingConverter，以保留同帧多个事件和跨帧状态。
 	ParseUpstreamStreamEvent(line []byte) (*public.CanonicalStreamEvent, error)
 	// BuildUserStreamEvent 将 Canonical 流式事件 → 用户格式 SSE 事件。
 	BuildUserStreamEvent(ev *public.CanonicalStreamEvent) ([]byte, error)

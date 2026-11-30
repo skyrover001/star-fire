@@ -28,7 +28,7 @@ APP_NAME = StarFire
 DMG_NAME = starfire
 TEMP_DIR = $(BUILD_DIR)/temp
 
-.PHONY: all server client install clean package-dmg universal-mac package-dmg-advanced help
+.PHONY: all server client install clean package-dmg universal-mac package-dmg-advanced test lint help
 
 # 默认目标：构建所有
 all: server client
@@ -344,6 +344,14 @@ package-dmg-advanced: universal-mac
 	
 	@echo "✅ Advanced DMG created: $(BUILD_DIR)/$(DMG_NAME)-advanced.dmg"
 	@rm -rf $(TEMP_DIR)
+
+# 运行单元测试
+test:
+	go test -v -race -cover ./...
+
+# 运行代码检查
+lint:
+	golangci-lint run ./...
 
 # 清理构建文件
 clean:

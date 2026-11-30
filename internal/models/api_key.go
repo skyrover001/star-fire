@@ -3,6 +3,7 @@ package models
 
 import (
 	"errors"
+	"log"
 	"time"
 
 	"gorm.io/gorm"
@@ -25,7 +26,9 @@ type APIKeyDB struct {
 }
 
 func NewAPIKeyDB(db *gorm.DB) *APIKeyDB {
-	db.AutoMigrate(&APIKey{})
+	if err := db.AutoMigrate(&APIKey{}); err != nil {
+		log.Fatalf("迁移APIKey表失败: %v", err)
+	}
 	return &APIKeyDB{db: db}
 }
 

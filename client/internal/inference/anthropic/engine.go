@@ -25,7 +25,6 @@ import (
 type Engine struct {
 	baseURL string
 	apiKey  string
-	models  []string
 }
 
 func NewEngine(ctx context.Context, apiKey, baseURL string, conf *config.Config) (*Engine, error) {

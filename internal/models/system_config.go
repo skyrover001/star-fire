@@ -1,6 +1,7 @@
 package models
 
 import (
+	"log"
 	"strconv"
 	"time"
 
@@ -21,7 +22,9 @@ type SystemConfigDB struct {
 
 // NewSystemConfigDB 初始化 SystemConfigDB
 func NewSystemConfigDB(db *gorm.DB) *SystemConfigDB {
-	db.AutoMigrate(&SystemConfig{})
+	if err := db.AutoMigrate(&SystemConfig{}); err != nil {
+		log.Fatalf("迁移SystemConfig表失败: %v", err)
+	}
 	return &SystemConfigDB{db: db}
 }
 

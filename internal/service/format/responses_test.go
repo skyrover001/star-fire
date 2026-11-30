@@ -309,9 +309,12 @@ func TestResponsesConverter_StreamToolCall(t *testing.T) {
 		t.Errorf("first frame arguments = %q, want empty", rawToString(events[0].ToolCall.Arguments))
 	}
 
-	// 后续帧只带 arguments 分片。
-	if events[1].ToolCall == nil || events[1].ToolCall.ID != "" || events[1].ToolCall.Name != "" {
-		t.Errorf("events[1].ToolCall = %+v, want empty id/name", events[1].ToolCall)
+	// 后续帧保留完整身份（便于按调用路由），但标记为续帧。
+	if events[1].ToolCall == nil || events[1].ToolCall.ID != "call_1" || events[1].ToolCall.Name != "get_weather" {
+		t.Errorf("events[1].ToolCall = %+v, want full identity", events[1].ToolCall)
+	}
+	if !events[1].ToolCall.Continuation {
+		t.Errorf("events[1].ToolCall.Continuation = false, want true")
 	}
 	if rawToString(events[1].ToolCall.Arguments) != `{"city":` {
 		t.Errorf("events[1] arguments = %q", rawToString(events[1].ToolCall.Arguments))
@@ -337,7 +340,7 @@ func TestResponsesConverter_StreamToolCall(t *testing.T) {
 }
 
 // TestResponsesUserWriter_TruncatedStatus 覆盖“max_output_tokens 过小导致上游只吐
-// 思考、无文本无工具调用”的场景：流式 response.completed 必须回报
+// 思考、无文本无工具调用”的场景：流式 response.incomplete 必须回报
 // status=incomplete + incomplete_details.reason=max_output_tokens，
 // 而不是硬编码的 completed（否则客户端只见空 output，无法判断被截断）。
 func TestResponsesUserWriter_TruncatedStatus(t *testing.T) {
@@ -365,8 +368,8 @@ func TestResponsesUserWriter_TruncatedStatus(t *testing.T) {
 	}
 	var completed map[string]any
 	_ = json.Unmarshal(evs[len(evs)-1], &completed)
-	if completed["type"] != "response.completed" {
-		t.Fatalf("last event type = %v, want response.completed", completed["type"])
+	if completed["type"] != "response.incomplete" {
+		t.Fatalf("last event type = %v, want response.incomplete", completed["type"])
 	}
 	resp, _ := completed["response"].(map[string]any)
 	if resp["status"] != "incomplete" {
@@ -709,78 +712,54 @@ func TestResponsesUserWriter_TextThenToolCall(t *testing.T) {
 	}
 }
 
-// TestResponsesUserWriter_EmptyToolNameFallback 验证防御纵深：即使 Canonical 工具调用
-// 的 name 为空（上游解析层被绕过/改坏时可能出现），writer 也必须兜底为 "function"，
-// 绝不能向 Codex 输出空 name 的 function_call item（否则 Codex 无法匹配工具，静默故障）。
-func TestResponsesUserWriter_EmptyToolNameFallback(t *testing.T) {
+func TestResponsesWriterRequiresCallIDOnlyAtStart(t *testing.T) {
+	w := (&ResponsesConverter{}).NewUserStreamWriter()
+	writeTool := func(tc *public.CanonicalToolCall) ([][]byte, error) {
+		return w.Write(&public.CanonicalStreamEvent{Type: public.StreamEventToolCallDelta, ToolCall: tc})
+	}
+	fragment := &public.CanonicalToolCall{Arguments: marshalString(`42`)}
+	if frames, err := writeTool(fragment); err == nil || len(frames) != 0 {
+		t.Fatalf("opened anonymous tool: %s, %v", frames, err)
+	}
+	if _, err := writeTool(&public.CanonicalToolCall{ID: "real", Name: "f"}); err != nil {
+		t.Fatal(err)
+	}
+	frames, err := writeTool(fragment)
+	if err != nil || len(frames) != 1 {
+		t.Fatalf("continuation: %s, %v", frames, err)
+	}
+	var delta struct{ Type, Delta string }
+	if err := json.Unmarshal(frames[0], &delta); err != nil || delta.Type != "response.function_call_arguments.delta" || delta.Delta != "42" {
+		t.Fatalf("unexpected continuation: %s, %v", frames[0], err)
+	}
+}
+
+// TestResponsesUserWriter_ErrorsOnEmptyToolName 验证：Canonical 工具调用 name 为空时
+// （上游解析层被绕过/改坏），writer 必须直接报错，而不是兜底成 "function" 产出脏记录。
+func TestResponsesUserWriter_ErrorsOnEmptyToolName(t *testing.T) {
 	w := (&ResponsesConverter{}).NewUserStreamWriter()
 	if setter, ok := w.(interface{ SetModel(string) }); ok {
 		setter.SetModel("deepseek-v4-pro")
 	}
 
-	var all []map[string]any
-	write := func(ev *public.CanonicalStreamEvent) {
-		t.Helper()
-		evs, err := w.Write(ev)
-		if err != nil {
-			t.Fatalf("Write error: %v", err)
+	evs, err := w.Write(&public.CanonicalStreamEvent{
+		Type: public.StreamEventToolCallDelta,
+		ToolCall: &public.CanonicalToolCall{
+			ID: "call_1", Name: "", Arguments: marshalString(`{"cmd":"ls"}`),
+		},
+	})
+	if err == nil {
+		t.Fatalf("expected error for empty tool name, got %d events", len(evs))
+	}
+	if !strings.Contains(err.Error(), "without call_id/name") {
+		t.Fatalf("error = %v, want mention of missing call_id/name", err)
+	}
+	// 不应产出任何 function_call item。
+	for _, e := range evs {
+		var m map[string]any
+		if json.Unmarshal(e, &m) == nil && m["type"] == "response.output_item.added" {
+			t.Fatalf("unexpected output_item.added emitted: %s", string(e))
 		}
-		for _, e := range evs {
-			var m map[string]any
-			if err := json.Unmarshal(e, &m); err != nil {
-				t.Fatalf("unmarshal event %s: %v", string(e), err)
-			}
-			all = append(all, m)
-		}
-	}
-
-	// 工具调用 name 为空（模拟解析层被绕过）。
-	write(&public.CanonicalStreamEvent{Type: public.StreamEventToolCallDelta, ToolCall: &public.CanonicalToolCall{
-		ID: "call_1", Name: "", Arguments: marshalString(`{"cmd":"ls"}`),
-	}})
-	write(&public.CanonicalStreamEvent{Type: public.StreamEventDone, FinishReason: "tool_calls"})
-
-	// 校验 output_item.added 的 name 兜底为 "function"。
-	sawAdded := false
-	for _, m := range all {
-		if m["type"] != "response.output_item.added" {
-			continue
-		}
-		item := m["item"].(map[string]any)
-		if item["type"] != "function_call" {
-			continue
-		}
-		sawAdded = true
-		if name, _ := item["name"].(string); name != "function" {
-			t.Errorf("output_item.added name = %q, want \"function\"", name)
-		}
-	}
-	if !sawAdded {
-		t.Fatalf("no function_call output_item.added emitted")
-	}
-
-	// 校验 response.completed 的 output 里 name 也兜底为 "function"。
-	var completed map[string]any
-	for _, m := range all {
-		if m["type"] == "response.completed" {
-			completed = m
-			break
-		}
-	}
-	if completed == nil {
-		t.Fatalf("no response.completed emitted")
-	}
-	resp := completed["response"].(map[string]any)
-	out, _ := resp["output"].([]any)
-	if len(out) != 1 {
-		t.Fatalf("completed output length = %d, want 1", len(out))
-	}
-	fc := out[0].(map[string]any)
-	if fc["type"] != "function_call" {
-		t.Errorf("output[0].type = %v, want function_call", fc["type"])
-	}
-	if name, _ := fc["name"].(string); name != "function" {
-		t.Errorf("output[0].name = %q, want \"function\"", name)
 	}
 }
 

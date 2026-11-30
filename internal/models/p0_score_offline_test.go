@@ -284,8 +284,12 @@ func TestScoreRefresherRefreshOnce(t *testing.T) {
 	tdb := NewTokenUsageDB(db)
 
 	// 预置 stats：c1 在线 3600s、掉线 0；c2 在线 7200s、掉线 2
-	csdb.GetOrCreate("c1")
-	csdb.GetOrCreate("c2")
+	if _, err := csdb.GetOrCreate("c1"); err != nil {
+		t.Fatalf("GetOrCreate c1: %v", err)
+	}
+	if _, err := csdb.GetOrCreate("c2"); err != nil {
+		t.Fatalf("GetOrCreate c2: %v", err)
+	}
 	db.Model(&ClientStats{}).Where("client_id = ?", "c1").Updates(map[string]interface{}{
 		"total_online_seconds": 3600, "disconnect_count": 0,
 	})

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -35,12 +36,17 @@ func newDirectTestServer(t *testing.T) *models.Server {
 		UserDB:          models.NewUserDB(db),
 		UserPriceCapDB:  models.NewUserPriceCapDB(db),
 	}
-	// 预置一个用户，余额充足
-	user := &models.User{ID: "u1", Username: "u1", Password: "x", Balance: 1000}
+	seedStreamTestUser(t, db, "u1")
+	return server
+}
+
+func seedStreamTestUser(t *testing.T, db *gorm.DB, id string) *models.User {
+	t.Helper()
+	user := &models.User{ID: id, Username: id, Password: "x", Balance: 1000}
 	if err := db.Create(user).Error; err != nil {
 		t.Fatalf("create user: %v", err)
 	}
-	return server
+	return user
 }
 
 // newDirectGin 构造 gin 测试上下文，并注入 user_id。
@@ -95,9 +101,13 @@ func TestAnthropicSSEEventNames(t *testing.T) {
 			converter := &format.AnthropicConverter{}
 			writer := newUserStreamWriter(ctx, converter, "test-model")
 			if scenario.event != nil {
-				writeUserStreamEvent(ctx, nil, "", "", 0, 0, 0, "test-model", scenario.event, converter, nil, writer)
+				if err := writeUserStreamEvent(ctx, nil, scenario.event, converter, writer); err != nil {
+					t.Fatal(err)
+				}
 			}
-			finishUserStream(ctx, converter, writer, scenario.failed)
+			if err := finishUserStream(ctx, converter, writer, scenario.failed); err != nil {
+				t.Fatal(err)
+			}
 			body := recorder.Body.String()
 			if strings.Contains(body, "[DONE]") {
 				t.Fatal("Anthropic stream must not contain [DONE]")
@@ -435,18 +445,78 @@ func TestDirectInvalidNonStreamResponse(t *testing.T) {
 	}
 }
 
+func mixedToolChatFrames() []string {
+	return []string{
+		`{"choices":[{"delta":{"content":"查一下天气","tool_calls":[{"index":0,"id":"call_7","function":{"name":"get_weather"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"北京\"}"}}]},"finish_reason":"tool_calls"}]}`,
+		`{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}`,
+	}
+}
+
+func chatSSE(frames []string, done bool) string {
+	var body strings.Builder
+	for _, frame := range frames {
+		fmt.Fprintf(&body, "data: %s\n\n", frame)
+	}
+	if done {
+		body.WriteString("data: [DONE]\n\n")
+	}
+	return body.String()
+}
+
+func TestDirectChatMixedToolStream(t *testing.T) {
+	body := chatSSE(mixedToolChatFrames(), true)
+	upstream := mockDirectBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Errorf("write body: %v", err)
+		}
+	})
+	ctx, recorder := newDirectGin()
+	backend := &models.DirectBackend{ID: "mixed", BaseURL: upstream.URL}
+	req := public.ExtendedChatRequest{}
+	req.Model, req.Stream = "test-model", true
+	if !handleDirectChat(ctx, newDirectTestServer(t), backend, req, "u1") || backend.GetFailures() != 0 {
+		t.Fatal("unexpected stream failure")
+	}
+	if got := recorder.Body.String(); got != body {
+		t.Fatalf("Chat passthrough rewrote frames: %s", got)
+	}
+}
+
+func TestDirectStreamMissingToolIdentityBeforeOutput(t *testing.T) {
+	upstream := mockDirectBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, chatSSE([]string{`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`}, true))
+	})
+	ctx, recorder := newDirectGin()
+	backend := &models.DirectBackend{ID: "missing-tool", BaseURL: upstream.URL}
+	req := public.ExtendedChatRequest{}
+	req.Stream = true
+	if handleDirectChat(ctx, newDirectTestServer(t), backend, req, "u1", &format.ResponsesConverter{}) || ctx.Writer.Written() || backend.GetFailures() != 1 {
+		t.Fatal("missing identity before any output must leave the request retryable")
+	}
+	writeAPIError(ctx, http.StatusServiceUnavailable, false, "overloaded_error", "All clients failed")
+	if recorder.Code != http.StatusServiceUnavailable || !strings.HasPrefix(recorder.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("retry exhaustion returned HTTP %d, content type %q", recorder.Code, recorder.Header().Get("Content-Type"))
+	}
+}
+
 func TestDirectStreamFailureTermination(t *testing.T) {
 	for _, userFormat := range []string{public.FormatAnthropic, public.FormatResponses} {
-		for _, failure := range []string{"invalid", "eof", "cut"} {
+		for _, failure := range []string{"invalid", "eof", "cut", "missing-tool-id"} {
 			t.Run(userFormat+"/"+failure, func(t *testing.T) {
 				upstream := mockDirectBackend(t, func(writer http.ResponseWriter, request *http.Request) {
 					writer.Header().Set("Content-Type", "text/event-stream")
 					fmt.Fprint(writer, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
 					writer.(http.Flusher).Flush()
-					if failure == "invalid" {
+					switch failure {
+					case "invalid":
 						fmt.Fprint(writer, "data: not-json\n\n")
-					} else if failure == "cut" {
+					case "cut":
 						panic("cut")
+					case "missing-tool-id":
+						fmt.Fprint(writer, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"weather","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`+"\n\ndata: [DONE]\n\n")
 					}
 				})
 				server := newDirectTestServer(t)
@@ -467,8 +537,8 @@ func TestDirectStreamFailureTermination(t *testing.T) {
 				if userFormat == public.FormatAnthropic {
 					marker = "event: error\n"
 				}
-				if !strings.Contains(body, marker) || (userFormat == public.FormatAnthropic && strings.Contains(body, "[DONE]")) {
-					t.Fatalf("missing format-specific error termination: %s", body)
+				if strings.Count(body, marker) != 1 || strings.Contains(body, `"type":"response.completed"`) || strings.Contains(body, `"call_id":""`) || (userFormat == public.FormatAnthropic && (strings.Contains(body, "[DONE]") || strings.Contains(body, "event: message_stop\n"))) {
+					t.Fatalf("invalid error termination: %s", body)
 				}
 				if backend.GetFailures() != 1 || backend.GetReliabilityEMA() >= 0.5 {
 					t.Fatal("invalid/truncated upstream must count as backend failure")
