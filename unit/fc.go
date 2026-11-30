@@ -1,9 +1,13 @@
+//go:build ignore
+
 package main
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+
 	openai "github.com/sashabaranov/go-openai"
 )
 
@@ -25,8 +29,16 @@ func getWeather(params GetWeatherParams) string {
 
 func main() {
 	// 从环境变量获取API密钥
-	apiKey := "d73f81ca4b9ce65411eb39e84772ff3e"
-	baseUrl := "https://hcc-subcenter2.tianhe-tech.com/maas/service/c96a3a6b8cb7/v1/completions"
+	apiKey := os.Getenv("OPENAI_API_KEY")
+	if apiKey == "" {
+		fmt.Println("请设置环境变量 OPENAI_API_KEY")
+		return
+	}
+	baseUrl := os.Getenv("OPENAI_BASE_URL")
+	if baseUrl == "" {
+		fmt.Println("请设置环境变量 OPENAI_BASE_URL")
+		return
+	}
 
 	// 创建OpenAI客户端
 	client := openai.NewClient(apiKey)
