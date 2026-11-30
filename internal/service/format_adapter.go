@@ -2,9 +2,11 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -175,7 +177,11 @@ func handleMultiFormatWithRetry(c *gin.Context, server *models.Server, canonical
 		}
 	}
 
+	ctx := c.Request.Context()
 	for attempt := 0; attempt < public.MAX_CHAT_RETRY; attempt++ {
+		if ctx.Err() != nil {
+			return
+		}
 		if time.Since(start) > public.CHAT_RETRY_TOTAL_TIMEOUT*time.Second {
 			break
 		}
@@ -292,9 +298,11 @@ func handleMultiFormatWithRetry(c *gin.Context, server *models.Server, canonical
 
 		// 3. 从该 client 提取价格
 		ippm, oppm, cippm := 9.0, 9.0, 0.0
+		engine := ""
 		for _, m := range client.Models {
 			if m.Name == canonical.Model {
 				ippm, oppm, cippm = m.IPPM, m.OPPM, m.CIPPM
+				engine = m.Engine
 				break
 			}
 		}
@@ -338,6 +346,8 @@ func handleMultiFormatWithRetry(c *gin.Context, server *models.Server, canonical
 				content = wrapped
 			}
 		}
+		// 快速节点可能在 SendControl 返回前就建立响应连接。
+		readyCh := server.AddRespClientChan(fingerPrint)
 		err = client.SendControl(public.WSMessage{
 			Type:        public.MESSAGE,
 			Content:     content,
@@ -346,6 +356,7 @@ func handleMultiFormatWithRetry(c *gin.Context, server *models.Server, canonical
 		})
 		if err != nil {
 			log.Printf("attempt %d: send to client %s failed: %v", attempt, client.ID, err)
+			server.RemoveRespClientChan(fingerPrint)
 			client.IncrFailures()
 			server.ClientFingerprintDB.DeleteFingerprint(fingerPrint)
 			time.Sleep(backoff(attempt))
@@ -353,9 +364,17 @@ func handleMultiFormatWithRetry(c *gin.Context, server *models.Server, canonical
 		}
 
 		// 7. 等待响应连接就绪
-		readyCh := server.AddRespClientChan(fingerPrint)
 		select {
 		case <-readyCh:
+		case <-c.Request.Context().Done():
+			server.RemoveRespClientChan(fingerPrint)
+			if conn, ok := server.GetRespClient(fingerPrint); ok {
+				_ = conn.Close()
+				server.RemoveRespClient(fingerPrint)
+			}
+			abortClientRequest(client, fingerPrint)
+			server.ClientFingerprintDB.DeleteFingerprint(fingerPrint)
+			return
 		case <-time.After(public.CHAT_MAX_TIME * time.Second):
 			server.RemoveRespClientChan(fingerPrint)
 			log.Printf("attempt %d: response conn timeout for client %s", attempt, client.ID)
@@ -389,78 +408,71 @@ func handleMultiFormatWithRetry(c *gin.Context, server *models.Server, canonical
 		}
 		client.IncrActiveConnections()
 
-		// 10. 读取第一条消息
-		var response public.WSMessage
-		if err := respConn.ReadJSON(&response); err != nil {
-			log.Printf("attempt %d: read first msg failed: %v", attempt, err)
-			client.IncrFailures()
-			respConn.Close()
-			server.RemoveRespClient(fingerPrint)
-			abortClientRequest(client, fingerPrint)
-			server.ClientFingerprintDB.DeleteFingerprint(fingerPrint)
-			client.DecrActiveConnections()
-			time.Sleep(backoff(attempt))
-			continue
-		}
-
-		// 11. 判断第一条消息类型
-		switch response.Type {
-		case public.MESSAGE, public.MESSAGE_STREAM:
-			client.ResetFailures()
-			// P2: 成功写回亲和（同 chat.go 语义）。
-			if server.Affinity != nil {
-				if affinityHit || server.Affinity.LeaseExpired(affinityKey) {
-					server.Affinity.Touch(affinityKey, client.ID, false)
-				}
-				c.Set("affinity_key", affinityKey)
-				if affinityHit {
-					c.Set("affinity_hit", true)
-				}
+		// 响应连接只属于本次尝试。首帧及后续流共用它的截止时间和清理路径。
+		handled := func() bool {
+			defer cleanupChatRequest(server, fingerPrint, client.ID, respConn)
+			if canonical.Stream {
+				_ = respConn.SetReadDeadline(time.Now().Add(public.CHAT_MAX_TIME * time.Second))
+				stop := context.AfterFunc(ctx, func() { _ = respConn.Close() })
+				defer stop()
 			}
-			handleMultiFormatResponse(c, server, fingerPrint, client.ID, ippm, oppm, cippm, canonical.Model, response, respConn, userConv, upstreamConv, upstreamFormat)
+			var response nodeResponseFrame
+			err := respConn.ReadJSON(&response)
+			if ctx.Err() != nil {
+				abortClientRequest(client, fingerPrint)
+				return true
+			}
+			if err != nil {
+				log.Printf("attempt %d: read first msg failed: %v", attempt, err)
+				abortClientRequest(client, fingerPrint)
+				return false
+			}
+			chatStream := canonical.Stream && upstreamFormat == public.FormatOpenAI
+			switch {
+			case response.Type == public.MESSAGE, response.Type == public.MESSAGE_STREAM, chatStream && response.isChatDoneClose():
+				client.ResetFailures()
+				if server.Affinity != nil {
+					if affinityHit || server.Affinity.LeaseExpired(affinityKey) {
+						server.Affinity.Touch(affinityKey, client.ID, false)
+					}
+					c.Set("affinity_key", affinityKey)
+					if affinityHit {
+						c.Set("affinity_hit", true)
+					}
+				}
+				handleMultiFormatResponse(c, server, fingerPrint, client.ID, ippm, oppm, cippm, canonical.Model, response, respConn, userConv, upstreamConv, upstreamFormat, engine)
+				if ctx.Err() != nil {
+					abortClientRequest(client, fingerPrint)
+				}
+				return true
+			case response.Type == public.CLOSE:
+				log.Printf("attempt %d: client %s closed before first token", attempt, client.ID)
+			case response.Type == public.MODEL_ERROR:
+				msg := response.errorMessage()
+				log.Printf("attempt %d: model error from client %s: %s", attempt, client.ID, msg)
+				if isClientRequestError(msg) {
+					if isModelNotFound(msg) {
+						writeAPIError(c, http.StatusNotFound, format.IsAnthropic(userConv), "not_found_error", msg)
+					} else {
+						writeAPIError(c, http.StatusBadRequest, format.IsAnthropic(userConv), "invalid_request_error", msg)
+					}
+					return true
+				}
+			default:
+				log.Printf("attempt %d: unexpected first msg type %s", attempt, response.Type)
+			}
+			return false
+		}()
+		if handled {
 			return
-		case public.CLOSE:
-			log.Printf("attempt %d: client %s closed before first token", attempt, client.ID)
-			client.IncrFailures()
-			respConn.Close()
-			server.RemoveRespClient(fingerPrint)
-			server.ClientFingerprintDB.DeleteFingerprint(fingerPrint)
-			client.DecrActiveConnections()
-			time.Sleep(backoff(attempt))
-			continue
-		case public.MODEL_ERROR:
-			log.Printf("attempt %d: model error from client %s: %v", attempt, client.ID, response.Content)
-			if isClientRequestError(response.Content) {
-				respConn.Close()
-				server.RemoveRespClient(fingerPrint)
-				server.ClientFingerprintDB.DeleteFingerprint(fingerPrint)
-				client.DecrActiveConnections()
-				if isModelNotFound(response.Content) {
-					writeAPIError(c, http.StatusNotFound, format.IsAnthropic(userConv), "not_found_error", fmt.Sprintf("%v", response.Content))
-				} else {
-					writeAPIError(c, http.StatusBadRequest, format.IsAnthropic(userConv), "invalid_request_error", fmt.Sprintf("%v", response.Content))
-				}
-				return
-			}
-			client.IncrFailures()
-			respConn.Close()
-			server.RemoveRespClient(fingerPrint)
-			server.ClientFingerprintDB.DeleteFingerprint(fingerPrint)
-			client.DecrActiveConnections()
-			time.Sleep(backoff(attempt))
-			continue
-		default:
-			log.Printf("attempt %d: unexpected first msg type %s", attempt, response.Type)
-			client.IncrFailures()
-			respConn.Close()
-			server.RemoveRespClient(fingerPrint)
-			server.ClientFingerprintDB.DeleteFingerprint(fingerPrint)
-			client.DecrActiveConnections()
-			time.Sleep(backoff(attempt))
-			continue
 		}
+		client.IncrFailures()
+		time.Sleep(backoff(attempt))
 	}
 
+	if ctx.Err() != nil {
+		return
+	}
 	// 调试日志：503 归因（多格式路径）
 	log.Printf("[chat-503][multi-format] model=%s routing=%s elapsed=%dms excluded=%v directEnabled=%v directSupply=%v",
 		canonical.Model, routing, time.Since(start).Milliseconds(),
@@ -468,235 +480,159 @@ func handleMultiFormatWithRetry(c *gin.Context, server *models.Server, canonical
 	writeAPIError(c, http.StatusServiceUnavailable, format.IsAnthropic(userConv), "overloaded_error", "All clients failed, please retry")
 }
 
-// handleMultiFormatResponse 处理多格式响应（非流式 + 流式），按用户格式回传。
-func handleMultiFormatResponse(c *gin.Context, server *models.Server, fingerPrint string, clientID string, ippm, oppm, cippm float64, reqModel string, response public.WSMessage, respConn *websocket.Conn, userConv, upstreamConv format.Converter, upstreamFormat string) {
-	switch response.Type {
-	case public.MESSAGE:
-		// 非流式：上游响应 → Canonical → 用户格式
-		contentBytes, err := json.Marshal(response.Content)
-		if err != nil {
-			log.Println("marshal upstream response error:", err)
-			cleanupChatRequest(server, fingerPrint, clientID, respConn)
-			return
-		}
-		// ===== 链路日志：server 收到的上游非流式响应（含 tool_calls 的 id/name）=====
-		// log.Printf("[TRACE] server upstream response format=%s body=%s", upstreamFormat, string(contentBytes))
-		canonicalResp, err := upstreamConv.ParseUpstreamResponse(contentBytes)
+// 保留节点的原始 JSON，避免对每个 chunk 解码为 map[string]any 再重新编码。
+type nodeResponseFrame struct {
+	Type    string          `json:"type"`
+	Content json.RawMessage `json:"content"`
+}
+
+func (f nodeResponseFrame) isChatDoneClose() bool {
+	return f.Type == public.CLOSE && rawStringValue(f.Content) == public.ChatStreamDone
+}
+
+func (f nodeResponseFrame) errorMessage() string {
+	var s string
+	if json.Unmarshal(f.Content, &s) == nil {
+		return s
+	}
+	return string(f.Content)
+}
+
+// handleMultiFormatResponse 处理已读到的首帧。响应连接和 fingerprint 由本次尝试统一清理。
+func handleMultiFormatResponse(c *gin.Context, server *models.Server, fingerPrint, clientID string, ippm, oppm, cippm float64, reqModel string, response nodeResponseFrame, respConn *websocket.Conn, userConv, upstreamConv format.Converter, upstreamFormat, engine string) {
+	if response.Type == public.MESSAGE {
+		canonicalResp, err := upstreamConv.ParseUpstreamResponse(response.Content)
 		if err != nil {
 			log.Println("parse upstream response error:", err)
-			cleanupChatRequest(server, fingerPrint, clientID, respConn)
 			return
 		}
-		// 思考模型：保存本轮 reasoning_content，供后续工具循环续接回传。
 		saveResponseReasoning(c, server, canonicalResp)
-		// 停止序列启发式：把请求中的 stop_sequences 带入响应，供 Anthropic
-		// 转换器在 finish_reason=stop + 空 content 时映射 stop_reason: stop_sequence。
 		canonicalResp.StopSequences = stopSequencesFromContext(c)
 		userBody, err := userConv.BuildResponse(canonicalResp)
 		if err != nil {
 			log.Println("build user response error:", err)
-			cleanupChatRequest(server, fingerPrint, clientID, respConn)
 			return
 		}
-		// ===== 链路日志：server 回传给用户的响应（含 function_call 的 call_id/name）=====
-		// log.Printf("[TRACE] server send to user body=%s", string(userBody))
 		c.Data(http.StatusOK, "application/json", userBody)
-
-		// 记录 token 用量
 		recordCanonicalUsage(c, server, fingerPrint, reqModel, canonicalResp.Usage, clientID, ippm, oppm, cippm)
-		cleanupChatRequest(server, fingerPrint, clientID, respConn)
 		return
+	}
 
-	case public.MESSAGE_STREAM:
-		// 流式：设置 SSE 头
-		c.Writer.Header().Set("Content-Type", "text/event-stream")
-		c.Writer.Header().Set("Cache-Control", "no-cache")
-		c.Writer.Header().Set("Connection", "keep-alive")
-
-		// 创建用户流式 writer（Responses/Anthropic 需要状态化输出结构性事件）
-		userWriter := newUserStreamWriter(c, userConv, reqModel)
-
-		// 创建上游流式累积器（Anthropic/Responses 需要跨帧累积状态；OpenAI Chat 为 nil）
-		var streamAcc format.StreamAccumulator
-		if acc, ok := upstreamConv.(format.AccumulatingConverter); ok {
-			streamAcc = acc.NewStreamAccumulator()
+	writer := newUserStreamWriter(c, userConv, reqModel)
+	usage, err := readMultiFormatStream(c, server, respConn, response, userConv, writer, upstreamConv, upstreamFormat, engine)
+	if c.Request.Context().Err() != nil {
+		return
+	}
+	if err != nil {
+		log.Printf("%s stream: %v", upstreamFormat, err)
+		if !errors.Is(err, errUserStreamWrite) {
+			if err := finishUserStream(c, userConv, writer, true); err != nil {
+				log.Printf("write stream failure: %v", err)
+			}
 		}
-
-		// 处理第一条流式事件
-		finished := handleMultiFormatStreamEvent(c, server, fingerPrint, clientID, ippm, oppm, cippm, reqModel, response, respConn, userConv, upstreamConv, upstreamFormat, userWriter, streamAcc)
-		if finished {
-			return
-		}
-		// 继续读取流
-		readMultiFormatStreamLoop(c, server, fingerPrint, respConn, time.Now(), clientID, ippm, oppm, cippm, reqModel, userConv, upstreamConv, upstreamFormat, userWriter, streamAcc)
 		return
-
-	case public.CLOSE:
-		log.Println("Client closed connection")
-		if c.Writer.Header().Get("Content-Type") == "text/event-stream" && usesDoneTerminator(userConv) {
-			_, _ = c.Writer.Write([]byte("data: [DONE]\n\n"))
-			c.Writer.Flush()
-		}
-		cleanupChatRequest(server, fingerPrint, clientID, respConn)
-		return
-
-	case public.MODEL_ERROR:
-		log.Println("Model error:", response.Content)
-		writeAPIError(c, http.StatusInternalServerError, format.IsAnthropic(userConv), "api_error", "Model error: "+fmt.Sprintf("%v", response.Content))
-		cleanupChatRequest(server, fingerPrint, clientID, respConn)
-		return
-
-	default:
-		log.Println("Unknown message type:", response.Type)
-		writeAPIError(c, http.StatusInternalServerError, format.IsAnthropic(userConv), "api_error", "Unknown message type: "+response.Type)
-		cleanupChatRequest(server, fingerPrint, clientID, respConn)
-		return
+	}
+	if usage != nil && usage.TotalTokens > 0 {
+		recordCanonicalUsage(c, server, fingerPrint, reqModel, *usage, clientID, ippm, oppm, cippm)
 	}
 }
 
-// handleMultiFormatStreamEvent 处理单个流式事件，返回是否结束。
-// streamAcc 是上游流式累积器，必须跨帧复用（Anthropic/Responses 依赖跨事件
-// 状态，如 tool_use 的 id/name、usage、finish_reason）。OpenAI Chat 为 nil。
-func handleMultiFormatStreamEvent(c *gin.Context, server *models.Server, fingerPrint string, clientID string, ippm, oppm, cippm float64, reqModel string, response public.WSMessage, respConn *websocket.Conn, userConv, upstreamConv format.Converter, upstreamFormat string, userWriter format.UserStreamWriter, streamAcc format.StreamAccumulator) bool {
-	contentBytes, err := json.Marshal(response.Content)
-	if err != nil {
-		log.Println("marshal stream event error:", err)
-		cleanupChatRequest(server, fingerPrint, clientID, respConn)
-		return true
-	}
+var errUserStreamWrite = errors.New("write SSE to user")
 
-	// ===== 链路日志：server 收到的上游流式 chunk（含 tool_calls 的 id/name）=====
-	// log.Printf("[TRACE] server upstream stream chunk format=%s body=%s", upstreamFormat, string(contentBytes))
-
-	// 无累积器（OpenAI Chat）：逐帧处理
-	if streamAcc == nil {
-		ev, err := upstreamConv.ParseUpstreamStreamEvent(contentBytes)
-		if err != nil {
-			log.Println("parse upstream stream event error:", err)
-			return false
-		}
-		// ===== 链路日志：server 解析后的 Canonical 流式事件（含 tool_call 的 id/name）=====
-		// if ev != nil && (ev.Type == public.StreamEventToolCallDelta || ev.Type == public.StreamEventDone) {
-		// 	if evBody, e := json.Marshal(ev); e == nil {
-		// 		log.Printf("[TRACE] server canonical stream event type=%s body=%s", ev.Type, string(evBody))
-		// 	}
-		// }
-		return writeUserStreamEvent(c, server, fingerPrint, clientID, ippm, oppm, cippm, reqModel, ev, userConv, respConn, userWriter)
-	}
-
-	// 累积器：Feed 当前帧
-	events, err := streamAcc.Feed(contentBytes)
-	if err != nil {
-		log.Println("feed stream accumulator error:", err)
-		return false
-	}
-	finished := false
-	for _, ev := range events {
-		// ===== 链路日志：累积器产出的 Canonical 流式事件（含 tool_call 的 id/name）=====
-		// if ev != nil && (ev.Type == public.StreamEventToolCallDelta || ev.Type == public.StreamEventDone) {
-		// 	if evBody, e := json.Marshal(ev); e == nil {
-		// 		log.Printf("[TRACE] server canonical stream event (acc) type=%s body=%s", ev.Type, string(evBody))
-		// 	}
-		// }
-		if ev.Type == public.StreamEventDone {
-			finished = true
-		}
-		if writeUserStreamEvent(c, server, fingerPrint, clientID, ippm, oppm, cippm, reqModel, ev, userConv, respConn, userWriter) {
-			finished = true
-		}
-	}
-	return finished
-}
-
-// writeUserStreamEvent 将 Canonical 流式事件转成用户格式并写出。
-func writeUserStreamEvent(c *gin.Context, server *models.Server, fingerPrint string, clientID string, ippm, oppm, cippm float64, reqModel string, ev *public.CanonicalStreamEvent, userConv format.Converter, respConn *websocket.Conn, userWriter format.UserStreamWriter) bool {
+// writeUserStreamEvent 写出当前事件及其终止符；调用方负责异常收尾、计费和清理。
+func writeUserStreamEvent(c *gin.Context, server *models.Server, ev *public.CanonicalStreamEvent, userConv format.Converter, userWriter format.UserStreamWriter) error {
 	if ev == nil {
-		return false
+		return nil
 	}
-	// 记录 usage
-	if clientID != "" && ev.Usage != nil && ev.Usage.TotalTokens > 0 {
-		recordCanonicalUsage(c, server, fingerPrint, reqModel, *ev.Usage, clientID, ippm, oppm, cippm)
-	}
-
-	// 若用户格式需要状态化 writer（Responses），用它生成事件序列
+	terminal := ev.Type == public.StreamEventDone || ev.Type == public.StreamEventError
+	var frames [][]byte
 	if userWriter != nil {
-		events, err := userWriter.Write(ev)
+		var err error
+		frames, err = userWriter.Write(ev)
 		if err != nil {
-			log.Println("user stream writer error:", err)
-			c.Set("user_stream_error", true)
-			finishUserStream(c, userConv, userWriter, true)
-			cleanupChatRequest(server, fingerPrint, clientID, respConn)
-			return true
+			return err
 		}
-		// ===== 链路日志：server 回传给用户的流式事件（含 function_call 的 call_id/name）=====
-		for _, e := range events {
-			// log.Printf("[TRACE] server send to user stream event=%s", string(e))
-			writeUserSSE(c, userConv, e)
+	} else if !terminal {
+		frame, err := userConv.BuildUserStreamEvent(ev)
+		if err != nil {
+			return err
 		}
-		c.Writer.Flush()
-		// done 事件：writer 内部已生成收尾事件（response.completed / message_stop）。
-		// Anthropic 以 message_stop 结尾，不再补 [DONE]；OpenAI 格式补 [DONE]。
-		if ev.Type == public.StreamEventDone {
-			saveStreamReasoning(c, server, userWriter)
-			if usesDoneTerminator(userConv) {
-				_, _ = c.Writer.Write([]byte("data: [DONE]\n\n"))
-			}
-			c.Writer.Flush()
-			cleanupChatRequest(server, fingerPrint, clientID, respConn)
-			return true
-		}
-		if ev.Type == public.StreamEventError {
-			if usesDoneTerminator(userConv) {
-				_, _ = c.Writer.Write([]byte("data: [DONE]\n\n"))
-			}
-			c.Writer.Flush()
-			cleanupChatRequest(server, fingerPrint, clientID, respConn)
-			return true
-		}
-		return false
+		frames = [][]byte{frame}
 	}
-
-	// 结束事件
+	if err := writeUserStreamFrames(c, userConv, frames, terminal); err != nil {
+		return err
+	}
 	if ev.Type == public.StreamEventDone {
-		_, _ = c.Writer.Write([]byte("data: [DONE]\n\n"))
-		c.Writer.Flush()
-		cleanupChatRequest(server, fingerPrint, clientID, respConn)
-		return true
+		saveStreamReasoning(c, server, userWriter)
 	}
-	// 错误事件
-	if ev.Type == public.StreamEventError {
-		_, _ = c.Writer.Write([]byte("data: [DONE]\n\n"))
-		c.Writer.Flush()
-		cleanupChatRequest(server, fingerPrint, clientID, respConn)
-		return true
-	}
-	// 普通事件 → 用户格式 SSE
-	userEvent, err := userConv.BuildUserStreamEvent(ev)
-	if err != nil {
-		log.Println("build user stream event error:", err)
-		c.Set("user_stream_error", true)
-		finishUserStream(c, userConv, userWriter, true)
-		cleanupChatRequest(server, fingerPrint, clientID, respConn)
-		return true
-	}
-	writeUserSSE(c, userConv, userEvent)
-	c.Writer.Flush()
-	return false
+	return nil
 }
 
-func writeUserSSE(c *gin.Context, userConv format.Converter, data []byte) {
+func writeUserStreamFrames(c *gin.Context, userConv format.Converter, frames [][]byte, terminal bool) error {
+	for _, frame := range frames {
+		if err := writeUserSSE(c, userConv, frame); err != nil {
+			return err
+		}
+	}
+	if terminal && usesDoneTerminator(userConv) {
+		if err := writeSSEFrame(c, "data: [DONE]\n\n"); err != nil {
+			return err
+		}
+	}
+	if len(frames) != 0 || terminal {
+		return flushUserSSE(c)
+	}
+	return nil
+}
+
+func writeUserSSE(c *gin.Context, userConv format.Converter, data []byte) error {
 	frame := ""
 	if format.IsAnthropic(userConv) {
 		var event struct {
 			Type string `json:"type"`
 		}
 		if err := json.Unmarshal(data, &event); err != nil {
-			log.Println("invalid Anthropic stream event:", err)
-			return
+			return fmt.Errorf("invalid Anthropic stream event: %w", err)
 		}
 		frame = "event: " + event.Type + "\n"
 	}
-	_, _ = c.Writer.Write([]byte(frame + "data: " + string(data) + "\n\n"))
+	return writeSSEFrame(c, frame+"data: "+string(data)+"\n\n")
+}
+
+func writeSSEFrame(c *gin.Context, frame string) error {
+	if err := c.Request.Context().Err(); err != nil {
+		return err
+	}
+	// Defer SSE headers until the first frame so an unstarted attempt can retry or return JSON.
+	if !c.Writer.Written() {
+		h := c.Writer.Header()
+		h.Set("Content-Type", "text/event-stream")
+		h.Set("Cache-Control", "no-cache")
+		h.Set("Connection", "keep-alive")
+	}
+	n, err := c.Writer.Write([]byte(frame))
+	if err == nil && n != len(frame) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", errUserStreamWrite, err)
+	}
+	return nil
+}
+
+func flushUserSSE(c *gin.Context) error {
+	if err := c.Request.Context().Err(); err != nil {
+		return err
+	}
+	// Gin 的 Flush 没有返回值；底层 net/http writer 支持 FlushError。
+	var w http.ResponseWriter = c.Writer
+	if u, ok := w.(interface{ Unwrap() http.ResponseWriter }); ok {
+		w = u.Unwrap()
+	}
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		return fmt.Errorf("%w: %w", errUserStreamWrite, err)
+	}
+	return c.Request.Context().Err()
 }
 
 // saveStreamReasoning 在流结束时把用户 writer 累积到的 reasoning_content 保存到会话状态。
@@ -761,72 +697,109 @@ func newUserStreamWriter(c *gin.Context, userConv format.Converter, model string
 	return nil
 }
 
-// finishUserStream 在流异常退出时补发收尾事件，保证客户端始终收到流终止标志。
-// failed=true 时以错误事件收尾（上游报错），否则调用 userWriter.Flush() 合成
-// 收尾事件（response.completed / message_stop）。Anthropic 流式以 message_stop
-// 结尾，不输出 `data: [DONE]`。
-func finishUserStream(c *gin.Context, userConv format.Converter, userWriter format.UserStreamWriter, failed bool) {
+// finishUserStream 仅在正常兼容收尾时调用 writer.Flush；错误收尾不合成成功事件。
+func finishUserStream(c *gin.Context, userConv format.Converter, userWriter format.UserStreamWriter, failed bool) error {
+	var frames [][]byte
 	if failed {
+		data := []byte(`{"type":"response.failed","response":{"status":"failed"}}`)
 		if format.IsAnthropic(userConv) {
-			writeUserSSE(c, userConv, []byte(`{"type":"error","error":{"type":"api_error","message":"stream failed"}}`))
-		} else {
-			writeUserSSE(c, userConv, []byte(`{"type":"response.failed","response":{"status":"failed"}}`))
+			data = []byte(`{"type":"error","error":{"type":"api_error","message":"stream failed"}}`)
 		}
+		frames = [][]byte{data}
 	} else if userWriter != nil {
-		events, err := userWriter.Flush()
+		var err error
+		frames, err = userWriter.Flush()
 		if err != nil {
-			log.Println("user stream writer flush error:", err)
-		}
-		for _, e := range events {
-			writeUserSSE(c, userConv, e)
+			return err
 		}
 	}
-	if c.Writer.Header().Get("Content-Type") == "text/event-stream" && usesDoneTerminator(userConv) {
-		_, _ = c.Writer.Write([]byte("data: [DONE]\n\n"))
-	}
-	c.Writer.Flush()
+	return writeUserStreamFrames(c, userConv, frames, true)
 }
 
-// readMultiFormatStreamLoop 持续读取多格式流。
-func readMultiFormatStreamLoop(c *gin.Context, server *models.Server, fingerPrint string, respConn *websocket.Conn, waitStart time.Time, clientID string, ippm, oppm, cippm float64, reqModel string, userConv, upstreamConv format.Converter, upstreamFormat string, userWriter format.UserStreamWriter, streamAcc format.StreamAccumulator) {
+// readMultiFormatStream 只在成功写完终止事件后返回可计费的 usage。
+func readMultiFormatStream(c *gin.Context, server *models.Server, respConn *websocket.Conn, frame nodeResponseFrame, userConv format.Converter, writer format.UserStreamWriter, upstreamConv format.Converter, upstreamFormat, engine string) (*public.CanonicalUsage, error) {
+	var acc format.StreamAccumulator
+	if conv, ok := upstreamConv.(format.AccumulatingConverter); ok {
+		acc = conv.NewStreamAccumulator()
+	}
 	for {
-		var response public.WSMessage
-		err := respConn.ReadJSON(&response)
-		if err != nil {
-			log.Println("Error while reading json from client:", err)
-			finishUserStream(c, userConv, userWriter, false)
-			cleanupChatRequest(server, fingerPrint, clientID, respConn)
-			return
+		if err := c.Request.Context().Err(); err != nil {
+			return nil, err
 		}
-		switch response.Type {
+		var events []*public.CanonicalStreamEvent
+		var err error
+		switch frame.Type {
 		case public.MESSAGE_STREAM:
-			finished := handleMultiFormatStreamEvent(c, server, fingerPrint, clientID, ippm, oppm, cippm, reqModel, response, respConn, userConv, upstreamConv, upstreamFormat, userWriter, streamAcc)
-			if finished {
-				return
-			}
+			events, err = feedNodeStreamChunk(frame.Content, upstreamConv, acc, engine)
 		case public.CLOSE:
-			log.Println("Client closed connection")
-			finishUserStream(c, userConv, userWriter, false)
-			cleanupChatRequest(server, fingerPrint, clientID, respConn)
-			return
+			legacyClose := len(frame.Content) == 0 || bytes.Equal(frame.Content, []byte("null"))
+			switch {
+			case upstreamFormat == public.FormatOpenAI && acc != nil && frame.isChatDoneClose():
+				events, err = acc.Feed([]byte(public.ChatStreamDone))
+			case upstreamFormat == public.FormatOpenAI && acc != nil && legacyClose:
+				// 旧节点的普通 CLOSE 也可能只是 EOF，由累积器检查 finish_reason。
+				var done *public.CanonicalStreamEvent
+				done, err = acc.Flush()
+				events = []*public.CanonicalStreamEvent{done}
+			case upstreamFormat != public.FormatOpenAI && legacyClose:
+				return nil, finishUserStream(c, userConv, writer, false)
+			default:
+				return nil, fmt.Errorf("unexpected stream close: %s", frame.Content)
+			}
 		case public.MODEL_ERROR:
-			log.Println("Model error:", response.Content)
-			finishUserStream(c, userConv, userWriter, true)
-			cleanupChatRequest(server, fingerPrint, clientID, respConn)
-			return
+			return nil, fmt.Errorf("node model error: %s", frame.errorMessage())
 		default:
-			log.Println("Unknown message type:", response.Type)
-			finishUserStream(c, userConv, userWriter, false)
-			cleanupChatRequest(server, fingerPrint, clientID, respConn)
-			return
+			return nil, fmt.Errorf("unexpected node stream message %q", frame.Type)
 		}
-		if time.Since(waitStart) > public.CHAT_MAX_TIME*time.Second {
-			log.Println("Chat timeout")
-			finishUserStream(c, userConv, userWriter, false)
-			cleanupChatRequest(server, fingerPrint, clientID, respConn)
-			return
+		if err != nil {
+			return nil, err
+		}
+		for _, ev := range events {
+			if ev == nil {
+				continue
+			}
+			if err := writeUserStreamEvent(c, server, ev, userConv, writer); err != nil {
+				return nil, err
+			}
+			switch ev.Type {
+			case public.StreamEventDone:
+				return ev.Usage, nil
+			case public.StreamEventError:
+				return nil, nil // writer 已输出格式化错误。
+			}
+		}
+		if frame.Type == public.CLOSE {
+			return nil, nil // 重复收尾时累积器可以不再产生事件。
+		}
+		frame = nodeResponseFrame{}
+		if err := respConn.ReadJSON(&frame); err != nil {
+			return nil, fmt.Errorf("read node stream: %w", err)
 		}
 	}
+}
+
+func feedNodeStreamChunk(data json.RawMessage, conv format.Converter, acc format.StreamAccumulator, engine string) ([]*public.CanonicalStreamEvent, error) {
+	if chat, ok := acc.(*format.ChatStreamAccumulator); ok && engine == "ollama" {
+		// 旧 Ollama 节点在 resp.Done 时同时发送 finish 和 usage，没有独立的 CLOSE。
+		chunk, err := public.DecodeChatStreamChunk(data)
+		if err != nil {
+			return nil, err
+		}
+		events, err := chat.FeedChunk(chunk)
+		if err != nil || chunk.Usage == nil || len(chunk.Choices) == 0 || chunk.Choices[0].FinishReason == "" {
+			return events, err
+		}
+		done, err := chat.Flush()
+		if err != nil {
+			return nil, err
+		}
+		return append(events, done), nil
+	}
+	if acc != nil {
+		return acc.Feed(data)
+	}
+	ev, err := conv.ParseUpstreamStreamEvent(data)
+	return []*public.CanonicalStreamEvent{ev}, err
 }
 
 // clientUpstreamFormat 读取 client 上某个模型的上游格式。

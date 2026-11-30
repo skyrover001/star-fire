@@ -3,6 +3,7 @@ package format
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -292,9 +293,15 @@ func TestAnthropicConverter_StreamToolCall(t *testing.T) {
 		t.Errorf("first frame arguments = %q, want empty", rawToString(events[0].ToolCall.Arguments))
 	}
 
-	// 后续帧只带 arguments 分片，id/name 为空。
-	if events[1].ToolCall == nil || events[1].ToolCall.ID != "" || events[1].ToolCall.Name != "" {
-		t.Errorf("events[1].ToolCall = %+v, want empty id/name", events[1].ToolCall)
+	// 后续帧保留完整身份（ID/名称/工具序号），便于按调用路由；Continuation 标记续帧。
+	if events[1].ToolCall == nil || events[1].ToolCall.ID != "toolu_1" || events[1].ToolCall.Name != "get_weather" {
+		t.Errorf("events[1].ToolCall = %+v, want full identity", events[1].ToolCall)
+	}
+	if !events[1].ToolCall.Continuation {
+		t.Errorf("events[1].ToolCall.Continuation = false, want true")
+	}
+	if events[1].ToolCall.Index == nil || *events[1].ToolCall.Index != 0 {
+		t.Errorf("events[1].ToolCall.Index = %v, want 0", events[1].ToolCall.Index)
 	}
 	if rawToString(events[1].ToolCall.Arguments) != `{"city":` {
 		t.Errorf("events[1] arguments = %q", rawToString(events[1].ToolCall.Arguments))
@@ -420,6 +427,49 @@ func TestAnthropicConverter_Thinking(t *testing.T) {
 	}
 	if got.Content[1].Type != "text" || got.Content[1].Text != "答案是 2" {
 		t.Errorf("text block = %+v", got.Content[1])
+	}
+}
+
+func TestAnthropicMixedToolResultOrder(t *testing.T) {
+	const request = `{"model":"m","max_tokens":64,"messages":[{"role":"user","content":[
+		{"type":"text","text":"before"},
+		{"type":"tool_result","tool_use_id":"call_a","is_error":true,"content":"A"},
+		{"type":"text","text":"between"},
+		{"type":"tool_result","tool_use_id":"call_b","content":[{"type":"text","text":"B"}]},
+		{"type":"text","text":"continue"}]}]}`
+	cr, err := (&AnthropicConverter{}).ParseRequest([]byte(request))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cr.Messages) != 5 {
+		t.Fatalf("got %d messages, want 5 ordered segments: %+v", len(cr.Messages), cr.Messages)
+	}
+	if !cr.Messages[1].Content[0].IsError {
+		t.Fatal("lost tool_result.is_error")
+	}
+	// Exercise the actual payload that a Chat upstream receives.
+	raw, err := (&OpenAIConverter{}).BuildUpstreamRequest(cr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := (&OpenAIConverter{}).ParseRequest(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Messages) != 5 {
+		t.Fatalf("wrong Chat message count: %s", raw)
+	}
+	for i, want := range []struct{ role, id, text string }{
+		{"user", "", "before"}, {"tool", "call_a", "A"}, {"user", "", "between"}, {"tool", "call_b", "B"}, {"user", "", "continue"},
+	} {
+		m := got.Messages[i]
+		blocks := m.Content
+		if m.Role == "tool" && len(blocks) == 1 {
+			blocks = blocks[0].Content
+		}
+		if m.Role != want.role || m.ToolCallID != want.id || blocksToText(blocks) != want.text {
+			t.Fatalf("message %d: %+v in %s", i, m, raw)
+		}
 	}
 }
 
@@ -672,6 +722,100 @@ func TestAnthropicConverter_ThinkingDelta(t *testing.T) {
 	joined := string(bytes.Join(evs, []byte("\n")))
 	if !strings.Contains(joined, `"type":"message_start"`) || !strings.Contains(joined, `"type":"message_stop"`) {
 		t.Errorf("missing termination events, got: %s", joined)
+	}
+}
+
+func TestAnthropicWriter_ToolFragmentIdentity(t *testing.T) {
+	type toolBlock struct{ id, name, args string }
+	zero := 0
+	for _, tc := range []struct {
+		name  string
+		calls []public.CanonicalToolCall
+		want  []toolBlock
+	}{
+		{
+			name: "unindexed call before explicit zero",
+			calls: []public.CanonicalToolCall{
+				{ID: "call_a", Name: "first", Arguments: marshalString(`{"x":`)},
+				{ID: "call_b", Name: "second", Index: &zero, Arguments: marshalString(`{"y":`)},
+				{ID: "call_a", Arguments: marshalString(`1}`)},
+				{Index: &zero, Arguments: marshalString(`2}`)},
+			},
+			want: []toolBlock{{"call_a", "first", `{"x":1}`}, {"call_b", "second", `{"y":2}`}},
+		},
+		{
+			name: "same call gets an index later",
+			calls: []public.CanonicalToolCall{
+				{ID: "call_a", Name: "first", Arguments: marshalString(`{"x":`)},
+				{ID: "call_a", Index: &zero, Arguments: marshalString(`1}`)},
+			},
+			want: []toolBlock{{"call_a", "first", `{"x":1}`}},
+		},
+		{
+			name: "sole candidate",
+			calls: []public.CanonicalToolCall{
+				{ID: "call_a", Name: "first", Arguments: marshalString(`{"x":`)},
+				{Arguments: marshalString(`1}`)},
+			},
+			want: []toolBlock{{"call_a", "first", `{"x":1}`}},
+		},
+		{
+			name: "ambiguous anonymous fragment",
+			calls: []public.CanonicalToolCall{
+				{ID: "call_a", Name: "first", Index: &zero, Arguments: marshalString(`{"x":`)},
+				{ID: "call_b", Name: "second", Arguments: marshalString(`{"y":`)},
+				{Arguments: marshalString(`2}`)},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := (&AnthropicConverter{}).NewUserStreamWriter()
+			for i, call := range tc.calls {
+				out, err := w.Write(&public.CanonicalStreamEvent{Type: public.StreamEventToolCallDelta, ToolCall: &call})
+				if tc.want == nil && i == len(tc.calls)-1 {
+					if err == nil || len(out) != 0 {
+						t.Fatalf("ambiguous fragment emitted %q, err %v", out, err)
+					}
+					return
+				}
+				if err != nil || len(out) != 0 {
+					t.Fatalf("buffering tool %d emitted %q, err %v", i, out, err)
+				}
+			}
+			frames, err := w.Write(&public.CanonicalStreamEvent{Type: public.StreamEventDone, FinishReason: "tool_calls"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []toolBlock
+			for _, frame := range frames {
+				var event struct {
+					Type  string
+					Index int
+					Block anthropicContentBlock `json:"content_block"`
+					Delta struct {
+						Partial string `json:"partial_json"`
+					}
+				}
+				if err := json.Unmarshal(frame, &event); err != nil {
+					t.Fatal(err)
+				}
+				switch event.Type {
+				case "content_block_start":
+					if event.Block.Type != "tool_use" || event.Index != len(got) {
+						t.Fatalf("unexpected block start: %s", frame)
+					}
+					got = append(got, toolBlock{id: event.Block.ID, name: event.Block.Name})
+				case "content_block_delta":
+					if len(got) == 0 || event.Index != len(got)-1 {
+						t.Fatalf("misrouted argument delta: %s", frame)
+					}
+					got[event.Index].args += event.Delta.Partial
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("tool blocks = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 

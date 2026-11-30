@@ -1,61 +1,38 @@
 package openai
 
-import (
-	"github.com/sashabaranov/go-openai"
-)
+import "encoding/json"
 
-// KimiStreamChoice 兼容 Kimi 把 usage 放在 choice 里的格式
-type KimiStreamChoice struct {
-	Index        int                                    `json:"index"`
-	Delta        openai.ChatCompletionStreamChoiceDelta `json:"delta"`
-	FinishReason openai.FinishReason                    `json:"finish_reason,omitempty"`
-	Usage        *openai.Usage                          `json:"usage,omitempty"` // Kimi 特有
-}
-
-// KimiStreamResponse 兼容响应结构
-type KimiStreamResponse struct {
-	ID      string             `json:"id"`
-	Object  string             `json:"object"`
-	Created int64              `json:"created"`
-	Model   string             `json:"model"`
-	Choices []KimiStreamChoice `json:"choices"`
-	Usage   *openai.Usage      `json:"usage,omitempty"` // 标准位置
-}
-
-// ToStandardResponse 转换为标准 OpenAI 响应格式
-func (k *KimiStreamResponse) ToStandardResponse(usage *openai.Usage) openai.ChatCompletionStreamResponse {
-	choices := make([]openai.ChatCompletionStreamChoice, len(k.Choices))
-	for i, c := range k.Choices {
-		choices[i] = openai.ChatCompletionStreamChoice{
-			Index:        c.Index,
-			Delta:        c.Delta,
-			FinishReason: c.FinishReason,
+// 旧 Chat 服务按顶层 usage 结算。把混合帧的用量单独留到成功收尾时补发，
+// 保留原始 choices（含工具分片）及供应商的用量明细。独立 usage 帧可取代此候选值。
+func splitKimiUsage(data json.RawMessage) (json.RawMessage, json.RawMessage, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, nil, err
+	}
+	usage := fields["usage"]
+	delta := data
+	if len(usage) != 0 && string(usage) != "null" {
+		delete(fields, "usage")
+		b, err := json.Marshal(fields)
+		if err != nil {
+			return nil, nil, err
 		}
+		delta = b
 	}
-
-	return openai.ChatCompletionStreamResponse{
-		ID:      k.ID,
-		Object:  k.Object,
-		Created: k.Created,
-		Model:   k.Model,
-		Choices: choices,
-		Usage:   usage,
+	var choices []struct {
+		Usage *json.RawMessage `json:"usage"`
 	}
-}
-
-// ExtractUsage 提取 usage（优先从 choices，其次从顶层）
-func (k *KimiStreamResponse) ExtractUsage() *openai.Usage {
-	// 优先从 choices 里提取（Kimi 格式）
-	for _, choice := range k.Choices {
+	if err := json.Unmarshal(fields["choices"], &choices); err != nil {
+		return nil, nil, err
+	}
+	for _, choice := range choices {
 		if choice.Usage != nil {
-			return choice.Usage
+			usage = *choice.Usage
+			break
 		}
 	}
-
-	// 其次从顶层提取（标准格式）
-	if k.Usage != nil {
-		return k.Usage
-	}
-
-	return nil
+	fields["usage"] = usage
+	fields["choices"] = json.RawMessage("[]")
+	trailer, err := json.Marshal(fields)
+	return delta, trailer, err
 }

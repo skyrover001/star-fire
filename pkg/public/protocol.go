@@ -7,6 +7,11 @@ const INCOME = "income"
 const RECONNECT = "reconnect"
 const MESSAGE_STREAM = "stream"
 const CLOSE = "close"
+
+// ChatStreamDone 仅在客户端实际读到 Chat SSE 的 [DONE] 时作为 CLOSE 的 content。
+// 普通 EOF 仍使用空 content，新旧节点可复用同一消息类型。
+const ChatStreamDone = "[DONE]"
+
 const MODEL_ERROR = "model_error"
 const EMBEDDING_RESPONSE = "embedding_response"
 const EMBEDDING_REQUEST = "embedding_request"

@@ -74,7 +74,11 @@ type CanonicalTool struct {
 type CanonicalToolCall struct {
 	ID        string          `json:"id"`
 	Name      string          `json:"name"`
-	Arguments json.RawMessage `json:"arguments"` // 参数（原始 JSON 字符串）
+	Arguments json.RawMessage `json:"arguments"`           // 参数（原始 JSON 字符串）
+	ToolType  string          `json:"tool_type,omitempty"` // 原生 custom/web_search 调用
+	// 流式工具序号只数工具，不含正文。续帧在 Canonical 中保留身份，Chat 线协议只发送参数。
+	Index        *int `json:"index,omitempty"`
+	Continuation bool `json:"continuation,omitempty"`
 }
 
 // CanonicalResponse 是三种格式响应的无损中间表示。
