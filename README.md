@@ -90,11 +90,13 @@ make install 进行编译安装，完成后，可在build目录下找到server�
 
    (3) 注册客户端： 
 
-       （windows）starfire.exe -host (host) -token {register token} -ippm {input prices per million tokens, default 4.0} -oppm {output prices per million tokens, default 8.0}
+       （windows）starfire.exe -host (host) -token {register token} -config ./config.json
        
-       （macos）： starfire -host {host} -token {register token} -ippm {input prices per million tokens, default 4.0} -oppm {output prices per million tokens, default 8.0} 
+       （macos）： starfire -host {host} -token {register token} -config ./config.json 
 
-   (4) 本地使用ollama 运行模型，客户端会自动将模型信息推送到server端，准备提供服务 
+       （linux）： ./starfire -host {host} -token {register token} -config ./config.json
+
+   (4) 本地使用ollama 运行模型，或使用proxy方式代理第三方模型，客户端会自动将模型信息推送到server端，准备提供服务 
 
    (5) 可以在我的收益页面查看自己所有提供模型的收益情况
 
@@ -124,8 +126,8 @@ make install 进行编译安装，完成后，可在build目录下找到server�
 1. 在模型广场页面选择模型
 2. 在API密钥页面创建获取API密钥 
 3. 使用 /v1/models 获取所有模型列表
-4. 使用 /v1/chat/completions 对话
+4. 使用 openai 格式的/v1/chat/completions，/v1/responses 或 anthropic 格式的 /v1/messages 调用模型，所有模型都支持所有格式，支持stream格式对话
 5. 可以在我的使用页面查看自己使用模型的情况
 
 ### 体验地址
-http://111.228.58.164/
+http://43.142.192.254
