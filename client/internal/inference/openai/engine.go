@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 
 	"log"
 	"star-fire/client/internal/config"
@@ -24,6 +25,7 @@ type Engine struct {
 	clientConfig openai.ClientConfig
 	baseURL      string
 	apiKey       string
+	modelsMu     sync.RWMutex
 	modelList    []openai.Model
 	debug        bool
 }
@@ -56,28 +58,32 @@ func (e *Engine) Initialize(ctx context.Context, conf *config.Config) error {
 	e.clientConfig = clientConfig
 	e.client = openai.NewClientWithConfig(clientConfig)
 	log.Printf("openai client created for %s", clientConfig.BaseURL)
+	if conf != nil && conf.DesktopInventory {
+		return nil // The desktop inventory refresh performs discovery.
+	}
 	timeoutCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	models, err := e.client.ListModels(timeoutCtx)
+	models, err := e.ListModels(timeoutCtx, conf)
 	if err != nil {
 		return fmt.Errorf("connect to open ai engine error: %w", err)
 	}
 
-	e.modelList = models.Models
-	log.Printf("connect to openai engine，discovery %d models", len(e.modelList))
+	log.Printf("connected to OpenAI engine, discovered %d models", len(models))
 	return nil
 }
 
 func (e *Engine) ListModels(ctx context.Context, conf *config.Config) ([]*public.Model, error) {
 	models, err := e.client.ListModels(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("get models frome openai engine error: %w", err)
+		return nil, fmt.Errorf("list OpenAI models: %w", err)
 	}
+	e.modelsMu.Lock()
 	e.modelList = models.Models
+	e.modelsMu.Unlock()
 
-	publicModels := make([]*public.Model, 0)
-	for _, model := range e.modelList {
+	publicModels := make([]*public.Model, 0, len(models.Models))
+	for _, model := range models.Models {
 		publicModel := &public.Model{
 			Name:        model.ID,
 			Type:        model.Root,
@@ -92,6 +98,8 @@ func (e *Engine) ListModels(ctx context.Context, conf *config.Config) ([]*public
 }
 
 func (e *Engine) SupportsModel(modelName string, conf *config.Config) bool {
+	e.modelsMu.RLock()
+	defer e.modelsMu.RUnlock()
 	for _, model := range e.modelList {
 		if model.ID == modelName {
 			return true
@@ -317,6 +325,8 @@ func (e *Engine) SupportsEmbedding(modelName string) bool {
 		}
 	}
 
+	e.modelsMu.RLock()
+	defer e.modelsMu.RUnlock()
 	for _, model := range e.modelList {
 		if model.ID == modelName && (strings.Contains(strings.ToLower(model.ID), "embed") ||
 			strings.Contains(strings.ToLower(model.ID), "similarity") ||

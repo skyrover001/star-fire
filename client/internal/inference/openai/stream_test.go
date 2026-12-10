@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +20,38 @@ import (
 
 	"star-fire/pkg/public"
 )
+
+func TestModelRefreshDuringDispatch(t *testing.T) {
+	var revision atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"data":[{"id":"chat"},{"id":"custom-similarity"},{"id":"rev-%d"}]}`, revision.Add(1))
+	}))
+	defer upstream.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	engine, err := NewEngine(ctx, "test-key", upstream.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for ctx.Err() == nil {
+			if !engine.SupportsModel("chat", nil) || !engine.SupportsEmbedding("custom-similarity") {
+				t.Error("an unchanged model disappeared during refresh")
+				return
+			}
+		}
+	}()
+	defer func() { cancel(); <-stopped }()
+	for i := 2; i <= 12; i++ {
+		list, err := engine.ListModels(ctx, nil)
+		current := fmt.Sprintf("rev-%d", i)
+		if err != nil || len(list) != 3 || list[2].Name != current || !engine.SupportsModel(current, nil) || engine.SupportsModel(fmt.Sprintf("rev-%d", i-1), nil) {
+			t.Fatalf("expected only the new revision %s, got %v, err %v", current, list, err)
+		}
+	}
+}
 
 // Drive the node through its usual entry point, with a local HTTP upstream and a real WS peer.
 func runNodeStream(t *testing.T, req public.ExtendedChatRequest, chat http.HandlerFunc) ([]public.WSMessage, error) {

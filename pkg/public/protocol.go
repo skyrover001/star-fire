@@ -45,6 +45,13 @@ type WSMessage struct {
 	Format string `json:"format,omitempty"`
 }
 
+type ClientRegistration struct {
+	ID             string   `json:"id"`
+	Models         []*Model `json:"models"`
+	BandwidthMbps  float64  `json:"bandwidth_mbps,omitempty"`
+	MaxConnections *int     `json:"max_connections,omitempty"`
+}
+
 type PPMessage struct {
 	Type            string   `json:"type"`
 	Timestamp       string   `json:"timestamp"`
@@ -52,9 +59,8 @@ type PPMessage struct {
 	// 客户端上报的上行带宽（Mbps），用于 smart 负载均衡带宽维度。
 	// 客户端在启动/心跳时上报，server 端据此评估该 client 到 server 的上行带宽。
 	BandwidthMbps float64 `json:"bandwidth_mbps,omitempty"`
-	// 客户端自定义连接数上限（0 = 使用会员等级默认上限）。
-	// 由 Python 客户端 app 通过滑块配置（0 ~ 会员上限），经 Go 客户端上报到 server。
-	MaxConnections int `json:"max_connections,omitempty"`
+	// Omission preserves the prior limit; an explicit zero restores the membership default.
+	MaxConnections *int `json:"max_connections,omitempty"`
 }
 
 type ModelPriceUpdate struct {

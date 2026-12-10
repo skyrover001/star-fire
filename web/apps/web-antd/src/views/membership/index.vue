@@ -1,35 +1,12 @@
 <script lang="ts" setup>
+import type { MembershipInfo, MembershipLevel, MembershipType, PaidMembershipLevel } from '#/api/core/membership';
+
 import { ref, computed, onMounted } from 'vue';
 import { message, Modal } from 'ant-design-vue';
 import { getMembershipApi, buyMembershipApi } from '#/api/core/membership';
 import { $t } from '#/locales';
 
 defineOptions({ name: 'Membership' });
-
-interface MembershipInfo {
-  // 消费者会员
-  membership: string;
-  expire_at: string;
-  vip_upgrade_price: number;
-  svip_upgrade_price: number;
-  // 消费者限流
-  rate_limit_rpm: number;
-  rate_limit_tpm: number;
-  // 贡献者会员
-  contributor_membership: string;
-  contributor_expire_at: string;
-  contributor_vip_upgrade_price: number;
-  contributor_svip_upgrade_price: number;
-  // 贡献者连接池
-  max_connections: number;
-  current_connections: number;
-  online_clients: number;
-  usage_percent: number;
-  vip_price: number;
-  svip_price: number;
-}
-
-type MembershipType = 'consumer' | 'contributor';
 
 const loading = ref(false);
 const buying = ref(false);
@@ -54,7 +31,7 @@ const info = ref<MembershipInfo>({
   svip_price: 50,
 });
 
-const membershipLabels: Record<string, string> = {
+const membershipLabels: Record<MembershipLevel, string> = {
   normal: $t('business.membership.normal'),
   vip: $t('business.membership.vip'),
   svip: $t('business.membership.svip'),
@@ -95,20 +72,17 @@ const loadMembership = async () => {
 };
 
 // 获取目标等级的应付金额（升级补差价 / 续费全价）
-const getPrice = (level: string) => {
-  if (level === 'vip') return currentVipUpgrade.value;
-  if (level === 'svip') return currentSvipUpgrade.value;
-  return 0;
-};
+const getPrice = (level: PaidMembershipLevel) =>
+  level === 'vip' ? currentVipUpgrade.value : currentSvipUpgrade.value;
 
 // 判断是否为升级（当前等级低于目标等级）
-const isUpgrade = (level: string) => {
+const isUpgrade = (level: PaidMembershipLevel) => {
   const order = { normal: 0, vip: 1, svip: 2 };
   return order[level] > order[currentMembership.value];
 };
 
 // 购买前确认
-const buy = (level: string) => {
+const buy = (level: PaidMembershipLevel) => {
   const price = getPrice(level);
   const levelName = membershipLabels[level];
   const isUp = isUpgrade(level);

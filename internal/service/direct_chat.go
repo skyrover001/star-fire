@@ -21,6 +21,14 @@ import (
 	"github.com/sashabaranov/go-openai"
 )
 
+func chatMaxDuration() time.Duration {
+	timeout := time.Duration(configs.Config.ChatMaxTime) * time.Second
+	if timeout <= 0 {
+		return 300 * time.Second
+	}
+	return timeout
+}
+
 // handleDirectChat 通过 HTTP 直连固定后端处理 chat completions。
 // 返回值语义：
 //
@@ -88,11 +96,7 @@ func handleDirectChat(c *gin.Context, server *models.Server, b *models.DirectBac
 	}
 
 	// 流式不能设 Client.Timeout（会截断 SSE），用 context 超时控制整体时长
-	timeout := time.Duration(configs.Config.ChatMaxTime) * time.Second
-	if timeout <= 0 {
-		timeout = 300 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), chatMaxDuration())
 	defer cancel()
 
 	url := strings.TrimRight(b.BaseURL, "/") + "/chat/completions"

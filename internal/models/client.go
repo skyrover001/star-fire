@@ -1,9 +1,9 @@
 package models
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"math"
 	configs "star-fire/config"
@@ -15,8 +15,8 @@ import (
 	"github.com/sashabaranov/go-openai"
 
 	"github.com/gorilla/websocket"
-	"github.com/ollama/ollama/api"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // InferenceEngine represents the type of inference engine used by the client.
@@ -43,18 +43,19 @@ type Client struct {
 	EmbeddingModels  []*openai.EmbeddingModel `json:"embedding_models" gorm:"-"`
 	ControlConn      *websocket.Conn          `json:"-" gorm:"-"`
 	ControlConnMutex sync.Mutex               `json:"-" gorm:"-"`
-	controlWriterMu  sync.Mutex               `json:"-" gorm:"-"`
-	writeCh          chan public.WSMessage    `json:"-" gorm:"-"`
-	writeDone        chan struct{}            `json:"-" gorm:"-"`
-	LatencyMutex     sync.RWMutex             `json:"-" gorm:"-"`
-	LastPingTime     int64                    `json:"-" gorm:"-"`
-	MessageChan      chan *api.ChatResponse   `json:"-" gorm:"-"`
-	PongChan         chan *public.PPMessage   `json:"-" gorm:"-"`
-	ErrChan          chan error               `json:"-" gorm:"-"`
-	User             *User                    `json:"user" gorm:"-"`
-	InferenceEngine  InferenceEngine          `json:"inference_engine" gorm:"-"`
+	controlCtx       context.Context
+	controlCancel    context.CancelFunc
+	directWriterMu   sync.Mutex
+	controlWriterMu  sync.Mutex            `json:"-" gorm:"-"`
+	writeCh          chan public.WSMessage `json:"-" gorm:"-"`
+	writeDone        chan struct{}         `json:"-" gorm:"-"`
+	LatencyMutex     sync.RWMutex          `json:"-" gorm:"-"`
+	LastPingTime     int64                 `json:"-" gorm:"-"`
+	User             *User                 `json:"user" gorm:"-"`
+	InferenceEngine  InferenceEngine       `json:"inference_engine" gorm:"-"`
 
-	// 内存原子计数：当前同时处理的请求数（用于会员连接数限制）
+	// Pool reservations start before dispatch and span all models on this connection.
+	stateMu           sync.RWMutex
 	ActiveConnections int32 `json:"-" gorm:"-"`
 
 	// 内存原子计数：最近失败次数（用于 smart 负载均衡失败率维度）
@@ -64,9 +65,7 @@ type Client struct {
 	// 用于 smart 负载均衡带宽维度（考虑 client 到 server 的上行带宽）。
 	BandwidthMbps float64 `json:"bandwidth_mbps" gorm:"-"`
 
-	// 客户端自定义连接数上限（0 = 使用会员等级默认上限）。
-	// 由 Python 客户端 app 通过滑块配置（0 ~ 会员上限），经 Go 客户端上报到 server。
-	// 用于覆盖 connectionLimitEligible 和 perfScore 中的连接池大小。
+	// Node-reported pool target. Zero uses the contributor membership default.
 	MaxConnectionsOverride int `json:"max_connections" gorm:"-"`
 
 	// 延迟 EMA 平滑值（非 DB 字段，仅内存）
@@ -82,6 +81,92 @@ type Client struct {
 
 	// P2: 实测 cache 命中率 EMA（float64bits 原子；仅用于 tiebreak 与 cost 有效单价，不进 perfScore）
 	CacheHitEMA uint64 `json:"-" gorm:"-"`
+}
+
+func (c *Client) UpdateNodeInfo(models []*public.Model, bandwidth float64, limit *int) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if models != nil {
+		c.Models = models
+	}
+	if bandwidth > 0 {
+		c.BandwidthMbps = bandwidth
+	}
+	if limit != nil && *limit >= 0 {
+		c.MaxConnectionsOverride = *limit
+	}
+}
+
+// ModelsSnapshot is replaced as a whole. Treat the returned slice and its models as read-only.
+func (c *Client) ModelsSnapshot() []*public.Model {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.Models
+}
+
+func (c *Client) ModelSnapshot(name string) *public.Model {
+	for _, model := range c.ModelsSnapshot() {
+		if model.Name == name {
+			return model
+		}
+	}
+	return nil
+}
+
+func (c *Client) updateModelPrice(name string, ippm, oppm, cippm float64) bool {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	for i, model := range c.Models {
+		if model.Name == name {
+			updated := *model
+			updated.IPPM, updated.OPPM, updated.CIPPM = ippm, oppm, cippm
+			models := append([]*public.Model(nil), c.Models...)
+			models[i] = &updated
+			c.Models = models
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) getBandwidth() float64 {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.BandwidthMbps
+}
+
+func (c *Client) poolLimit(entitlement int) int {
+	if c.MaxConnectionsOverride > 0 {
+		return min(entitlement, c.MaxConnectionsOverride)
+	}
+	return entitlement
+}
+
+func (c *Client) effectivePoolLimit(entitlement int) int {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.poolLimit(entitlement)
+}
+
+func (c *Client) tryReserve(entitlement int) bool {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if int(c.GetActiveConnections()) >= c.poolLimit(entitlement) {
+		return false
+	}
+	c.IncrActiveConnections()
+	return true
+}
+
+func (c *Client) MarshalJSON() ([]byte, error) {
+	c.ControlConnMutex.Lock()
+	defer c.ControlConnMutex.Unlock()
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	c.LatencyMutex.RLock()
+	defer c.LatencyMutex.RUnlock()
+	type view Client
+	return json.Marshal((*view)(c))
 }
 
 // UpdateCacheHit 以 EMA(alpha=0.2) 更新实测命中率，h ∈ [0,1]。
@@ -119,8 +204,7 @@ func (c *Client) IncrActiveConnections() {
 	atomic.AddInt32(&c.ActiveConnections, 1)
 }
 
-// DecrActiveConnections 原子减少当前处理请求数
-func (c *Client) DecrActiveConnections() {
+func (c *Client) ReleaseConnection() {
 	atomic.AddInt32(&c.ActiveConnections, -1)
 }
 
@@ -152,6 +236,20 @@ func (c *Client) GetLatency() int {
 	c.LatencyMutex.RLock()
 	defer c.LatencyMutex.RUnlock()
 	return c.Latency
+}
+
+// Keep one ping outstanding so a slow reply can still be matched to its timestamp.
+func (c *Client) StartPing(timestamp int64) bool {
+	return atomic.CompareAndSwapInt64(&c.LastPingTime, 0, timestamp)
+}
+
+func (c *Client) AcknowledgePing(timestamp int64) bool {
+	return timestamp > 0 && atomic.CompareAndSwapInt64(&c.LastPingTime, timestamp, 0)
+}
+
+func (c *Client) PingExpired(now, limitMillis int64) bool {
+	started := atomic.LoadInt64(&c.LastPingTime)
+	return started > 0 && now-started >= limitMillis
 }
 
 // IncrFailures 原子增加最近失败次数（smart 负载均衡失败率维度）。
@@ -222,14 +320,9 @@ func (c *Client) ClearCooldown() {
 	atomic.StoreInt64(&c.CooldownUntil, 0)
 }
 
-type ConnectionResult struct {
-	ClientID string `json:"client_id"`
-	Count    int    `json:"count"`
-}
-
 func (c *Client) BeforeSave(tx *gorm.DB) error {
-	if c.Models != nil {
-		data, err := json.Marshal(c.Models)
+	if models := c.ModelsSnapshot(); models != nil {
+		data, err := json.Marshal(models)
 		if err != nil {
 			return err
 		}
@@ -267,7 +360,22 @@ func (cdb *ClientDB) GetClient(id string) (*Client, error) {
 }
 
 func (cdb *ClientDB) SaveClient(client *Client) error {
-	return cdb.db.Save(client).Error
+	// GORM mutates timestamps during Save. Persist a snapshot, not the live connection.
+	client.ControlConnMutex.Lock()
+	client.stateMu.RLock()
+	snapshot := Client{
+		ID: client.ID, IP: client.IP, Token: client.Token, Status: client.Status,
+		RegisterTime: client.RegisterTime, UserID: client.UserID, Latency: client.GetLatency(),
+		Models: client.Models, ModelsJSON: client.ModelsJSON,
+	}
+	client.stateMu.RUnlock()
+	client.ControlConnMutex.Unlock()
+	return cdb.db.Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "id"}},
+		DoUpdates: clause.AssignmentColumns([]string{
+			"ip", "token", "status", "register_time", "user_id", "latency", "models", "updated_at",
+		}),
+	}).Create(&snapshot).Error
 }
 
 func (cdb *ClientDB) UpdateStatus(id, status string) error {
@@ -307,13 +415,51 @@ func NewClient(id, ip string, conn *websocket.Conn) *Client {
 		ControlConn:  conn,
 		Status:       "connecting",
 		RegisterTime: time.Now(),
-		Latency:      public.MAXLATENCE,
-		PongChan:     make(chan *public.PPMessage),
-		MessageChan:  make(chan *api.ChatResponse),
-		ErrChan:      make(chan error),
 	}
 	client.StartControlWriter()
 	return client
+}
+
+func (c *Client) ControlContext() context.Context {
+	c.ControlConnMutex.Lock()
+	defer c.ControlConnMutex.Unlock()
+	if c.controlCtx == nil {
+		c.controlCtx, c.controlCancel = context.WithCancel(context.Background())
+	}
+	return c.controlCtx
+}
+
+func (c *Client) ControlSocket() *websocket.Conn {
+	c.ControlConnMutex.Lock()
+	defer c.ControlConnMutex.Unlock()
+	return c.ControlConn
+}
+
+func (c *Client) MarkOnline() {
+	c.ControlConnMutex.Lock()
+	defer c.ControlConnMutex.Unlock()
+	if c.ControlConn != nil {
+		c.Status = "online"
+	}
+}
+
+func (c *Client) IsOnline() bool {
+	c.ControlConnMutex.Lock()
+	defer c.ControlConnMutex.Unlock()
+	return c.Status == "online" && c.ControlConn != nil
+}
+
+func (c *Client) CloseControl() {
+	_ = c.ControlContext()
+	c.ControlConnMutex.Lock()
+	conn := c.ControlConn
+	c.ControlConn = nil
+	c.Status = "offline"
+	c.controlCancel()
+	c.ControlConnMutex.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
 }
 
 // StartControlWriter starts the only goroutine allowed to write to ControlConn.
@@ -341,15 +487,8 @@ func (c *Client) StartControlWriter() {
 func (c *Client) controlWriterLoop(writeCh <-chan public.WSMessage, writeDone chan<- struct{}) {
 	defer close(writeDone)
 	for message := range writeCh {
-		c.ControlConnMutex.Lock()
-		conn := c.ControlConn
-		c.ControlConnMutex.Unlock()
-		if conn == nil {
-			continue
-		}
-		if err := conn.WriteJSON(message); err != nil {
-			log.Printf("control writer: write to client %s failed: %v", c.ID, err)
-			c.Status = "offline"
+		if err := c.writeControl(message); err != nil {
+			return
 		}
 	}
 }
@@ -358,14 +497,19 @@ func (c *Client) controlWriterLoop(writeCh <-chan public.WSMessage, writeDone ch
 // The state lock prevents a send-on-closed-channel race with StopControlWriter.
 func (c *Client) SendControl(message public.WSMessage) error {
 	if !configs.Config.ControlWriterEnabled {
-		return c.writeControlDirect(message)
+		return c.writeControl(message)
 	}
 	c.controlWriterMu.Lock()
 	defer c.controlWriterMu.Unlock()
 	if c.writeCh == nil {
 		// Legacy/restored clients can have a valid connection without going through
 		// NewClient. Preserve the old mutex-protected behavior for that case.
-		return c.writeControlDirect(message)
+		return c.writeControl(message)
+	}
+	select {
+	case <-c.ControlContext().Done():
+		return errors.New("client control connection is unavailable")
+	default:
 	}
 	select {
 	case c.writeCh <- message:
@@ -376,14 +520,17 @@ func (c *Client) SendControl(message public.WSMessage) error {
 	}
 }
 
-func (c *Client) writeControlDirect(message public.WSMessage) error {
-	c.ControlConnMutex.Lock()
-	defer c.ControlConnMutex.Unlock()
-	if c.ControlConn == nil {
+func (c *Client) writeControl(message public.WSMessage) error {
+	c.directWriterMu.Lock()
+	defer c.directWriterMu.Unlock()
+	conn := c.ControlSocket()
+	if conn == nil {
 		return errors.New("client control connection is unavailable")
 	}
-	if err := c.ControlConn.WriteJSON(message); err != nil {
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if err := conn.WriteJSON(message); err != nil {
 		log.Printf("control write to client %s failed: %v", c.ID, err)
+		c.CloseControl()
 		return err
 	}
 	return nil
@@ -448,33 +595,6 @@ func (cfdb *ClientFingerprintDB) UpdateFingerprint(fingerprint, clientID, status
 	}
 	return cfdb.db.Model(cf).Update("status", status).Error
 }
-func (cfdb *ClientFingerprintDB) GetClientChatConnections(clientIDs []string) ([]*ConnectionResult, error) {
-	// 如果没有可用的客户端，返回错误
-	if len(clientIDs) == 0 {
-		return nil, fmt.Errorf("没有可用的客户端")
-	}
-
-	var results []*ConnectionResult
-	// 查询每个客户端状态为"transmitting"的连接数
-	err := cfdb.db.Model(&ClientFingerprint{}).
-		Select("client_id, count(*) as count").
-		Where("client_id IN ? AND status = ?", clientIDs, "transmitting").
-		Group("client_id").
-		Find(&results).Error
-	if err != nil {
-		return nil, err
-	}
-	return results, nil
-}
-func (cfdb *ClientFingerprintDB) GetClientID(fingerprint string) (string, error) {
-	var cf ClientFingerprint
-	result := cfdb.db.Where("fingerprint = ?", fingerprint).First(&cf)
-	if result.Error != nil {
-		return "", result.Error
-	}
-	return cf.ClientID, nil
-}
-
 func (cfdb *ClientFingerprintDB) DeleteFingerprint(fingerprint string) error {
 	return cfdb.db.Where("fingerprint = ?", fingerprint).Delete(&ClientFingerprint{}).Error
 }
