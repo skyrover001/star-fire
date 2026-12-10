@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"slices"
@@ -125,7 +126,7 @@ type Config struct {
 	Debug                           bool    // 是否输出高频 [TRACE] 链路日志（请求/响应体等），默认关闭
 }
 
-func LoadConfig() *Config {
+func LoadConfig() (*Config, error) {
 	cfg := &Config{
 		OllamaHost:                      "http://localhost:11434",
 		InputTokenPricePerMillion:       4.0,  // 默认初始价格
@@ -152,7 +153,7 @@ func LoadConfig() *Config {
 	flag.Float64Var(&cfg.OutputTokenPricePerMillion, "oppm", OPPM_MAX, "每输出百万tokens初始定价 (默认: 7.99)")
 	flag.Float64Var(&cfg.CachedInputTokenPricePerMillion, "cippm", CIPPM_MAX, "缓存命中输入百万tokens初始定价 (默认: 1.99)")
 	flag.BoolVar(&cfg.Deamon, "daemon", false, "以守护进程方式运行")
-	flag.IntVar(&cfg.APPPort, "port", 19527, "服务端口 (默认:19527)")
+	flag.IntVar(&cfg.APPPort, "port", 19527, "桌面客户端 TCP 端口（0 = 禁用桌面连接）")
 	flag.BoolVar(&cfg.OpenAIOnly, "openai-only", false, "仅使用 OpenAI 引擎，不注册本地引擎模型到服务器")
 	flag.BoolVar(&cfg.Debug, "debug", false, "输出高频 [TRACE] 链路日志（请求/响应体等）")
 	flag.StringVar(&cfg.ConfigFile, "config", "starfire_config.json", "配置文件路径 (默认: starfire_config.json)")
@@ -227,7 +228,9 @@ func LoadConfig() *Config {
 	}
 
 	// 读取配置文件（命令行参数优先级最高，配置文件作为兜底）
-	loadConfigFile(cfg, explicitFlags)
+	if err := loadConfigFile(cfg, explicitFlags); err != nil {
+		return nil, err
+	}
 
 	if cfg.OpenAIBaseURL != "" {
 		cfg.OpenAIBaseURL = normalizeOpenAIURL(cfg.OpenAIBaseURL)
@@ -238,7 +241,7 @@ func LoadConfig() *Config {
 	// cfg.OpenAIKey = "sk-7970b09e7b1b4448843a874faedee1e5"
 	// cfg.openAIkey = "NIcuEe8vW7g7bcDa80Db30E4F1684d6aAb7dF015C0D5E2E3"
 
-	return cfg
+	return cfg, nil
 }
 
 // ValidateConfig 验证配置参数
@@ -298,16 +301,18 @@ func (cfg *Config) ConfiguredProxyBackends() []ProxyBackend {
 	return []ProxyBackend{{Name: "default", BaseURL: baseURL, APIKey: cfg.OpenAIKey, Enabled: true}}
 }
 
-// loadConfigFile 从配置文件读取设置（静默忽略缺失/格式错误）。
-// 显式命令行参数和环境变量始终优先于文件。
-func loadConfigFile(cfg *Config, explicitFlags map[string]bool) {
+// Only the implicit default file is optional. Flags and environment take precedence.
+func loadConfigFile(cfg *Config, explicitFlags map[string]bool) error {
 	canUseFile := func(flagName, envName string) bool {
 		return !explicitFlags[flagName] && (envName == "" || os.Getenv(envName) == "")
 	}
 	cfg.ProxyBackendPinned = !canUseFile("openai-url", "OPENAI_API_BASE") || !canUseFile("openai-key", "OPENAI_API_KEY")
 	data, err := os.ReadFile(cfg.ConfigFile)
 	if err != nil {
-		return // 文件不存在，静默忽略
+		if os.IsNotExist(err) && !explicitFlags["config"] {
+			return nil
+		}
+		return fmt.Errorf("读取配置文件 %q 失败: %w", cfg.ConfigFile, err)
 	}
 
 	var fileCfg struct {
@@ -319,7 +324,7 @@ func loadConfigFile(cfg *Config, explicitFlags map[string]bool) {
 		ProxyBaseURL     string                `json:"proxy_base_url"`
 		ProxyAPIKey      string                `json:"proxy_api_key"`
 		ProxyBackends    []ProxyBackend        `json:"proxy_backends"`
-		OpenAIOnly       bool                  `json:"openai_only"`
+		OpenAIOnly       *bool                 `json:"openai_only"`
 		APPPort          int                   `json:"app_port"`
 		IPPM             interface{}           `json:"ippm"`
 		OPPM             interface{}           `json:"oppm"`
@@ -331,7 +336,7 @@ func loadConfigFile(cfg *Config, explicitFlags map[string]bool) {
 		Debug            bool                  `json:"debug"`
 	}
 	if err := json.Unmarshal(data, &fileCfg); err != nil {
-		return // 格式错误，静默忽略
+		return fmt.Errorf("解析配置文件 %q 失败: %w", cfg.ConfigFile, err)
 	}
 
 	if fileCfg.Host != "" && canUseFile("host", "STARFIRE_HOST") {
@@ -340,11 +345,21 @@ func loadConfigFile(cfg *Config, explicitFlags map[string]bool) {
 	if fileCfg.Token != "" && canUseFile("token", "STARFIRE_TOKEN") {
 		cfg.JoinToken = fileCfg.Token
 	}
+	if fileCfg.OpenAIOnly != nil && !explicitFlags["openai-only"] {
+		cfg.OpenAIOnly = *fileCfg.OpenAIOnly
+	}
 	if canUseFile("engine", "STARFIRE_ENGINE") {
 		if fileCfg.Engine != "" {
 			cfg.LocalInferenceType = fileCfg.Engine
 		} else if fileCfg.ModelMode == "proxy" {
+			// Match the desktop: including Ollama in proxy mode is opt-in.
+			if fileCfg.OpenAIOnly == nil && !explicitFlags["openai-only"] {
+				cfg.OpenAIOnly = true
+			}
 			cfg.LocalInferenceType = "all"
+			if cfg.OpenAIOnly {
+				cfg.LocalInferenceType = "openai"
+			}
 		} else if fileCfg.ModelMode == "ollama" {
 			cfg.LocalInferenceType = "ollama"
 		}
@@ -365,9 +380,8 @@ func loadConfigFile(cfg *Config, explicitFlags map[string]bool) {
 				cfg.ProxyBackends[index].BaseURL = normalizeOpenAIURL(cfg.ProxyBackends[index].BaseURL)
 			}
 		}
-	}
-	if fileCfg.OpenAIOnly && !explicitFlags["openai-only"] {
-		cfg.OpenAIOnly = true
+	} else if len(fileCfg.ProxyBackends) > 0 {
+		log.Printf("忽略 %q 中的 proxy_backends：-openai-key、-openai-url、OPENAI_API_KEY 或 OPENAI_API_BASE 指定了单一后端", cfg.ConfigFile)
 	}
 	if fileCfg.APPPort > 0 && !explicitFlags["port"] {
 		cfg.APPPort = fileCfg.APPPort
@@ -396,6 +410,7 @@ func loadConfigFile(cfg *Config, explicitFlags map[string]bool) {
 	if fileCfg.ModelPrices != nil {
 		cfg.ModelPrices = fileCfg.ModelPrices
 	}
+	return nil
 }
 
 // SaveJoinToken persists a replacement registration credential without
