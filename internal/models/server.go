@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log"
+	"maps"
 	"math"
 	"math/rand"
 	"net/http"
@@ -16,7 +17,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/gorilla/websocket"
 	"github.com/sashabaranov/go-openai"
 	"gorm.io/gorm"
 )
@@ -30,17 +30,16 @@ type MailService struct {
 }
 
 type Server struct {
-	clientsMu sync.Mutex
-	clients   atomic.Value // stores map[string]map[string]*Client
+	clientsMu    sync.Mutex
+	clients      atomic.Value       // stores map[string]map[string]*Client
+	nodes        map[string]*Client // current control connection, including nodes with no models
+	clientSaveMu sync.Mutex
 
 	clientRBMu            sync.RWMutex
 	clientRoundRobinIndex map[string]int // for round-robin load balancing
 
-	respClientsMu sync.RWMutex
-	RespClients   map[string]*websocket.Conn
-
-	respClientReadyChans   map[string]chan struct{}
-	respClientReadyChansMu sync.Mutex
+	responsesMu sync.Mutex
+	responses   map[string]*responseSocket
 
 	Port               string
 	RegisterTokenStore *RegisterTokenStore
@@ -110,15 +109,9 @@ func NewServer() *Server {
 		log.Printf("init default user failed: %v", err)
 	}
 
-	clientsVal := new(atomic.Value)
-	clientsVal.Store(make(map[string]map[string]*Client))
-
 	server := &Server{
-		clients:               *clientsVal,
 		Port:                  configs.Config.ServerPort,
-		RespClients:           make(map[string]*websocket.Conn),
 		clientRoundRobinIndex: make(map[string]int),
-		respClientReadyChans:  make(map[string]chan struct{}),
 		reasoning:             make(map[string]map[string]string),
 
 		DB:                   gormDB,
@@ -146,6 +139,7 @@ func NewServer() *Server {
 		},
 		Conf: &configs.Config,
 	}
+	server.clients.Store(make(map[string]map[string]*Client))
 
 	go func() {
 		ticker := time.NewTicker(1 * time.Hour)
@@ -298,20 +292,22 @@ func (s *Server) checkMembershipExpiry() {
 // It returns true if the client should be included in the eligible set for the given model.
 type Predicate func(c *Client, model string) bool
 
-// clientHealthy returns true when the client is online, connected, and has acceptable latency.
-// Used both as a Predicate and to identify dead clients for cleanup.
+// clientHealthy checks that the exact model is still available on the connection.
 // 延迟阈值由环境变量 MAX_LATENCY（秒）控制，默认 30s；超过该阈值的 client 会被剔除，不参与算力调度。
 func clientHealthy(c *Client, model string) bool {
+	return clientOnline(c) && c.ModelSnapshot(model) != nil
+}
+
+func clientOnline(c *Client) bool {
+	return c.IsOnline() && c.GetLatency() < ClientLatencyLimitMillis()
+}
+
+func ClientLatencyLimitMillis() int {
 	maxLatencyMS := configs.Config.MaxLatency * 1000
 	if maxLatencyMS <= 0 {
 		maxLatencyMS = public.MAXLATENCE
 	}
-	for _, m := range c.Models {
-		if m.Name == model {
-			return c.Status == "online" && c.ControlConn != nil && c.GetLatency() < maxLatencyMS
-		}
-	}
-	return false
+	return maxLatencyMS
 }
 
 // notifyLatencyExceeded 通知 client app：由于网络延迟过高，暂不采纳该用户的模型算力。
@@ -334,7 +330,7 @@ func (s *Server) notifyLatencyExceeded(c *Client, model string) {
 // the user-configured caps. math.MaxFloat64 caps mean "no restriction".
 func priceEligible(maxIPPM, maxOPPM float64) Predicate {
 	return func(c *Client, model string) bool {
-		for _, m := range c.Models {
+		for _, m := range c.ModelsSnapshot() {
 			if m.Name == model {
 				return m.IPPM <= maxIPPM && m.OPPM <= maxOPPM
 			}
@@ -343,13 +339,8 @@ func priceEligible(maxIPPM, maxOPPM float64) Predicate {
 	}
 }
 
-// connectionLimitEligible 返回一个 Predicate，过滤掉已达到贡献者会员连接数上限的 client。
-// 贡献者会员等级决定上限：普通=3，VIP=10，SVIP=无限（-1）。
-// 使用 Client 内存原子计数（ActiveConnections），无 DB 开销。
-// 贡献者会员等级实时从数据库查询（GetEffectiveContributorMembership），确保 set-membership 后立即生效。
-// 过滤规则：可用连接数必须 > 0（activeConnections < maxConnections），否则直接过滤掉。
-// SVIP 现在也是有限连接数（默认 20），达到上限同样被过滤。
-func (s *Server) connectionLimitEligible(c *Client, model string) bool {
+// The predicate is a hint for selection. ReserveClient enforces the limit at dispatch.
+func (s *Server) connectionLimitEligible(c *Client, _ string) bool {
 	if c == nil {
 		return false
 	}
@@ -360,24 +351,46 @@ func (s *Server) connectionLimitEligible(c *Client, model string) bool {
 	return c.GetActiveConnections() < int32(limit)
 }
 
-// effectiveMaxConnections 返回 client 的有效连接数上限。
-// 优先使用 client 上报的自定义上限（MaxConnectionsOverride，Python 滑块配置，0~会员上限）；
-// 未配置（0）时使用会员等级默认上限。
 func (s *Server) effectiveMaxConnections(c *Client) int {
 	if c == nil {
 		return 0
 	}
+	return c.effectivePoolLimit(s.contributorPoolLimit(c))
+}
+
+func (s *Server) contributorPoolLimit(c *Client) int {
 	// 实时查询该 client 所属用户的贡献者会员等级（过期自动降为普通）
 	membership := MembershipNormal
 	if c.UserID != "" && s.UserDB != nil {
 		membership = s.UserDB.GetEffectiveContributorMembership(c.UserID)
 	}
-	base := GetMaxConnections(membership)
-	// 自定义上限：0 < override <= base 时生效；否则用会员默认
-	if c.MaxConnectionsOverride > 0 && c.MaxConnectionsOverride <= base {
-		return c.MaxConnectionsOverride
+	return GetMaxConnections(membership)
+}
+
+// ReserveClient rechecks the model and reserves a shared chat/embedding slot on the exact connection.
+func (s *Server) ReserveClient(c *Client, model string) *public.Model {
+	return s.reserveClient(c, model, nil)
+}
+
+func (s *Server) ReserveEmbeddingClient(c *Client, model string) *public.Model {
+	return s.reserveClient(c, model, isEmbeddingInventoryModel)
+}
+
+func (s *Server) reserveClient(c *Client, model string, accepts func(*public.Model) bool) *public.Model {
+	if c == nil {
+		return nil
 	}
-	return base
+	entitlement := s.contributorPoolLimit(c)
+	s.clientsMu.Lock()
+	defer s.clientsMu.Unlock()
+	if s.GetClientByModel(model, c.ID) != c || !clientOnline(c) ||
+		(configs.Config.LBCooldownEnabled && c.InCooldown()) {
+		return nil
+	}
+	if m := c.ModelSnapshot(model); m != nil && (accepts == nil || accepts(m)) && c.tryReserve(entitlement) {
+		return m
+	}
+	return nil
 }
 
 // LoadBalance selects a client for model+user using a Predicate → (Score) → Pick pipeline.
@@ -482,12 +495,11 @@ func (s *Server) eligibleClients(model, userID string, excludeIDs map[string]boo
 	snapshot := allClients[model]
 
 	// Predicate phase.
-	// Health is checked first and also identifies dead clients for background cleanup.
+	// Connection teardown and model updates remove entries from the registry.
 	// Additional predicates (price, capacity, geo …) are applied to the survivors.
 	extraPredicates = append([]Predicate{priceEligible(maxIPPM, maxOPPM), s.connectionLimitEligible}, extraPredicates...)
 
 	var eligible []*Client
-	var dead []string
 	for id, c := range snapshot {
 		if excludeIDs != nil && excludeIDs[id] {
 			continue
@@ -497,11 +509,9 @@ func (s *Server) eligibleClients(model, userID string, excludeIDs map[string]boo
 			continue
 		}
 		if !clientHealthy(c, model) {
-			// 区分：在线但延迟过高（网络差）→ 剔除并通知 client app；否则视为失效连接待清理。
-			if c.Status == "online" && c.ControlConn != nil {
+			if c.IsOnline() && c.GetLatency() >= configs.Config.MaxLatency*1000 {
 				s.notifyLatencyExceeded(c, model)
 			}
-			dead = append(dead, id)
 			continue
 		}
 		pass := true
@@ -514,10 +524,6 @@ func (s *Server) eligibleClients(model, userID string, excludeIDs map[string]boo
 		if pass {
 			eligible = append(eligible, c)
 		}
-	}
-
-	for _, id := range dead {
-		s.RemoveClient(model, id)
 	}
 
 	if len(eligible) == 0 {
@@ -534,7 +540,7 @@ func (s *Server) eligibleClients(model, userID string, excludeIDs map[string]boo
 
 // clientPrice 返回 client 对指定模型的价格（未命中缓存输入/输出/命中缓存输入）。
 func clientPrice(c *Client, model string) (ippm, oppm, cippm float64) {
-	for _, m := range c.Models {
+	for _, m := range c.ModelsSnapshot() {
 		if m.Name == model {
 			return m.IPPM, m.OPPM, m.CIPPM
 		}
@@ -583,40 +589,15 @@ func (s *Server) pick(model string, eligible []*Client) *Client {
 		return eligible[rand.Intn(len(eligible))]
 
 	case "min-conn":
-		clientIDs := make([]string, 0, len(eligible))
-		eligibleMap := make(map[string]*Client, len(eligible))
-		for _, c := range eligible {
-			clientIDs = append(clientIDs, c.ID)
-			eligibleMap[c.ID] = c
-		}
-		chatConnections, err := s.ClientFingerprintDB.GetClientChatConnections(clientIDs)
-		if err != nil {
-			log.Println("get client chat connections error:", err)
-			return nil
-		}
-		selectedID := ""
-		minIdleCount := 65535
-		for _, result := range chatConnections {
-			c, ok := eligibleMap[result.ClientID]
-			if !ok {
-				continue
-			}
-			var idle int
-			if c.InferenceEngine.Name == "ollama" && c.InferenceEngine.NumParallel > 0 {
-				idle = c.InferenceEngine.NumParallel - result.Count
-			} else {
-				idle = 1 - result.Count
-			}
-			if idle < minIdleCount {
-				minIdleCount = idle
-				selectedID = result.ClientID
+		best := eligible[0]
+		lowest := best.GetActiveConnections()
+		for _, c := range eligible[1:] {
+			active := c.GetActiveConnections()
+			if active < lowest || (active == lowest && c.ID < best.ID) {
+				best, lowest = c, active
 			}
 		}
-		if selectedID != "" {
-			log.Println("found client:", selectedID, "for model:", model)
-			return eligibleMap[selectedID]
-		}
-		return nil
+		return best
 
 	case "smart":
 		return s.pickSmart(model, eligible)
@@ -800,7 +781,7 @@ func (s *Server) perfScore(c *Client) float64 {
 	}
 
 	// 上行带宽：client 上报值，未上报则用默认值
-	bw := c.BandwidthMbps
+	bw := c.getBandwidth()
 	if bw <= 0 {
 		bw = configs.Config.ClientBandwidthMbps
 	}
@@ -913,41 +894,104 @@ func (s *Server) pickSmart(model string, eligible []*Client) *Client {
 	return candidates[len(candidates)-1].c
 }
 
-func copyClientsMap(src map[string]map[string]*Client) map[string]map[string]*Client {
-	dst := make(map[string]map[string]*Client, len(src))
-	for modelName, inner := range src {
-		newInner := make(map[string]*Client, len(inner))
-		for id, c := range inner {
-			newInner[id] = c
-		}
-		dst[modelName] = newInner
+func (s *Server) TrackClient(client *Client) {
+	s.clientsMu.Lock()
+	if s.nodes == nil {
+		s.nodes = make(map[string]*Client)
 	}
-	return dst
+	previous := s.nodes[client.ID]
+	if previous != nil && previous != client {
+		s.updateInventoryLocked(previous, previous.ModelsSnapshot(), nil)
+	}
+	s.nodes[client.ID] = client
+	s.clientsMu.Unlock()
+	if previous != nil && previous != client {
+		previous.CloseControl()
+	}
 }
 
-// RegisterModel 注册模型到指定 client。
-// 返回 true 表示本次是新增注册（模型首次注册或 client 实例变化），
-// 返回 false 表示该 client 已注册过该模型（心跳场景下的重复注册，无需重复处理）。
-func (s *Server) RegisterModel(model *public.Model, client *Client) bool {
+// PublishClient applies the pool target before making models eligible for dispatch.
+func (s *Server) PublishClient(client *Client, models []*public.Model, bandwidth float64, limit *int) bool {
 	s.clientsMu.Lock()
 	defer s.clientsMu.Unlock()
+	if s.nodes[client.ID] != client {
+		return false
+	}
+	previous := client.ModelsSnapshot()
+	client.UpdateNodeInfo(models, bandwidth, limit)
+	client.MarkOnline()
+	if models != nil {
+		s.updateInventoryLocked(client, previous, models)
+	}
+	return true
+}
 
-	oldMap := s.clients.Load().(map[string]map[string]*Client)
-	if inner, exists := oldMap[model.Name]; exists {
-		if current, exists := inner[client.ID]; exists && current == client {
-			// 心跳场景下重复注册：静默返回，避免刷屏日志
-			return false
+func (s *Server) UntrackClient(client *Client) {
+	s.clientsMu.Lock()
+	defer s.clientsMu.Unlock()
+	if s.nodes[client.ID] != client {
+		return
+	}
+	delete(s.nodes, client.ID)
+	s.updateInventoryLocked(client, client.ModelsSnapshot(), nil)
+}
+
+func (s *Server) SaveCurrentClient(client *Client) error {
+	if s.ClientDB == nil {
+		return nil
+	}
+	// Keep writes ordered across replacement without doing I/O under the routing lock.
+	s.clientSaveMu.Lock()
+	defer s.clientSaveMu.Unlock()
+	s.clientsMu.Lock()
+	current := s.nodes[client.ID] == client
+	s.clientsMu.Unlock()
+	if !current {
+		return nil
+	}
+	return s.ClientDB.SaveClient(client)
+}
+
+func (s *Server) updateInventoryLocked(client *Client, previous, next []*public.Model) {
+	oldMap, _ := s.clients.Load().(map[string]map[string]*Client)
+	var updated map[string]map[string]*Client
+	set := func(name string, include bool) {
+		if updated == nil {
+			updated = maps.Clone(oldMap)
+			if updated == nil {
+				updated = make(map[string]map[string]*Client)
+			}
+		}
+		bucket := maps.Clone(oldMap[name])
+		if include {
+			if bucket == nil {
+				bucket = make(map[string]*Client)
+			}
+			bucket[client.ID] = client
+		} else {
+			delete(bucket, client.ID)
+		}
+		if len(bucket) == 0 {
+			delete(updated, name)
+		} else {
+			updated[name] = bucket
 		}
 	}
-
-	newMap := copyClientsMap(oldMap)
-	if _, exists := newMap[model.Name]; !exists {
-		newMap[model.Name] = make(map[string]*Client)
+	names := make(map[string]bool, len(next))
+	for _, model := range next {
+		names[model.Name] = true
+		if oldMap[model.Name][client.ID] != client {
+			set(model.Name, true)
+		}
 	}
-	newMap[model.Name][client.ID] = client
-	s.clients.Store(newMap)
-	log.Println("register model:", model.Name, "for client:", client.ID)
-	return true
+	for _, model := range previous {
+		if !names[model.Name] && oldMap[model.Name][client.ID] == client {
+			set(model.Name, false)
+		}
+	}
+	if updated != nil {
+		s.clients.Store(updated)
+	}
 }
 
 // for model marketplace
@@ -955,7 +999,6 @@ func (s *Server) GetAllModels() []*MarketplaceModel {
 	allClients, _ := s.clients.Load().(map[string]map[string]*Client)
 
 	var marketplaceModels []*MarketplaceModel
-	var toRemove []struct{ model, client string }
 	for modelName, clientMaps := range allClients {
 		if len(clientMaps) == 0 {
 			continue
@@ -968,28 +1011,15 @@ func (s *Server) GetAllModels() []*MarketplaceModel {
 			ClientModels: make([]*ClientModel, 0, len(clientMaps)),
 		}
 
-		for clientID, client := range clientMaps {
-			existModel := false
-			for _, m := range client.Models {
-				if m.Name == modelName && client.Status == "online" && client.ControlConn != nil && client.GetLatency() < public.MAXLATENCE {
-					existModel = true
-					model.Size = m.Size
-					model.Type = m.Type
-					model.Quantization = m.Arch
-					model.ClientModels = append(model.ClientModels, &ClientModel{
-						Client: client,
-						Model:  m,
-					})
-				}
-			}
-			if !existModel {
-				toRemove = append(toRemove, struct{ model, client string }{modelName, clientID})
+		for _, client := range clientMaps {
+			if m := client.ModelSnapshot(modelName); m != nil && clientOnline(client) {
+				model.Size, model.Type, model.Quantization = m.Size, m.Type, m.Arch
+				model.ClientModels = append(model.ClientModels, &ClientModel{Client: client, Model: m})
 			}
 		}
-		marketplaceModels = append(marketplaceModels, model)
-	}
-	for _, item := range toRemove {
-		s.RemoveClient(item.model, item.client)
+		if len(model.ClientModels) > 0 {
+			marketplaceModels = append(marketplaceModels, model)
+		}
 	}
 	// Direct-only models have no websocket Client, but must still be discoverable
 	// by the marketplace alongside community-provided models.
@@ -1074,64 +1104,45 @@ func (s *Server) DirectBackendViews(model string) []DirectBackendView {
 
 // for openAI api compatibility
 func (s *Server) GetModels() map[string]interface{} {
-	allClients := s.clients.Load().(map[string]map[string]*Client)
+	allClients, _ := s.clients.Load().(map[string]map[string]*Client)
 
-	var models []*public.Model
-	var toRemove []struct{ model, client string }
+	community := make(map[string]bool)
 	for modelName, clientMaps := range allClients {
-		for clientID, client := range clientMaps {
-			existModel := false
-			for _, m := range client.Models {
-				if m.Name == modelName && client.Status == "online" && client.ControlConn != nil && client.GetLatency() < public.MAXLATENCE {
-					existModel = true
-					models = append(models, &public.Model{
-						Name: m.Name,
-						Type: m.Type,
-						Size: m.Size,
-						Arch: m.Arch,
-					})
-					break
-				}
-			}
-			if !existModel {
-				toRemove = append(toRemove, struct{ model, client string }{modelName, clientID})
+		for _, client := range clientMaps {
+			if clientHealthy(client, modelName) {
+				community[modelName] = true
+				break
 			}
 		}
 	}
 
-	for _, item := range toRemove {
-		s.RemoveClient(item.model, item.client)
-	}
-
-	modelMap := make(map[string]*public.Model)
-	for _, model := range models {
-		modelMap[model.Name] = model
-	}
 	// P1-M2: tiers 暴露——每个模型标注供给层级 ["direct","community"]。
 	directSet := s.DirectModelSet()
-	for modelName := range directSet {
-		if _, exists := modelMap[modelName]; !exists {
-			modelMap[modelName] = &public.Model{Name: modelName}
-		}
+	modelSet := make(map[string]bool, len(community)+len(directSet))
+	for modelName := range community {
+		modelSet[modelName] = true
 	}
-	resultModels := make([]map[string]interface{}, 0, len(modelMap))
-	for _, model := range modelMap {
+	for modelName := range directSet {
+		modelSet[modelName] = true
+	}
+	resultModels := make([]map[string]interface{}, 0, len(modelSet))
+	for modelName := range modelSet {
 		tiers := []string{"community"}
-		if directSet[model.Name] {
+		if directSet[modelName] {
 			tiers = []string{"direct"}
-			if allClients[model.Name] != nil {
+			if community[modelName] {
 				tiers = append(tiers, "community")
 			}
 		}
 		resultModels = append(resultModels, map[string]interface{}{
-			"id":       model.Name,
+			"id":       modelName,
 			"object":   "model",
 			"owned_by": "star-fire",
 			"created":  time.Now().Unix(),
 			"root":     "",
 			"permission": []openai.Permission{
 				{
-					ID:                 model.Name + "-permission",
+					ID:                 modelName + "-permission",
 					Object:             "permission",
 					AllowCreateEngine:  true,
 					AllowSampling:      true,
@@ -1147,55 +1158,6 @@ func (s *Server) GetModels() map[string]interface{} {
 	result["data"] = resultModels
 	result["object"] = "list"
 	return result
-}
-
-func (s *Server) AddRespClient(id string, conn *websocket.Conn) {
-	s.respClientsMu.Lock()
-	defer s.respClientsMu.Unlock()
-
-	s.RespClients[id] = conn
-}
-
-func (s *Server) GetRespClient(id string) (*websocket.Conn, bool) {
-	s.respClientsMu.RLock()
-	defer s.respClientsMu.RUnlock()
-
-	conn, ok := s.RespClients[id]
-	return conn, ok
-}
-
-func (s *Server) RemoveRespClient(id string) {
-	s.respClientsMu.Lock()
-	defer s.respClientsMu.Unlock()
-
-	delete(s.RespClients, id)
-}
-
-// AddRespClientChan 注册一个 channel 通知 handleChatResponse conn 已就绪
-func (s *Server) AddRespClientChan(fingerPrint string) chan struct{} {
-	ch := make(chan struct{})
-	s.respClientReadyChansMu.Lock()
-	s.respClientReadyChans[fingerPrint] = ch
-	s.respClientReadyChansMu.Unlock()
-	return ch
-}
-
-// RemoveRespClientChan 移除等待 channel
-func (s *Server) RemoveRespClientChan(fingerPrint string) {
-	s.respClientReadyChansMu.Lock()
-	delete(s.respClientReadyChans, fingerPrint)
-	s.respClientReadyChansMu.Unlock()
-}
-
-// NotifyRespClientReady 通知 handleChatResponse 响应连接已就绪
-func (s *Server) NotifyRespClientReady(fingerPrint string) {
-	s.respClientReadyChansMu.Lock()
-	ch, ok := s.respClientReadyChans[fingerPrint]
-	if ok {
-		close(ch)
-		delete(s.respClientReadyChans, fingerPrint)
-	}
-	s.respClientReadyChansMu.Unlock()
 }
 
 // SaveReasoning 合并保存某会话的 reasoning_content（tool_call_id → text）。
@@ -1236,42 +1198,6 @@ func (s *Server) GetReasoning(convKey string) map[string]string {
 		out[k] = v
 	}
 	return out
-}
-
-func (s *Server) RemoveClient(modelName string, clientID string) {
-	s.clientsMu.Lock()
-	defer s.clientsMu.Unlock()
-
-	oldMap := s.clients.Load().(map[string]map[string]*Client)
-	inner, exists := oldMap[modelName]
-	if !exists || inner[clientID] == nil {
-		return
-	}
-
-	newMap := copyClientsMap(oldMap)
-	delete(newMap[modelName], clientID)
-	if len(newMap[modelName]) == 0 {
-		delete(newMap, modelName)
-	}
-	s.clients.Store(newMap)
-}
-
-func (s *Server) RemoveClientInstance(modelName string, client *Client) {
-	s.clientsMu.Lock()
-	defer s.clientsMu.Unlock()
-
-	oldMap := s.clients.Load().(map[string]map[string]*Client)
-	inner, exists := oldMap[modelName]
-	if !exists || inner[client.ID] != client {
-		return
-	}
-
-	newMap := copyClientsMap(oldMap)
-	delete(newMap[modelName], client.ID)
-	if len(newMap[modelName]) == 0 {
-		delete(newMap, modelName)
-	}
-	s.clients.Store(newMap)
 }
 
 func (s *Server) GetClientByModel(model, clientID string) *Client {
@@ -1647,13 +1573,12 @@ func (s *Server) directHealthCheckOnce(timeout time.Duration) {
 	}
 }
 
-// GetClientByID 在所有模型中查找指定 clientID 的 client。
-// 用于请求结束时递减内存连接计数（会员连接数限制用）。
+// GetClientByID finds the current published node for usage feedback.
 func (s *Server) GetClientByID(clientID string) *Client {
 	if clientID == "" {
 		return nil
 	}
-	allClients := s.clients.Load().(map[string]map[string]*Client)
+	allClients, _ := s.clients.Load().(map[string]map[string]*Client)
 	for _, modelClients := range allClients {
 		if c, ok := modelClients[clientID]; ok {
 			return c
@@ -1726,7 +1651,7 @@ func (s *Server) GetUserClientConnections(userID string) (int32, int) {
 	var count int
 	for _, modelClients := range allClients {
 		for _, c := range modelClients {
-			if c.UserID == userID && !seen[c.ID] {
+			if c.UserID == userID && !seen[c.ID] && c.IsOnline() {
 				seen[c.ID] = true
 				total += c.GetActiveConnections()
 				count++
@@ -1759,7 +1684,7 @@ func (s *Server) GetUserModels(userID string) []*UserModelInfo {
 			if client.UserID != userID {
 				continue
 			}
-			for _, m := range client.Models {
+			for _, m := range client.ModelsSnapshot() {
 				if m.Name != modelName {
 					continue
 				}
@@ -1776,7 +1701,7 @@ func (s *Server) GetUserModels(userID string) []*UserModelInfo {
 					CIPPM:     m.CIPPM,
 					ClientID:  client.ID,
 					ClientIP:  client.IP,
-					Online:    client.Status == "online" && client.ControlConn != nil && client.GetLatency() < public.MAXLATENCE,
+					Online:    clientOnline(client),
 				})
 			}
 		}
@@ -1787,28 +1712,14 @@ func (s *Server) GetUserModels(userID string) []*UserModelInfo {
 // UpdateModelPrice updates IPPM/OPPM/CIPPM for a model across all of a user's clients.
 func (s *Server) UpdateModelPrice(userID, modelName string, ippm, oppm, cippm float64) (int, error) {
 	s.clientsMu.Lock()
-	defer s.clientsMu.Unlock()
-
-	oldMap := s.clients.Load().(map[string]map[string]*Client)
-	clients, exists := oldMap[modelName]
-	if !exists {
-		return 0, fmt.Errorf("model %s not found", modelName)
-	}
-
+	oldMap, _ := s.clients.Load().(map[string]map[string]*Client)
 	var updated []*Client
-	for _, client := range clients {
-		if client.UserID != userID {
-			continue
+	for _, client := range oldMap[modelName] {
+		if client.UserID == userID && client.updateModelPrice(modelName, ippm, oppm, cippm) {
+			updated = append(updated, client)
 		}
-		for _, m := range client.Models {
-			if m.Name == modelName {
-				m.IPPM = ippm
-				m.OPPM = oppm
-				m.CIPPM = cippm
-			}
-		}
-		updated = append(updated, client)
 	}
+	s.clientsMu.Unlock()
 
 	if len(updated) == 0 {
 		return 0, fmt.Errorf("no client found for model %s", modelName)
@@ -1816,7 +1727,7 @@ func (s *Server) UpdateModelPrice(userID, modelName string, ippm, oppm, cippm fl
 
 	// Persist to DB
 	for _, client := range updated {
-		if err := s.ClientDB.SaveClient(client); err != nil {
+		if err := s.SaveCurrentClient(client); err != nil {
 			log.Printf("save client %s price to db failed: %v", client.ID, err)
 		}
 
@@ -1894,66 +1805,38 @@ func (s *Server) GetTrendsWithPagination(startDate, endDate string, page, size i
 	}
 }
 
-// LoadBalanceEmbedding 专门为embedding模型进行负载均衡
-func (s *Server) LoadBalanceEmbedding(model, userID string) *Client {
+func (s *Server) LoadBalanceEmbedding(model, userID string, exclude map[string]bool) *Client {
 	// Resolve price cap for this user+model.
 	maxIPPM, maxOPPM := math.MaxFloat64, math.MaxFloat64
 	if s.UserPriceCapDB != nil && userID != "" {
 		maxIPPM, maxOPPM, _ = s.UserPriceCapDB.GetPriceCap(userID, model)
 	}
 
-	allClients := s.clients.Load().(map[string]map[string]*Client)
-
-	// 收集所有支持指定embedding模型的在线客户端
+	allClients, _ := s.clients.Load().(map[string]map[string]*Client)
 	var availableClients []*Client
-
-	for modelName, clients := range allClients {
-		if modelName == model {
-			log.Printf("Found embedding model: %s, checking clients: %d", modelName, len(clients))
-
-			for _, client := range clients {
-				// P0 熔断冷却：冷却中的 client 暂时隔离（不删除）。
-				if configs.Config.LBCooldownEnabled && client.InCooldown() {
-					continue
-				}
-				if !clientHealthy(client, model) {
-					continue
-				}
-				// 会员连接数限制：达到上限则过滤
-				if !s.connectionLimitEligible(client, model) {
-					continue
-				}
-				for _, m := range client.Models {
-					if m.Name == modelName && isEmbeddingModelName(modelName) &&
-						m.IPPM <= maxIPPM && m.OPPM <= maxOPPM {
-						log.Printf("Found online client for embedding model: %s, client: %s", modelName, client.ID)
-						availableClients = append(availableClients, client)
-						break
-					}
-				}
-			}
+	for _, client := range allClients[model] {
+		if exclude[client.ID] || !clientOnline(client) ||
+			(configs.Config.LBCooldownEnabled && client.InCooldown()) || !s.connectionLimitEligible(client, model) {
+			continue
+		}
+		if m := client.ModelSnapshot(model); isEmbeddingInventoryModel(m) && m.IPPM <= maxIPPM && m.OPPM <= maxOPPM {
+			availableClients = append(availableClients, client)
 		}
 	}
-
-	// 如果没有找到支持该模型的客户端，返回nil
 	if len(availableClients) == 0 {
-		log.Printf("No available clients found for embedding model: %s", model)
 		return nil
 	}
-
-	// 从可用的客户端中随机选择一个
-	randomIndex := rand.Intn(len(availableClients))
-	selectedClient := availableClients[randomIndex]
-
-	log.Printf("Selected client %s for embedding model %s (from %d available clients)",
-		selectedClient.ID, model, len(availableClients))
-
-	return selectedClient
+	return availableClients[rand.Intn(len(availableClients))]
 }
 
-// IsEmbeddingModel 检查模型名称是否为embedding模型（Server方法）
-func (s *Server) IsEmbeddingModel(modelName string) bool {
-	return isEmbeddingModelName(modelName)
+func isEmbeddingInventoryModel(model *public.Model) bool {
+	if model == nil {
+		return false
+	}
+	if kind := strings.TrimSpace(model.Type); kind != "" {
+		return strings.EqualFold(kind, "embedding")
+	}
+	return isEmbeddingModelName(model.Name)
 }
 
 // isEmbeddingModelName 检查模型名称是否为embedding模型

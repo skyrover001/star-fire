@@ -2,9 +2,16 @@ package client
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,6 +20,8 @@ import (
 
 	"star-fire/client/internal/config"
 	"star-fire/client/internal/inference"
+	"star-fire/internal/models"
+	"star-fire/internal/service"
 	"star-fire/pkg/public"
 
 	"github.com/gorilla/websocket"
@@ -22,6 +31,123 @@ import (
 type fakeEngine struct {
 	name   string
 	models []*public.Model
+}
+
+func TestDesktopSplitPoolUpdate(t *testing.T) {
+	node, desktop := net.Pipe()
+	defer desktop.Close()
+	defer node.Close()
+	client := &Client{ctx: t.Context(), runtime: NewRuntime(4, 4)}
+	done := make(chan struct{})
+	go func() { defer close(done); _ = client.receiveTCPMessages(node) }()
+	body := []byte(`{"type":"max_connections","data":{"max_connections":2}}`)
+	header := binary.BigEndian.AppendUint32(nil, uint32(len(body)))
+	_ = desktop.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	for _, piece := range [][]byte{header[:1], header[1:3], header[3:], body[:5], body[5:]} {
+		if _, err := desktop.Write(piece); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = desktop.Close()
+	<-done
+	if got := client.runtime.limit(); got != 2 {
+		t.Fatalf("pool after a fragmented frame = %d, want 2", got)
+	}
+}
+
+func TestDesktopInventoryUpdatesOccupiedPool(t *testing.T) {
+	pool := NewRuntime(6, 0)
+	c := &Client{ctx: t.Context(), cfg: &config.Config{DesktopInventory: true}, runtime: pool}
+	if !pool.tryReserve() {
+		t.Fatal("could not start initial proxy request")
+	}
+	defer pool.release()
+	c.handleTCPMessage([]byte(`{"type":"registration_inventory","data":{"engine":"all","ollama_host":"http://localhost:11435","ollama_capacity":1,"max_connections":6,"models":[],"proxy_backends":[]}}`))
+	if pool.limit() != 1 || pool.tryReserve() {
+		t.Fatal("managed capacity must include the request already in flight")
+	}
+	c.handleTCPMessage([]byte(`{"type":"registration_inventory","data":{"engine":"openai","ollama_host":"","ollama_capacity":0,"max_connections":3,"models":[],"proxy_backends":[]}}`))
+	if pool.limit() != 3 || !pool.tryReserve() {
+		t.Fatal("proxy-only inventory did not restore the requested pool size")
+	}
+	pool.release()
+}
+
+func TestConcurrentDesktopNotifications(t *testing.T) {
+	node, desktop := net.Pipe()
+	defer desktop.Close()
+	defer node.Close()
+	client := &Client{desktopConn: node}
+	const count = 16
+	errs := make(chan error, count)
+	want := map[string]bool{}
+	for i := range count {
+		msg := fmt.Sprintf("notification-%02d", i)
+		want[msg] = true
+		go func() { errs <- client.sendToTCPServer([]byte(msg)) }()
+	}
+	_ = desktop.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for range count {
+		var size uint32
+		if err := binary.Read(desktop, binary.BigEndian, &size); err != nil || size != uint32(len("notification-00")) {
+			t.Fatalf("invalid frame size %d, err %v", size, err)
+		}
+		body := make([]byte, size)
+		if _, err := io.ReadFull(desktop, body); err != nil || !want[string(body)] {
+			t.Fatalf("interleaved or duplicate frame %q, err %v", body, err)
+		}
+		delete(want, string(body))
+	}
+	for range count {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestDesktopReconnectReplaysPoolWhileIdle(t *testing.T) {
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	client := &Client{ctx: ctx, cancel: cancel, runtime: NewRuntime(4, 4)}
+	client.startDesktopConnection(listener.Addr().(*net.TCPAddr).Port)
+	defer client.Close()
+	for _, limit := range []int{2, 3} {
+		_ = listener.SetDeadline(time.Now().Add(5 * time.Second))
+		conn, err := listener.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		body := fmt.Appendf(nil, `{"type":"max_connections","data":{"max_connections":%d}}`, limit)
+		if _, err := conn.Write(append(binary.BigEndian.AppendUint32(nil, uint32(len(body))), body...)); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for client.runtime.limit() != limit {
+			if time.Now().After(deadline) {
+				t.Fatalf("replayed pool = %d, want %d", client.runtime.limit(), limit)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if limit == 2 {
+			_ = conn.Close()
+		} else {
+			// Leave the reader blocked on a partial header during shutdown.
+			if _, err := conn.Write([]byte{0}); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.sendToTCPServer([]byte("late")); err == nil {
+				t.Fatal("notification sent after shutdown")
+			}
+		}
+	}
 }
 
 type concurrentFakeEngine struct {
@@ -72,6 +198,56 @@ func (engine *fakeEngine) HandleEmbedding(context.Context, string, *openaiapi.Em
 	return nil
 }
 func (engine *fakeEngine) SupportsEmbedding(string) bool { return false }
+
+type embeddingProbe struct {
+	fakeEngine
+	embedding bool
+}
+
+func (e *embeddingProbe) SupportsEmbedding(string) bool { return e.embedding }
+func (e *embeddingProbe) HandleEmbedding(_ context.Context, fp string, _ *openaiapi.EmbeddingRequest, conn *websocket.Conn) error {
+	return conn.WriteJSON(public.WSMessage{Type: public.EMBEDDING_RESPONSE, FingerPrint: fp, Content: e.name})
+}
+
+func TestEmbeddingDispatchRequiresModelAndCapability(t *testing.T) {
+	frames := make(chan public.WSMessage, 2)
+	upgrader := websocket.Upgrader{}
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var frame public.WSMessage
+		if err := conn.ReadJSON(&frame); err != nil {
+			t.Error(err)
+		}
+		frames <- frame
+	}))
+	defer h.Close()
+	shared := []*public.Model{{Name: "shared"}}
+	c := &Client{ctx: t.Context(), cfg: &config.Config{RegisteredModels: []string{"shared"}}, starFireHost: h.URL, routingRR: map[modelRoute]int{}, engines: []inference.Engine{
+		&embeddingProbe{fakeEngine{name: "completion", models: shared}, false},
+		&embeddingProbe{fakeEngine{name: "other-model"}, true},
+		&embeddingProbe{fakeEngine{name: "embedding", models: shared}, true},
+	}}
+	if err := c.refreshModels(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"shared", "missing"} {
+		c.handleEmbeddingMessage(public.WSMessage{FingerPrint: name, Content: map[string]string{"model": name, "input": "hello"}})
+		select {
+		case f := <-frames:
+			if f.FingerPrint != name || name == "shared" && (f.Type != public.EMBEDDING_RESPONSE || f.Content != "embedding") || name == "missing" && f.Type != public.MODEL_ERROR {
+				t.Errorf("dispatch for %s: %+v", name, f)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("no embedding response frame")
+		}
+	}
+}
 
 func TestHandleMessagesReconnectUpdatesTokenAndKeepsConnection(t *testing.T) {
 	upgrader := websocket.Upgrader{}
@@ -153,11 +329,14 @@ func TestPushModelUpdateUsesUnixMilliseconds(t *testing.T) {
 
 func TestHandleAbortCancelsOnlyMatchingRequest(t *testing.T) {
 	fingerprint := "request-to-cancel"
-	ctx, cancel := context.WithCancel(context.Background())
-	requestCancels.Store(fingerprint, context.CancelFunc(cancel))
-	t.Cleanup(func() { requestCancels.Delete(fingerprint) })
-
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	otherCtx, otherCancel := context.WithCancel(t.Context())
+	defer otherCancel()
 	client := &Client{}
+	other := &Client{}
+	client.requestCancels.Store(fingerprint, cancel)
+	other.requestCancels.Store(fingerprint, otherCancel)
 	client.handleAbort(fingerprint)
 
 	select {
@@ -165,8 +344,90 @@ func TestHandleAbortCancelsOnlyMatchingRequest(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("matching request was not cancelled")
 	}
-	if _, exists := requestCancels.Load(fingerprint); exists {
-		t.Fatal("cancelled request remained in request map")
+	if otherCtx.Err() != nil {
+		t.Fatal("abort cancelled a different client's request")
+	}
+	if _, exists := client.requestCancels.Load(fingerprint); !exists {
+		t.Fatal("abort removed the request before its worker exited")
+	}
+}
+
+type waitingChatEngine struct {
+	fakeEngine
+	started chan context.Context
+}
+
+func (e *waitingChatEngine) HandleChat(ctx context.Context, _ string, _ *public.ExtendedChatRequest, _ *websocket.Conn) error {
+	e.started <- ctx
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestChatInferenceLifetime(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		stream      bool
+		closeSocket bool
+	}{
+		{"stream-abort", true, false}, {"stream-socket-close", true, true}, {"non-stream-abort", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accepted := make(chan *websocket.Conn, 1)
+			upgrader := websocket.Upgrader{}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				accepted <- conn
+			}))
+			defer server.Close()
+			parent, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			engine := &waitingChatEngine{started: make(chan context.Context, 1)}
+			client := &Client{ctx: parent, starFireHost: server.URL, runtime: NewRuntime(1, 1),
+				modelEngines: map[string][]inference.Engine{"chat": {engine}}, routingRR: map[modelRoute]int{},
+			}
+			wait, stop := context.WithTimeout(t.Context(), 5*time.Second)
+			defer stop()
+			client.handleChatMessage(public.WSMessage{FingerPrint: tc.name, Content: map[string]any{"model": "chat", "stream": tc.stream}})
+			var conn *websocket.Conn
+			select {
+			case conn = <-accepted:
+				defer conn.Close()
+			case <-wait.Done():
+				t.Fatal("response socket did not connect")
+			}
+			select {
+			case ctx := <-engine.started:
+				deadline, bounded := ctx.Deadline()
+				if bounded == tc.stream || bounded && (time.Until(deadline) <= 0 || time.Until(deadline) > public.CHAT_MAX_TIME*time.Second) {
+					t.Fatalf("stream=%t, inference deadline=%v", tc.stream, deadline)
+				}
+			case <-wait.Done():
+				t.Fatal("inference did not start")
+			}
+			if tc.closeSocket {
+				_ = conn.Close()
+			} else {
+				client.handleAbort(tc.name)
+			}
+			for {
+				if _, active := client.requestCancels.Load(tc.name); !active {
+					break
+				}
+				select {
+				case <-wait.Done():
+					t.Fatal("cancelled inference worker still active")
+				case <-time.After(time.Millisecond):
+				}
+			}
+			if !client.runtime.tryReserve() {
+				t.Fatal("cancelled inference still holds the slot")
+			}
+			client.runtime.release()
+		})
 	}
 }
 
@@ -221,7 +482,7 @@ func TestMergeModelPricesAppliesChangedConfiguredPrice(t *testing.T) {
 }
 
 func TestHandleModelPriceUpdateUpdatesModelsAndConfig(t *testing.T) {
-	cfg := &config.Config{ModelPrices: map[string]config.ModelPrice{}}
+	cfg := &config.Config{ModelPrices: map[string]config.ModelPrice{"shared": {Engine: "openai"}}}
 	client := &Client{
 		cfg: cfg,
 		Models: []*public.Model{
@@ -244,7 +505,7 @@ func TestHandleModelPriceUpdateUpdatesModelsAndConfig(t *testing.T) {
 		t.Fatalf("unrelated model price changed: %+v", models[2])
 	}
 	price := cfg.ModelPrices["shared"]
-	if price.InputPrice != 4.2 || price.OutputPrice != 8.4 || price.CachedInputPrice != 1.2 {
+	if price.Engine != "openai" || price.InputPrice != 4.2 || price.OutputPrice != 8.4 || price.CachedInputPrice != 1.2 {
 		t.Fatalf("config price not updated: %+v", price)
 	}
 }
@@ -256,7 +517,7 @@ func TestDuplicateBackendModelsAreCanonicalAndRoundRobinRouted(t *testing.T) {
 		ctx:       context.Background(),
 		cfg:       &config.Config{ModelPrices: map[string]config.ModelPrice{}, RegisteredModels: []string{"shared-model"}},
 		engines:   []inference.Engine{backendA, backendB},
-		routingRR: map[string]int{},
+		routingRR: map[modelRoute]int{},
 	}
 
 	if err := client.refreshModels(); err != nil {
@@ -268,7 +529,7 @@ func TestDuplicateBackendModelsAreCanonicalAndRoundRobinRouted(t *testing.T) {
 
 	want := []inference.Engine{backendA, backendB, backendA}
 	for index, expected := range want {
-		got, err := client.findEngineForModel("shared-model")
+		got, err := client.findEngine(modelRoute{model: "shared-model"})
 		if err != nil {
 			t.Fatalf("route %d: %v", index, err)
 		}
@@ -287,7 +548,7 @@ func TestRefreshModelsRegistersOnlySelectedModels(t *testing.T) {
 		ctx: context.Background(), cfg: &config.Config{
 			RegisteredModels: []string{"selected"}, ModelPrices: map[string]config.ModelPrice{},
 		},
-		engines: []inference.Engine{engine}, routingRR: map[string]int{},
+		engines: []inference.Engine{engine}, routingRR: map[modelRoute]int{},
 	}
 
 	if err := client.refreshModels(); err != nil {
@@ -315,7 +576,7 @@ func TestRefreshModelsSerializesConcurrentDiscovery(t *testing.T) {
 		ctx: context.Background(), cfg: &config.Config{
 			RegisteredModels: []string{"selected"}, ModelPrices: map[string]config.ModelPrice{},
 		},
-		engines: []inference.Engine{engine}, routingRR: map[string]int{},
+		engines: []inference.Engine{engine}, routingRR: map[modelRoute]int{},
 	}
 
 	var waitGroup sync.WaitGroup
@@ -350,5 +611,112 @@ func TestApplyProxyBackendsSkipsUnchangedConfiguration(t *testing.T) {
 	}
 	if len(client.engines) != 0 {
 		t.Fatalf("unchanged configuration rebuilt engines: %+v", client.engines)
+	}
+}
+
+func TestClearProxyBackendsWithdrawsInventory(t *testing.T) {
+	for _, keepLocal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("local=%t", keepLocal), func(t *testing.T) {
+			c := &Client{ID: "withdrawal", ctx: t.Context(), cfg: &config.Config{LocalInferenceType: "all", OpenAIKey: "legacy"}}
+			gateway := &models.Server{}
+			upgrader := websocket.Upgrader{}
+			done := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				service.HandleClientConnection(models.NewClient(c.ID, "127.0.0.1", conn), gateway)
+			}))
+			defer server.Close()
+			for _, name := range []string{"openai", "responses", "anthropic", "ollama"} {
+				if name == "ollama" && !keepLocal {
+					continue
+				}
+				m := &public.Model{Name: name + "-model", Engine: name}
+				c.cfg.RegisteredModels = append(c.cfg.RegisteredModels, m.Name)
+				c.engines = append(c.engines, &fakeEngine{name: name, models: []*public.Model{m}})
+			}
+			if err := c.refreshModels(); err != nil {
+				t.Fatal(err)
+			}
+			if err := RegisterClient(c, server.URL, "fixture"); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = c.Close(); <-done }()
+			waitRoute := func(name string, want bool) {
+				t.Helper()
+				deadline := time.Now().Add(2 * time.Second)
+				for (gateway.GetClientByModel(name, c.ID) != nil) != want {
+					if time.Now().After(deadline) {
+						t.Fatalf("gateway route %q: want present=%t", name, want)
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+			for _, name := range c.cfg.RegisteredModels {
+				waitRoute(name, true)
+			}
+			registered := gateway.GetClientByModel("openai-model", c.ID)
+			c.handleTCPMessage([]byte(`{"type":"proxy_backends","data":[]}`))
+			inventory := c.modelsSnapshot()
+			wantCount := 0
+			if keepLocal {
+				wantCount = 1
+			}
+			if len(c.engines) != wantCount || len(inventory) != wantCount || keepLocal && inventory[0].Engine != "ollama" || c.cfg.ProxyBackends == nil {
+				t.Fatalf("after clear: %d engines, %d advertised models, explicit list = %t", len(c.engines), len(inventory), c.cfg.ProxyBackends != nil)
+			}
+			for _, name := range c.cfg.RegisteredModels {
+				waitRoute(name, keepLocal && name == "ollama-model")
+			}
+			if got := registered.ModelsSnapshot(); !registered.IsOnline() || got == nil || len(got) != wantCount {
+				t.Fatalf("expected live inventory with %d models, got %+v", wantCount, got)
+			}
+		})
+	}
+}
+
+func TestDesktopReplayPreservesExplicitProxyCredentials(t *testing.T) {
+	for _, tc := range []struct{ flag, env, value string }{
+		{"openai-key", "", "fixture"}, {"", "OPENAI_API_KEY", "fixture"},
+		{"openai-url", "", "https://explicit.test/v1"}, {"", "OPENAI_API_BASE", "https://explicit.test/v1"},
+	} {
+		t.Run(tc.flag+tc.env, func(t *testing.T) {
+			t.Setenv("OPENAI_API_KEY", "")
+			t.Setenv("OPENAI_API_BASE", "")
+			oldFlags, oldArgs := flag.CommandLine, os.Args
+			t.Cleanup(func() { flag.CommandLine, os.Args = oldFlags, oldArgs })
+			flag.CommandLine = flag.NewFlagSet(t.Name(), flag.ContinueOnError)
+			path := filepath.Join(t.TempDir(), "config.json")
+			if tc.flag == "openai-url" || tc.env == "OPENAI_API_BASE" {
+				// Only the URL is explicit. The matching key comes from a legacy file.
+				if err := os.WriteFile(path, []byte(`{"proxy_api_key":"fixture","proxy_backends":[]}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			os.Args = []string{"starfire", "-engine", "openai", "-config", path}
+			if tc.flag != "" {
+				os.Args = append(os.Args, "-"+tc.flag, tc.value)
+			} else {
+				t.Setenv(tc.env, tc.value)
+			}
+			cfg := config.LoadConfig()
+			before := cfg.ConfiguredProxyBackends()
+			if len(before) != 1 || before[0].APIKey != "fixture" || (tc.value != "fixture" && before[0].BaseURL != tc.value) {
+				t.Fatal("explicit credentials were not selected at startup")
+			}
+			engine := &fakeEngine{name: "openai"}
+			c := &Client{ctx: t.Context(), cfg: cfg, engines: []inference.Engine{engine}}
+			for _, replay := range []string{`[]`, `[{"name":"desktop","enabled":false}]`} {
+				c.handleTCPMessage([]byte(`{"type":"proxy_backends","data":` + replay + `}`))
+				after := cfg.ConfiguredProxyBackends()
+				if len(c.engines) != 1 || c.engines[0] != engine || len(after) != 1 || after[0] != before[0] {
+					t.Fatal("desktop replay replaced the explicitly configured backend")
+				}
+			}
+		})
 	}
 }

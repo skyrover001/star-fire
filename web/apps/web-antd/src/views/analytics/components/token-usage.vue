@@ -167,9 +167,8 @@
 </template>
 
 <script lang="ts" setup>
-import { ref, reactive, onMounted, nextTick, onUnmounted, watch, inject } from 'vue';
+import { ref, reactive, onMounted, watch, inject } from 'vue';
 import type { Ref } from 'vue';
-import { message } from 'ant-design-vue';
 import { requestClient } from '#/api/request';
 import { $t } from '#/locales';
 import dayjs from 'dayjs';
@@ -179,21 +178,6 @@ import {
   SvgCardIcon,
   SvgDownloadIcon,
 } from '@vben/icons';
-
-// 接口类型定义
-interface TokenUsageRecord {
-  ID: number;
-  RequestID: string;
-  UserID: string;
-  APIKey: string;
-  ClientID: string;
-  ClientIP: string;
-  Model: string;
-  InputTokens: number;
-  OutputTokens: number;
-  TotalTokens: number;
-  Timestamp: string;
-}
 
 interface UsageStats {
   total_calls: number;
@@ -227,9 +211,6 @@ const usageStats = inject<Ref<UsageStats>>('usageStats', ref<UsageStats>({
   total_calls: 0, input_tokens: 0, output_tokens: 0, cached_tokens: 0,
   total_tokens: 0, total_cost: 0, client_count: 0, model_count: 0,
 }));
-const usageLoading = inject<Ref<boolean>>('usageLoading', ref(false));
-
-
 
 // 响应式数据
 const loading = ref(false);
@@ -265,18 +246,19 @@ const timePeriods = [
 ];
 
 // 获取模型颜色类
+const modelColors = [
+  'bg-blue-500',
+  'bg-green-500',
+  'bg-purple-500',
+  'bg-orange-500',
+  'bg-red-500',
+  'bg-yellow-500',
+  'bg-indigo-500',
+  'bg-pink-500',
+] as const;
+
 const getModelColor = (index: number): string => {
-  const colors = [
-    'bg-blue-500',
-    'bg-green-500', 
-    'bg-purple-500',
-    'bg-orange-500',
-    'bg-red-500',
-    'bg-yellow-500',
-    'bg-indigo-500',
-    'bg-pink-500'
-  ];
-  return colors[index % colors.length];
+  return modelColors[index % modelColors.length] ?? modelColors[0];
 };
 const formatNumber = (num: number): string => {
   if (num >= 1000000) {
@@ -285,44 +267,6 @@ const formatNumber = (num: number): string => {
     return (num / 1000).toFixed(1) + 'K';
   }
   return num.toLocaleString();
-};
-
-
-
-// 格式化日期
-const formatDate = (dateStr: string): string => {
-  const date = new Date(dateStr);
-  return date.toLocaleDateString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  });
-};
-
-// 格式化日期时间
-const formatDateTime = (dateTimeStr: string): string => {
-  const date = new Date(dateTimeStr);
-  return date.toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-};
-
-
-
-
-
-const resetTokenUsageStats = () => {
-  Object.assign(tokenUsage, {
-    todayUsage: 0,
-    monthlyUsage: 0,
-    totalUsage: 0,
-    averageDailyUsage: 0,
-  });
-  modelStats.value = [];
 };
 
 // 从注入的聚合数据计算统计（替代原 fetchTokenUsage 拉全量记录）
@@ -412,11 +356,6 @@ onMounted(() => {
   calculateStatisticsFromStats();
   fetchTodayUsage();
   fetchModelStats();
-});
-
-// 组件卸载时清理资源
-onUnmounted(() => {
-  // 清理资源
 });
 
 // 导出方法供父组件调用

@@ -79,6 +79,7 @@ func TestLoadBalanceSimulation(t *testing.T) {
 	server, online, offline := newSimulationServer(t)
 	requests := simulationRequestsForBurst()
 	t.Logf("topology: direct=%d, contributors=%d (online=%d offline=%d), requests/scenario=%d", simulationDirectBackends, simulationContributors, online, offline, simulationRequests)
+	defer resetSimulationLoad(server)
 
 	for _, routing := range []string{"stability", "cost", "balanced"} {
 		resetSimulationLoad(server)
@@ -246,8 +247,7 @@ func runSimulationBurst(server *Server, routing string, requests []string) *simu
 				metrics.recordDirect(backend)
 				return
 			}
-			if client != nil {
-				client.IncrActiveConnections()
+			if server.ReserveClient(client, model) != nil {
 				metrics.recordCommunity(client)
 				return
 			}
@@ -276,7 +276,7 @@ func resetSimulationLoad(server *Server) {
 	for _, clients := range server.clients.Load().(map[string]map[string]*Client) {
 		for _, client := range clients {
 			for client.GetActiveConnections() > 0 {
-				client.DecrActiveConnections()
+				client.ReleaseConnection()
 			}
 		}
 	}

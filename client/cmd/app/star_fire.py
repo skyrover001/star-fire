@@ -12,17 +12,29 @@ import platform
 import webbrowser
 import threading
 import os
-import traceback
 import sys
+import shutil
 import re
 import json
+from math import isfinite
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from datetime import datetime
-import locale
+from pathlib import Path
+from queue import Empty, SimpleQueue
 import socket
 import struct
+from tempfile import TemporaryDirectory
+from http.client import HTTPException
 import time
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
 from i18n import I18n, LANGUAGE_NAMES, refresh_widget_texts
+from ollama_service import (
+    MANAGED_URL, ManagedOllama, OllamaAPI, external_url, local_model_manifests, parse_parallel, pool_target,
+)
 
 # 导入音效模块
 try:
@@ -31,7 +43,7 @@ try:
 except ImportError:
     SOUND_AVAILABLE = False
 
-# 导入系统托盘模块（可选依赖，缺失时降级为普通关闭）
+# 托盘不可用时使用窗口管理器的普通最小化。
 try:
     import pystray
     from PIL import Image as PILImage, ImageDraw as PILImageDraw
@@ -128,7 +140,101 @@ def play_money_sound():
 
 
 def calculate_restart_delay(attempt):
-    return min(3 * (2 ** max(attempt, 0)), 60)
+    return min(3 * (2 ** min(max(attempt, 0), 5)), 60)
+
+
+def _tray_icon_registered(icon):
+    if sys.platform != 'win32':
+        return icon.visible
+
+    import ctypes
+    from ctypes import wintypes
+
+    hwnd = getattr(icon, '_hwnd', None)
+    if not hwnd:
+        return False
+
+    class IconIdentifier(ctypes.Structure):
+        _fields_ = [('cbSize', wintypes.DWORD), ('hWnd', wintypes.HWND),
+                    ('uID', wintypes.UINT), ('guidItem', ctypes.c_byte * 16)]
+
+    # pystray 0.19 uses uID 0 on its own HWND and ignores NIM_ADD failures.
+    identifier = IconIdentifier(ctypes.sizeof(IconIdentifier), hwnd, 0)
+    bounds = wintypes.RECT()
+    get_rect = ctypes.windll.shell32['Shell_NotifyIconGetRect']
+    get_rect.argtypes = [ctypes.POINTER(IconIdentifier), ctypes.POINTER(wintypes.RECT)]
+    get_rect.restype = wintypes.LONG
+    return (get_rect(ctypes.byref(identifier), ctypes.byref(bounds)) == 0
+            and bounds.right > bounds.left and bounds.bottom > bounds.top)
+
+
+def node_engine(config):
+    if config['model_mode'] == 'proxy':
+        return 'all' if config.get('openai_only') is False else 'openai'
+    return config['model_mode']
+
+
+@dataclass(frozen=True)
+class RegistrationSettings:
+    executable: str
+    config: dict
+    endpoint: str | None
+    parallel: int
+
+    @property
+    def mode(self):
+        return self.config['model_mode']
+
+    @property
+    def pool(self):
+        return pool_target(int(self.config.get('max_connections', 0) or 0), self.parallel)
+
+    @property
+    def ollama_models(self):
+        return [name for name in self.config['registered_models']
+                if model_engine(self.config, name, 'ollama' if self.mode == 'ollama' else '') == 'ollama']
+
+    def command(self, token: str, config_path: Path, port: int):
+        command = [self.executable, '-host', self.config['host'], '-token', token,
+                   '-config', str(config_path), '-port', str(port),
+                   '-engine', node_engine(self.config),
+                   '-max-connections', str(self.pool), '-ollama-capacity', str(self.parallel)]
+        if self.endpoint is not None:
+            command.extend(['-ollama-host', self.endpoint])
+        return command
+
+
+def model_engine(config, name, default=''):
+    return (config.get('model_engines', {}).get(name)
+            or config.get('model_prices', {}).get(name, {}).get('engine') or default)
+
+
+def model_price_payload(config):
+    data = []
+    default_engine = 'ollama' if config['model_mode'] == 'ollama' else 'openai'
+    for name in config['registered_models']:
+        prices = config.get('model_prices', {}).get(name, {})
+        row = {'model': name, 'engine': model_engine(config, name, default_engine)}
+        for key, default in (('ippm', '3.8'), ('oppm', '8.3'), ('cippm', '1.0')):
+            price = str(prices.get(key, default))
+            if not valid_model_price(price):
+                raise ValueError(f'{name}: invalid {key} price ({price}).')
+            row[key] = price
+        data.append(row)
+    return data
+
+
+def valid_model_price(value):
+    try:
+        price = float(value)
+        return isfinite(price) and price >= 0
+    except (TypeError, ValueError):
+        return False
+
+
+def tcp_config_message(kind, data):
+    return json.dumps({'id': f'{kind}_config', 'type': kind, 'timestamp': int(time.time()), 'data': data},
+                      ensure_ascii=False)
 
 
 # ============ Toast 通知类 ============
@@ -276,29 +382,53 @@ class ToastNotification:
 
 # ============ 收益消息解析函数 ============
 def parse_income_message(line):
-    """解析starfire输出中的收益消息
-    返回: (is_income, amount, currency) 或 (False, None, None)
-    """
-    import re
-    
-    # 常见收益消息模式
-    patterns = [
-        r'收益[:\s]*([\d.]+)\s*([¥$元])',
-        r'获得[:\s]*([\d.]+)\s*([¥$元])',
-        r'赚取[:\s]*([\d.]+)\s*([¥$元])',
-        r'income[:\s]*([\d.]+)\s*(CNY|USD|¥|\$)',
-        r'earned[:\s]*([\d.]+)\s*(CNY|USD|¥|\$)',
-        r'profit[:\s]*([\d.]+)\s*(CNY|USD|¥|\$)',
-    ]
-    
-    line_lower = line.lower()
-    for pattern in patterns:
-        match = re.search(pattern, line, re.IGNORECASE)
-        if match:
-            amount = match.group(1)
-            return True, amount, '¥'
-    
+    match = re.fullmatch(r'(?:收益|获得|赚取|income|earned|profit)[:：\s]*([0-9]+(?:\.[0-9]+)?)\s*(?:CNY|USD|¥|\$|元)',
+                         line.strip(), re.IGNORECASE)
+    if match:
+        return True, match[1], '¥'
     return False, None, None
+
+
+_GO_TIMESTAMP = re.compile(r'^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? ')
+_NODE_MESSAGES = {
+    'sent': ('节点已向网关发送注册信息，等待确认。', 'Registration sent to the gateway. Waiting for confirmation.', 'blue'),
+    'online': ('网关已确认节点在线。', 'Gateway confirmed the node is online.', 'green'),
+    'disconnected': ('网关连接已断开，节点将重连。', 'Gateway disconnected. The node will reconnect.', 'orange'),
+    'register_error': ('连接或注册失败，节点将重试。请检查网关地址和网络。', 'Connection or registration failed. Check the gateway address and network. The node will retry.', 'red'),
+    'token_error': ('网关拒绝了注册凭证。', 'The gateway rejected the registration credential.', 'red'),
+    'chat': ('节点收到对话请求。', 'Node received a chat request.', None),
+    'embedding': ('节点收到向量请求。', 'Node received an embedding request.', None),
+    'request_error': ('节点处理请求失败。', 'Node could not process the request.', 'red'),
+    'read_error': ('读取节点日志失败。', 'Could not read node output.', 'red'),
+}
+
+
+def node_log_event(line):
+    # Only project known events. Debug traces, URLs and upstream errors can contain request data.
+    text = _GO_TIMESTAMP.sub('', line, count=1)
+    if text == 'client register success':
+        return 'sent', ''
+    if text == 'gateway registration confirmed by heartbeat':
+        return 'online', ''
+    if match := re.fullmatch(r'node dispatch: (ollama|openai|anthropic|responses) (chat|embedding)', text):
+        return 'dispatch', match[1]
+    for prefix, event in (('连接断开，', 'disconnected'), ('创建客户端失败:', 'register_error'),
+                          ('注册客户端失败:', 'register_error'), ('注册码错误，', 'token_error'),
+                          ('recieve chat message request:', 'chat'), ('recieve embedding request:', 'embedding'),
+                          ('handle inference ', 'request_error'), ('open response connection for ', 'request_error')):
+        if text.startswith(prefix):
+            return event, ''
+    parsed, amount, _ = parse_income_message(text)
+    return ('income', amount) if parsed else None
+
+
+def discovery_error(error):
+    if isinstance(error, HTTPError):
+        error.close()
+        return f'HTTP {error.code}'
+    if isinstance(error, (OSError, HTTPException)):
+        return '无法连接或读取服务，请检查地址和网络。'
+    return '模型服务返回了无效的模型列表。'
 
 
 def calculate_income_record(item):
@@ -331,6 +461,7 @@ class IncomeTCPServer:
         self.server_thread = None
         self.clients = []  # 存储已连接的客户端套接字
         self.clients_lock = threading.Lock()  # 客户端列表锁
+        self.session = None
         
     def start(self):
         """启动TCP服务器"""
@@ -339,8 +470,12 @@ class IncomeTCPServer:
         
         try:
             self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if os.name == 'nt':
+                self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self.server_socket.bind((self.host, self.port))
+            self.port = self.server_socket.getsockname()[1]
             self.server_socket.listen(5)
             self.running = True
             
@@ -350,6 +485,9 @@ class IncomeTCPServer:
             
             return True, f"TCP服务器已启动: {self.host}:{self.port}"
         except Exception as e:
+            if self.server_socket is not None:
+                self.server_socket.close()
+                self.server_socket = None
             return False, f"启动失败: {str(e)}"
     
     def _run_server(self):
@@ -363,7 +501,7 @@ class IncomeTCPServer:
                     # 在新线程中处理客户端连接
                     threading.Thread(
                         target=self._handle_client,
-                        args=(client_socket, client_address),
+                        args=(client_socket, client_address, self.session),
                         daemon=True
                     ).start()
                 except socket.timeout:
@@ -371,27 +509,43 @@ class IncomeTCPServer:
             except Exception as e:
                 if self.running:
                     if self.callback:
-                        self.callback('error', f"服务器错误: {str(e)}")
+                        self.callback(self.session, 'error', f"服务器错误: {e}")
                 break
     
-    def _handle_client(self, client_socket, client_address):
+    def _handle_client(self, client_socket, client_address, session):
         """处理客户端连接"""
+        client_socket.settimeout(2)
         # 添加到客户端列表
         with self.clients_lock:
+            if session is None or session != self.session:
+                client_socket.close()
+                return
             self.clients.append(client_socket)
         
         try:
             if self.callback:
-                self.callback('connect', f"客户端连接: {client_address}")
+                self.callback(session, 'connect', f"客户端连接: {client_address}")
             
             while self.running:
                 # 接收数据长度(4字节)
-                length_data = client_socket.recv(4)
-                if not length_data:
+                length_data = bytearray()
+                while len(length_data) < 4:
+                    try:
+                        chunk = client_socket.recv(4 - len(length_data))
+                    except socket.timeout:
+                        if length_data:
+                            raise
+                        continue
+                    if not chunk:
+                        break
+                    length_data.extend(chunk)
+                if len(length_data) != 4:
                     break
                 
                 # 解析长度
                 message_length = struct.unpack('!I', length_data)[0]
+                if not 0 < message_length <= 1024 * 1024:
+                    raise ValueError('Invalid desktop TCP frame length')
                 
                 # 接收完整消息
                 message_data = b''
@@ -407,14 +561,14 @@ class IncomeTCPServer:
                         message = message_data.decode('utf-8')
                         # 回调处理消息
                         if self.callback:
-                            self.callback('message', message)
+                            self.callback(session, 'message', message)
                     except Exception as e:
                         if self.callback:
-                            self.callback('error', f"解码消息失败: {str(e)}")
+                            self.callback(session, 'error', f"解码消息失败: {e}")
         
         except Exception as e:
             if self.callback:
-                self.callback('error', f"处理客户端错误: {str(e)}")
+                self.callback(session, 'error', f"处理客户端错误: {e}")
         finally:
             # 从客户端列表移除
             with self.clients_lock:
@@ -423,20 +577,24 @@ class IncomeTCPServer:
             
             client_socket.close()
             if self.callback:
-                self.callback('disconnect', f"客户端断开: {client_address}")
+                self.callback(session, 'disconnect', f"客户端断开: {client_address}")
+
+    def set_session(self, session):
+        with self.clients_lock:
+            self.session = session
+            for client in self.clients:
+                try:
+                    client.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # The peer may already have disconnected.
+                client.close()
+            self.clients.clear()
     
     def stop(self):
         """停止TCP服务器"""
         self.running = False
         
-        # 关闭所有客户端连接
-        with self.clients_lock:
-            for client in self.clients:
-                try:
-                    client.close()
-                except:
-                    pass
-            self.clients.clear()
+        self.set_session(None)
         
         if self.server_socket:
             try:
@@ -445,56 +603,30 @@ class IncomeTCPServer:
                 pass
         return True, "TCP服务器已停止"
 
-    def get_client_count(self):
-        """返回当前已连接的客户端数量"""
-        with self.clients_lock:
-            return len(self.clients)
-    
-    def send_to_all_clients(self, message):
-        """向所有已连接的客户端发送消息"""
-        if not isinstance(message, str):
-            message = json.dumps(message, ensure_ascii=False)
-        
-        try:
-            message_bytes = message.encode('utf-8')
-            message_length = len(message_bytes)
-            length_prefix = struct.pack('!I', message_length)
-            full_message = length_prefix + message_bytes
-            
+    def send_to_all_clients(self, message, session):
+        body = message.encode('utf-8')
+        if not 0 < len(body) <= 1024 * 1024:
             if self.callback:
-                self.callback('error', f"📤 准备发送消息: 长度={message_length} 字节")
-            
-            failed_clients = []
-            with self.clients_lock:
-                for client in self.clients:
-                    try:
-                        client.sendall(full_message)
-                        if self.callback:
-                            self.callback('error', f"✓ 已发送到客户端: {client.getpeername()}")
-                    except Exception as e:
-                        failed_clients.append((client, e))
-                        if self.callback:
-                            self.callback('error', f"✗ 发送失败: {str(e)}")
-            
-            # 移除发送失败的客户端
-            if failed_clients:
-                with self.clients_lock:
-                    for client, error in failed_clients:
-                        if client in self.clients:
-                            self.clients.remove(client)
-                        try:
-                            client.close()
-                        except:
-                            pass
-                        if self.callback:
-                            self.callback('error', f"发送消息失败: {str(error)}")
-            
-            return len(self.clients) - len(failed_clients)  # 返回成功发送的客户端数量
-            
-        except Exception as e:
-            if self.callback:
-                self.callback('error', f"❌ send_to_all_clients 异常: {str(e)}")
+                self.callback(session, 'error', 'Desktop configuration exceeds the TCP frame limit.')
             return 0
+        frame = struct.pack('!I', len(body)) + body
+        errors = []
+        sent = 0
+        with self.clients_lock:
+            if session is None or session != self.session:
+                return 0
+            for client in self.clients[:]:
+                try:
+                    client.sendall(frame)
+                    sent += 1
+                except OSError as error:
+                    self.clients.remove(client)
+                    client.close()
+                    errors.append(error)
+        if self.callback:
+            for error in errors:
+                self.callback(session, 'error', f"发送消息失败: {error}")
+        return sent
 
 
 # ============ 添加启动画面 ============
@@ -604,27 +736,42 @@ class StarFireAPP:
         except Exception as e:
             print(f"设置图标失败: {e}")
         
-        self.running_process = None
-        self.selected_model = None
-        self.model_thread = None
         self.running_models = set()
         self.starfire_process = None
+        self._owned_ollama: ManagedOllama | None = None
+        self._watched_ollama: ManagedOllama | None = None
+        self._applied: RegistrationSettings | None = None
+        self._runtime_config: TemporaryDirectory[str] | None = None
+        self._service_cancel: threading.Event | None = None
+        self._service_action = ''
+        self._closed = False
+        self._process_generation = 0
+        self._gateway_online = False
+        self._inventory_revision = 0
+        self._price_request = None
+        self._residency_probe = None
+        self._ui_events = SimpleQueue()
+        self._membership_cap = None
+        self._membership_scope = None
+        self._membership_request = None
+        self._login_request = None
         self.starfire_running = False
         self.user_stopped = True
         self.restart_attempt = 0
+        self._fast_token_retry_used = False
         self.restart_after_id = None
         self.starfire_started_at = None
         self.total_income = 0.0  # 累计收益
-        self.pending_price_message = None  # 待发送的价格配置消息
-        self.pending_backend_message = None
+        self._node_messages = {}
         self.tray_icon = None  # 系统托盘图标
+        self._tray_ready = threading.Event()
         self.quitting = False  # 标记是否真正退出（区分最小化到托盘）
         
         # 创建TCP服务器并自动启动
         self.tcp_server = IncomeTCPServer(
             host='127.0.0.1',
             port=19527,
-            callback=self.handle_tcp_message
+            callback=self._on_tcp_event,
         )
         # 自动启动TCP服务器
         success, msg = self.tcp_server.start()
@@ -642,17 +789,59 @@ class StarFireAPP:
         # 初始化模型价格窗口引用
         self.model_price_window = None
         self.model_price_tree = None
+        self._model_price_rows = []
         
         self.create_widgets()
         self.refresh_translations()
-        self.check_ollama()
+        if not success:
+            self.starfire_log(self._text('桌面 TCP 服务启动失败，请检查端口 19527。', 'Desktop TCP failed to start. Check port 19527.'), 'red')
+        self.root.after(25, self._drain_ui_events)
+        self.on_mode_change()
         self.check_running_models()
         # 独立定时刷新会员/连接池信息（不依赖模型模式）
         self.start_membership_refresh()
         # 初始化系统托盘（启动后即驻留，关闭窗口时最小化到托盘）
         self.setup_tray_icon()
-        # self.root.after(1000, self.setup_tray_icon) 
-    
+
+    @staticmethod
+    def _account_key(config):
+        return str(config.get('host', '')).strip().rstrip('/'), str(config.get('username', '')).strip()
+
+    def _form_account(self):
+        return self._account_key({'host': self.host_entry.get(), 'username': self.username_entry.get()})
+
+    def _post_ui(self, callback, *args):
+        self._ui_events.put((callback, args))
+
+    def _drain_ui_events(self):
+        for _ in range(128):
+            try:
+                callback, args = self._ui_events.get_nowait()
+            except Empty:
+                break
+            try:
+                callback(*args)
+            except Exception as error:
+                self.starfire_log(f"界面事件处理失败: {error}", "red")
+            if self._closed:
+                return
+        self.root.after(25, self._drain_ui_events)
+
+    def _on_tcp_event(self, generation, kind, content):
+        self._post_ui(self._apply_tcp_event, generation, kind, content)
+
+    def _apply_tcp_event(self, generation, kind, content):
+        if generation is None or generation != self._process_generation or generation != self.tcp_server.session:
+            if generation is None and kind == 'error':
+                self.handle_tcp_message(kind, content)
+            return
+        if kind == 'connect':
+            self.starfire_log(self._text('节点已连接桌面 TCP。', 'Node connected to desktop TCP.'), 'blue')
+            for message in self._node_messages.values():
+                self.tcp_server.send_to_all_clients(message, generation)
+            return
+        self.handle_tcp_message(kind, content)
+
     def load_config(self):
         self.config = {
             'host': 'http://111.228.58.164',
@@ -665,57 +854,57 @@ class StarFireAPP:
             'proxy_base_url': 'http://localhost:8000/v1',
             'proxy_api_key': '',
             'proxy_backends': [],
-            'ollama_num_parallel': '',  # Ollama并发请求数
+            'openai_only': True,  # Proxy also uses external Ollama only when explicitly enabled.
+            'ollama_managed': False,
+            'ollama_num_parallel': '1',
             'model_prices': {},  # 每个模型的价格配置 {model_name: {ippm: xx, oppm: xx, cippm: xx}}
+            'model_engines': {},
             'registered_models': [],  # 用户明确选择注册的模型，默认不注册任何模型
             'max_connections': 0,  # 自定义连接数上限（0 = 使用会员默认），滑块配置
             'language': None
         }
         
+        saved_config = {}
         try:
             if os.path.exists(self.config_file):
                 with open(self.config_file, 'r', encoding='utf-8') as f:
-                    saved_config = json.load(f)
-                    self.config.update(saved_config)
-        except:
-            pass
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        saved_config = loaded
+                        self.config.update(saved_config)
+        except (OSError, ValueError) as error:
+            print(f"读取配置失败: {error}")
 
-        if not self.config.get('proxy_backends') and self.config.get('proxy_api_key'):
+        if 'proxy_backends' not in saved_config and self.config.get('proxy_api_key'):
             self.config['proxy_backends'] = [{
                 'name': 'default',
                 'base_url': self.config.get('proxy_base_url', ''),
                 'api_key': self.config.get('proxy_api_key', ''),
                 'enabled': True,
             }]
-        elif self.config.get('proxy_backends'):
+        elif isinstance(self.config.get('proxy_backends'), list) and self.config['proxy_backends'] and isinstance(self.config['proxy_backends'][0], dict):
             first = self.config['proxy_backends'][0]
             self.config['proxy_base_url'] = first.get('base_url', self.config['proxy_base_url'])
             self.config['proxy_api_key'] = first.get('api_key', self.config['proxy_api_key'])
 
         if self.config.get('model_mode') == 'vllm':
             self.config['model_mode'] = 'ollama'
+        if not self.config.get('ollama_num_parallel'):
+            self.config['ollama_num_parallel'] = '1'
+        try:
+            self.config['max_connections'] = max(0, int(self.config.get('max_connections') or 0))
+        except (TypeError, ValueError):
+            self.config['max_connections'] = 0
+        if self.config.get('jwt_token') and 'jwt_identity' not in self.config:
+            self.config['jwt_identity'] = list(self._account_key(self.config))
+        self.config.pop('token', None)  # Go uses a separate runtime config for join tokens.
         
         # 备份原始配置,用于检测修改
         self.original_config = self.config.copy()
     
     def save_config(self, backup=True):
         try:
-            if os.path.exists(self.config_file):
-                try:
-                    with open(self.config_file, 'r', encoding='utf-8') as f:
-                        disk_token = json.load(f).get('token')
-                    if disk_token:
-                        self.config['token'] = disk_token
-                except (OSError, ValueError, TypeError):
-                    pass
-
-            # 仅在手动保存时备份配置到历史目录
-            # 判断是否是自动保存(通过检查调用栈)
-            import traceback
-            stack = traceback.extract_stack()
-            is_auto_save = not backup or any('auto_save_config' in frame.name for frame in stack)
-            
-            if not is_auto_save:
+            if backup:
                 # 手动保存时才备份到历史目录
                 history_dir = "config_history"
                 if not os.path.exists(history_dir):
@@ -741,7 +930,7 @@ class StarFireAPP:
             # 更新原始配置备份
             self.original_config = self.config.copy()
         except Exception as e:
-            self.log(f"保存配置失败: {str(e)}", "red")
+            self.starfire_log(f"保存配置失败: {e}", "red")
     
     def auto_save_config(self, field_name):
         """自动检测配置修改并保存"""
@@ -752,7 +941,7 @@ class StarFireAPP:
             'password': self.password_entry.get().strip(),
             'proxy_base_url': self.proxy_base_url_entry.get().strip(),
             'proxy_api_key': self.proxy_api_key_entry.get().strip(),
-            'ollama_num_parallel': self.ollama_num_parallel_entry.get().strip()
+            'ollama_num_parallel': self.ollama_num_parallel_entry.get().strip() or '1'
         }
         
         # 检查是否有修改
@@ -760,8 +949,13 @@ class StarFireAPP:
             # 更新配置
             self.config[field_name] = current_values[field_name]
             # 保存到文件
-            self.save_config()
+            self.save_config(backup=False)
             self.starfire_log(f"✓ 配置已自动保存: {field_name}", "green")
+            if field_name in ('host', 'username'):
+                self._update_login_status()
+                self.fetch_membership_data()
+            if field_name == 'ollama_num_parallel':
+                self._update_pool_status()
     
     def get_model_category(self, model_name):
         model_lower = model_name.lower()
@@ -792,72 +986,41 @@ class StarFireAPP:
         return names.get(category, '对话')
     
     def on_mode_change(self):
-        """模型接入方式变更时的回调"""
         mode = self.model_mode_var.get()
-        
-        # 自动保存模型模式变更
+        if self.model_price_tree is not None:
+            self._clear_model_price_rows()
         if mode != self.original_config.get('model_mode', 'ollama'):
             self.config['model_mode'] = mode
-            self.save_config()
-            self.starfire_log(f"✓ 模型接入方式已自动保存: {mode}", "green")
-        
-        # 显示/隐藏配置
+            self.save_config(backup=False)
+
+        self.proxy_config_frame.pack_forget()
+        self.ollama_config_frame.pack_forget()
         if mode == 'proxy':
             self.proxy_config_frame.pack(fill=tk.X, pady=(10, 0))
-            self.ollama_config_frame.pack_forget()
-            self.status_label.config(
-                text=self._text("✓ 代理模式 - 请配置 Base URL 和 API Key", "✓ Proxy mode - configure Base URL and API Key"),
-                foreground="blue"
-            )
-            # 在代理模式下允许刷新以显示代理模型，但禁用运行/停止
-            self.refresh_btn.config(state=tk.NORMAL)
-            self.run_btn.config(state=tk.DISABLED)
-            self.stop_btn.config(state=tk.DISABLED)
-            self.log("已切换到代理模式", "blue")
-            # 清空本地运行状态，避免代理模型显示为运行中
-            self.running_models.clear()
-            self.update_model_colors()
-            self.update_running_label()
-            # 立即加载代理模型到左侧列表
-            try:
-                self.load_models()
-            except Exception as e:
-                self.log(f"加载代理模型失败: {str(e)}", "red")
         elif mode == 'ollama':
-            self.proxy_config_frame.pack_forget()
             self.ollama_config_frame.pack(fill=tk.X, pady=(10, 0))
-            self.refresh_btn.config(state=tk.NORMAL)
-            self.check_ollama()
-            self.log("已切换到 Ollama 模式", "blue")
-        elif mode == 'llamacpp':
-            self.proxy_config_frame.pack_forget()
-            self.ollama_config_frame.pack_forget()
-            self.status_label.config(
-                text=self._text("llama.cpp 模式开发中...", "llama.cpp support is coming soon..."),
-                foreground="orange"
-            )
-            self.refresh_btn.config(state=tk.DISABLED)
-            self.run_btn.config(state=tk.DISABLED)
-            self.stop_btn.config(state=tk.DISABLED)
-        # 切换模型接入方式时自动刷新模型价格窗口
-        if hasattr(self, 'model_price_window') and self.model_price_window:
-            try:
-                if hasattr(self, 'model_price_tree') and self.model_price_tree:
-                    self.starfire_log("🔄 模式切换，正在刷新模型价格列表...", "blue")
-                    self.refresh_model_price_list(self.model_price_tree, self.model_price_window)
-                else:
-                    self.starfire_log("⚠️ 模型价格窗口存在，但列表未初始化", "orange")
-            except Exception as e:
-                self.starfire_log(f"❌ 刷新模型价格列表失败: {str(e)}", "red")
-                try:
-                    if self.model_price_window.winfo_exists() and hasattr(self, 'model_price_tree') and self.model_price_tree:
-                        self.refresh_model_price_list(self.model_price_tree, self.model_price_window)
-                except Exception as e2:
-                    self.starfire_log(f"自动刷新模型价格窗口失败: {str(e2)}", "red")
+        if rows := self.model_tree.get_children():
+            self.model_tree.delete(*rows)
+        self.running_models.clear()
+        self.update_running_label()
+        self.load_models(refresh_prices=True)
+        self._probe_residency()
+        self._update_service_controls()
 
-    def get_proxy_backends(self, enabled_only=False):
+    def _toggle_managed(self):
+        self.config['ollama_managed'] = self.ollama_managed_var.get()
+        self.save_config(backup=False)
+        self.on_mode_change()
+
+    def _toggle_proxy_ollama(self):
+        self.config['openai_only'] = not self.proxy_include_ollama_var.get()
+        self.save_config(backup=False)
+        self.on_mode_change()
+
+    def get_proxy_backends(self, enabled_only=False, config=None):
+        config = self.config if config is None else config
         backends = []
-        for index, item in enumerate(self.config.get('proxy_backends', [])):
+        for index, item in enumerate(config.get('proxy_backends') or []):
             if not isinstance(item, dict):
                 continue
             backend = {
@@ -866,6 +1029,8 @@ class StarFireAPP:
                 'api_key': str(item.get('api_key', '')).strip(),
                 'enabled': bool(item.get('enabled', True)),
             }
+            if item.get('format'):
+                backend['format'] = item['format']
             if backend['base_url'] and backend['api_key'] and (backend['enabled'] or not enabled_only):
                 backends.append(backend)
 
@@ -922,17 +1087,14 @@ class StarFireAPP:
         backends = self.get_proxy_backends()
         for index, current in enumerate(backends):
             if current['name'] == name:
-                backends[index] = backend
+                backends[index] = {**current, **backend}
                 break
         else:
             backends.append(backend)
         self.config['proxy_backends'] = backends
         self.config['proxy_base_url'] = base_url
         self.config['proxy_api_key'] = api_key
-        self.save_config()
-        self.refresh_proxy_backend_tree()
-        if self.starfire_running:
-            self.send_proxy_backends_to_starfire()
+        self._proxy_backends_changed()
 
     def remove_proxy_backend(self):
         selection = self.proxy_backend_tree.selection()
@@ -944,10 +1106,7 @@ class StarFireAPP:
         if index < len(backends):
             del backends[index]
         self.config['proxy_backends'] = backends
-        self.save_config()
-        self.refresh_proxy_backend_tree()
-        if self.starfire_running:
-            self.send_proxy_backends_to_starfire()
+        self._proxy_backends_changed()
 
     def set_selected_proxy_backends_enabled(self, enabled):
         selections = self.proxy_backend_tree.selection()
@@ -960,12 +1119,22 @@ class StarFireAPP:
             if index < len(backends):
                 backends[index]['enabled'] = enabled
         self.config['proxy_backends'] = backends
+        self._proxy_backends_changed()
+
+    def _proxy_backends_changed(self):
         self.save_config()
         self.refresh_proxy_backend_tree()
-        if self.starfire_running:
-            self.send_proxy_backends_to_starfire()
+        if (applied := self._editable_registration()) is not None and applied.mode == 'proxy':
+            self._apply_live_configuration(applied, ('proxy_backends',), 'proxy_backends')
+        self.load_models(refresh_prices=True)
     
     def create_widgets(self):
+        log_frame = ttk.LabelFrame(self.root, text="📋 运行日志", padding=(8, 4))
+        log_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 5))
+        self.log_text = scrolledtext.ScrolledText(log_frame, height=9, state=tk.DISABLED, wrap=tk.WORD,
+                                                  font=("Consolas", 9))
+        self.log_text.pack(fill=tk.BOTH, expand=True)
+
         main_paned = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
         main_paned.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
         
@@ -1015,6 +1184,12 @@ class StarFireAPP:
         
         # 代理模式配置（初始隐藏）
         self.proxy_config_frame = ttk.Frame(mode_frame)
+        self.proxy_include_ollama_var = tk.BooleanVar(value=self.config['openai_only'] is False)
+        self.proxy_include_ollama_btn = ttk.Checkbutton(
+            self.proxy_config_frame, text="同时使用外部 Ollama", variable=self.proxy_include_ollama_var,
+            command=self._toggle_proxy_ollama,
+        )
+        self.proxy_include_ollama_btn.pack(anchor=tk.W)
         
         proxy_url_frame = ttk.Frame(self.proxy_config_frame)
         proxy_url_frame.pack(fill=tk.X, pady=5)
@@ -1108,10 +1283,15 @@ class StarFireAPP:
         
         # Ollama 并发设置（仅在 Ollama 模式下显示）
         self.ollama_config_frame = ttk.Frame(mode_frame)
+        self.ollama_managed_var = tk.BooleanVar(value=self.config['ollama_managed'] is True)
+        ttk.Checkbutton(
+            self.ollama_config_frame, text="由 StarFire 托管 Ollama",
+            variable=self.ollama_managed_var, command=self._toggle_managed,
+        ).pack(anchor=tk.W)
         
         ollama_parallel_frame = ttk.Frame(self.ollama_config_frame)
         ollama_parallel_frame.pack(fill=tk.X, pady=5)
-        ttk.Label(ollama_parallel_frame, text="并发请求数:", width=10).pack(side=tk.LEFT)
+        ttk.Label(ollama_parallel_frame, text="Ollama 并发请求数:").pack(side=tk.LEFT)
         self.ollama_num_parallel_entry = ttk.Entry(ollama_parallel_frame, width=10)
         self.ollama_num_parallel_entry.insert(0, self.config.get('ollama_num_parallel', ''))
         self.ollama_num_parallel_entry.pack(side=tk.LEFT, padx=(5, 5))
@@ -1119,7 +1299,7 @@ class StarFireAPP:
         
         ttk.Label(
             ollama_parallel_frame, 
-            text="(空值=自动，推荐4或1)",
+            text="仅托管模式生效",
             foreground="gray",
             font=("Arial", 8)
         ).pack(side=tk.LEFT)
@@ -1127,7 +1307,7 @@ class StarFireAPP:
         # 提示信息
         ollama_tip = ttk.Label(
             self.ollama_config_frame,
-            text="💡 每个模型同时处理的最大并行请求数。默认根据可用内存自动选择4或1",
+            text="托管实例使用 127.0.0.1:11435。留空为 1；注册期间修改并发需停止后重新注册。",
             foreground="#666",
             font=("Arial", 8),
             wraplength=400
@@ -1145,7 +1325,7 @@ class StarFireAPP:
         )
         self.status_label.pack(anchor=tk.W, pady=(10, 0))
         
-        list_frame = ttk.LabelFrame(left_frame, text="📦 已安装的模型", padding="10")
+        list_frame = ttk.LabelFrame(left_frame, text="📦 可用模型", padding="10")
         list_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
         
         tree_container = ttk.Frame(list_frame)
@@ -1156,7 +1336,7 @@ class StarFireAPP:
             tree_container, 
             columns=columns, 
             show="headings", 
-            height=12
+            height=6
         )
         
         self.model_tree.heading("分类", text="分类")
@@ -1174,9 +1354,9 @@ class StarFireAPP:
         
         self.model_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.model_tree.bind('<<TreeviewSelect>>', lambda _: self._update_service_controls())
         
-        legend_frame = ttk.Frame(list_frame)
-        legend_frame.pack(fill=tk.X, pady=(5, 0))
+        legend_frame = self.residency_legend = ttk.Frame(list_frame)
         
         ttk.Label(legend_frame, text="状态:", font=("Arial", 9, "bold")).pack(side=tk.LEFT, padx=(0, 5))
         
@@ -1208,55 +1388,22 @@ class StarFireAPP:
         )
         self.running_label.pack(side=tk.LEFT, padx=10)
         
-        button_frame = ttk.Frame(left_frame, padding="10")
+        toolbar = ttk.Frame(left_frame, padding=(10, 4))
+        toolbar.pack(side=tk.BOTTOM, before=list_frame, fill=tk.X)
+        self.model_action_hint = ttk.Label(toolbar, wraplength=470, foreground='#555')
+        self.model_action_hint.pack(anchor=tk.W, pady=(0, 3))
+        button_frame = ttk.Frame(toolbar)
         button_frame.pack(fill=tk.X)
         
         self.refresh_btn = ttk.Button(
             button_frame, 
-            text="🔄 刷新", 
-            command=self.load_models,
-            width=12
+            text="🔄 刷新模型列表",
+            command=lambda: self.load_models(refresh_prices=True)
         )
         self.refresh_btn.pack(side=tk.LEFT, padx=5)
         
-        self.run_btn = ttk.Button(
-            button_frame, 
-            text="▶️ 运行", 
-            command=self.run_model,
-            state=tk.DISABLED,
-            width=12
-        )
-        self.run_btn.pack(side=tk.LEFT, padx=5)
-        
-        self.stop_btn = ttk.Button(
-            button_frame, 
-            text="⏹️ 停止", 
-            command=self.stop_model,
-            state=tk.DISABLED,
-            width=12
-        )
-        self.stop_btn.pack(side=tk.LEFT, padx=5)
-        
-        # 测试Toast通知按钮
-        test_toast_btn = ttk.Button(
-            button_frame,
-            text="🔔 测试通知",
-            command=self.test_toast_notification,
-            width=12
-        )
-        test_toast_btn.pack(side=tk.LEFT, padx=5)
-        
-        log_frame = ttk.LabelFrame(left_frame, text="📋 运行日志", padding="10")
-        log_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
-        
-        self.log_text = scrolledtext.ScrolledText(
-            log_frame, 
-            height=8, 
-            state=tk.DISABLED, 
-            wrap=tk.WORD,
-            font=("Consolas", 9)
-        )
-        self.log_text.pack(fill=tk.BOTH, expand=True)
+        self.run_btn = ttk.Button(button_frame, command=self.run_model)
+        self.stop_btn = ttk.Button(button_frame, command=self.stop_model)
         
         # 右侧
         starfire_title = ttk.Frame(right_frame, padding="10")
@@ -1367,7 +1514,7 @@ class StarFireAPP:
         # 连接池 单独一行（进度条式滑块：粗条显示当前用量，拖动滑块设置最大连接数，不超过会员上限）
         conn_frame = ttk.Frame(config_frame)
         conn_frame.pack(fill=tk.X, pady=5)
-        ttk.Label(conn_frame, text="连接池:", width=12).pack(side=tk.LEFT)
+        ttk.Label(conn_frame, text="账号连接用量:", width=12).pack(side=tk.LEFT)
         # 进度条式滑块画布：粗条轨道 + 当前用量填充 + 可拖动滑块手柄
         self.conn_bar = tk.Canvas(
             conn_frame,
@@ -1384,18 +1531,20 @@ class StarFireAPP:
         self.conn_bar.bind('<Configure>', lambda e: self._draw_conn_bar())
         self.conn_label = ttk.Label(
             conn_frame,
-            text="0/3 (0%)",
+            text="—",
             foreground="green",
             font=("Arial", 8)
         )
         self.conn_label.pack(side=tk.LEFT, padx=(2, 0))
         # 连接池状态（会员上限 / 当前连接数），供进度条绘制使用
-        self._conn_upper = 3
+        self._conn_upper = 100
         self._conn_current = 0
         # 拖动/悬停时显示的数值提示（None=不显示，其他=显示气泡）
         self._conn_drag_value = None
         # 初始绘制
         self._draw_conn_bar()
+        self.pool_status_label = ttk.Label(config_frame, wraplength=365, foreground="gray", font=("Arial", 8))
+        self.pool_status_label.pack(anchor=tk.W, pady=(0, 5))
 
         # 收益信息 一行（总收益 + 最新收益）
         income_frame = ttk.Frame(config_frame)
@@ -1516,9 +1665,9 @@ class StarFireAPP:
         
         # 更新TCP状态为运行中
         self.tcp_status_label.config(
-            text=" ● TCP运行中 ",
-            bg="#90EE90",
-            fg="green"
+            text=" ● TCP运行中 " if self.tcp_server.running else " ○ TCP未启动 ",
+            bg="#90EE90" if self.tcp_server.running else "#D3D3D3",
+            fg="green" if self.tcp_server.running else "red"
         )
         
         control_buttons = ttk.Frame(control_frame)
@@ -1550,40 +1699,6 @@ class StarFireAPP:
             width=18
         )
         self.stop_starfire_btn.pack(side=tk.LEFT, padx=5)
-        
-        starfire_log_frame = ttk.LabelFrame(right_frame, text="📊 Starfire 日志", padding="10")
-        starfire_log_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
-        
-        self.starfire_log_text = scrolledtext.ScrolledText(
-            starfire_log_frame,
-            height=15,
-            state=tk.DISABLED,
-            wrap=tk.WORD,
-            font=("Consolas", 9)
-        )
-        self.starfire_log_text.pack(fill=tk.BOTH, expand=True)
-        
-        help_frame = ttk.Frame(right_frame, padding="10")
-        help_frame.pack(fill=tk.X)
-        
-        help_text = "💡 提示: 需要 starfire.exe 与本程序在同一目录"
-        ttk.Label(help_frame, text=help_text, foreground="gray", font=("Arial", 8)).pack()
-
-        # 启动时若默认为代理模式且配置完整，则立即加载代理模型列表
-        try:
-            initial_mode = self.model_mode_var.get()
-            if initial_mode == 'proxy':
-                base_url = self.proxy_base_url_entry.get().strip()
-                api_key = self.proxy_api_key_entry.get().strip()
-                if base_url and api_key:
-                    self.log("启动为代理模式，正在加载模型列表...", "blue")
-                    # 确保按钮状态正确
-                    self.refresh_btn.config(state=tk.NORMAL)
-                    self.run_btn.config(state=tk.DISABLED)
-                    self.stop_btn.config(state=tk.DISABLED)
-                    self.load_models()
-        except Exception as e:
-            self.log(f"启动时加载代理模型失败: {str(e)}", "red")
 
     def _sync_form_to_config(self):
         self.config['host'] = self.host_entry.get().strip()
@@ -1592,7 +1707,8 @@ class StarFireAPP:
         self.config['model_mode'] = self.model_mode_var.get()
         self.config['proxy_base_url'] = self.proxy_base_url_entry.get().strip()
         self.config['proxy_api_key'] = self.proxy_api_key_entry.get().strip()
-        self.config['ollama_num_parallel'] = self.ollama_num_parallel_entry.get().strip()
+        self.config['ollama_num_parallel'] = self.ollama_num_parallel_entry.get().strip() or '1'
+        self.config['ollama_managed'] = self.ollama_managed_var.get()
 
     def on_language_change(self, event=None):
         selected_name = self.language_var.get()
@@ -1625,6 +1741,8 @@ class StarFireAPP:
         self.proxy_backend_tree.heading('url', text='Base URL')
         self.proxy_backend_tree.heading('enabled', text=self.i18n.translate_source('状态'))
         self.refresh_proxy_backend_tree()
+        self._update_login_status()
+        self._update_service_controls()
 
     def _text(self, chinese, english, **kwargs):
         return self.i18n.select(chinese, english, **kwargs)
@@ -1637,37 +1755,129 @@ class StarFireAPP:
             self._text(message_zh, message_en, **kwargs),
             **options
         )
-    
-    def log(self, message, color=None):
-        self.log_text.config(state=tk.NORMAL)
-        if color:
-            tag = f"color_{color}"
-            self.log_text.tag_config(tag, foreground=color)
-            self.log_text.insert(tk.END, f"{message}\n", tag)
+
+    @classmethod
+    def _jwt_for(cls, config):
+        return config.get('jwt_token', '') if tuple(config.get('jwt_identity') or ()) == cls._account_key(config) else ''
+
+    def _update_login_status(self):
+        account = self._form_account()
+        signed_in = bool(self._jwt_for(self.config) and account == self._account_key(self.config))
+        self.login_status_label.config(
+            text=self._text(" ● 已登录 ", " ● Signed in ") if signed_in else self._text(" ○ 未登录 ", " ○ Signed out "),
+            bg="#90EE90" if signed_in else "#D3D3D3", fg="darkgreen" if signed_in else "gray",
+        )
+        self.fetch_income_btn.config(state=tk.NORMAL if signed_in else tk.DISABLED)
+        self._update_pool_status()
+
+    def _update_pool_status(self):
+        account = self._account_key(self._applied.config) if self._applied else self._form_account()
+        cap = self._membership_cap if self._membership_scope == account else None
+        parallel = None
+        try:
+            parallel = (parse_parallel(self.ollama_num_parallel_entry.get() or '1')
+                        if self.model_mode_var.get() == 'ollama' and self.ollama_managed_var.get() else 0)
+            target = pool_target(self.config['max_connections'], parallel)
+            pending = self._text("待启动池 {target}", "Next pool {target}",
+                                 target=target or self._text("会员默认", "membership default"))
+        except ValueError:
+            pending = self._text("请输入有效的 Ollama 并发数", "Enter a valid Ollama concurrency")
+            target = None
+        if self._applied:
+            applied = self._applied
+            actual = min(applied.pool or cap, cap) if cap is not None else '—'
+            text = self._text("节点池 {pool} · 会员限制后 {effective}", "Node pool {pool} · Effective cap {effective}",
+                              pool=applied.pool or self._text("会员默认", "membership default"), effective=actual)
+            if applied.parallel:
+                text += self._text(" · Ollama 并发 {n}", " · Ollama concurrency {n}", n=applied.parallel)
+            if target != applied.pool or parallel != applied.parallel:
+                text += f"\n{pending}"
         else:
-            self.log_text.insert(tk.END, f"{message}\n")
-        self.log_text.see(tk.END)
-        self.log_text.config(state=tk.DISABLED)
-    
-    def starfire_log(self, message, color=None):
-        def _log():
-            self.starfire_log_text.config(state=tk.NORMAL)
-            timestamp = datetime.now().strftime("%H:%M:%S")
-            
-            if color:
-                tag = f"sf_color_{color}"
-                self.starfire_log_text.tag_config(tag, foreground=color)
-                self.starfire_log_text.insert(tk.END, f"[{timestamp}] {message}\n", tag)
+            text = pending
+            if cap is not None and target is not None:
+                text += self._text(" · 会员限制后 {effective}", " · Effective cap {effective}", effective=min(target or cap, cap))
+        self.pool_status_label.config(text=text)
+
+    def _update_service_controls(self):
+        busy = self._service_cancel is not None
+        local = self._can_change_residency()
+        ollama = self.model_mode_var.get() == 'ollama'
+        managed = self.ollama_managed_var.get()
+        selection = self.model_tree.selection()
+        model = str(self.model_tree.item(selection[0], 'values')[1]) if selection else None
+        cancel_model = self._service_action == 'managed_model'
+        can_cancel_model = cancel_model and self._service_cancel is not None and not self._service_cancel.is_set()
+        manual = local and not busy and not self.quitting
+        self.proxy_include_ollama_btn.config(state=tk.DISABLED if self._applied or busy or self.quitting else tk.NORMAL)
+        self.ollama_num_parallel_entry.config(state=tk.NORMAL if managed else tk.DISABLED)
+        if ollama:
+            self.residency_legend.pack(fill=tk.X, pady=(5, 0))
+        else:
+            self.residency_legend.pack_forget()
+        if not ollama and self.proxy_include_ollama_var.get():
+            hint = self._text('在「模型配置」中选择代理或外部 Ollama 模型。注册前请先在外部 Ollama 加载所选对话模型。',
+                              'Choose proxy or external Ollama models in Model Configuration. Load selected Ollama chat models before registering.')
+        elif not ollama:
+            hint = self._text('在「模型配置」中选择代理模型，然后启动算力注册。',
+                              'Select proxy models in Model Configuration, then start registration.')
+        elif managed:
+            hint = self._text('在「模型配置」中选择分享模型，启动注册时会自动预热。选中列表中的模型可单独预热。',
+                              'Choose models in Model Configuration. Starting registration warms them up. Select a row for optional warm-up.')
+        else:
+            hint = self._text('先在列表中选中并加载要分享的对话模型，再启动算力注册。',
+                              'Select and load the chat models you want to share before starting registration.')
+        self.model_action_hint.config(text=hint)
+        show_manual = ollama and (not managed or (local and model is not None) or cancel_model)
+        for button in (self.run_btn, self.stop_btn):
+            if show_manual:
+                button.pack(side=tk.LEFT, padx=5)
             else:
-                self.starfire_log_text.insert(tk.END, f"[{timestamp}] {message}\n")
-            
-            self.starfire_log_text.see(tk.END)
-            self.starfire_log_text.config(state=tk.DISABLED)
-        
-        if threading.current_thread() != threading.main_thread():
-            self.root.after(0, _log)
+                button.pack_forget()
+        self.run_btn.config(text=self._text('单独预热', 'Warm Up') if managed else self._text('加载模型', 'Load Model'),
+                            state=tk.NORMAL if manual and model and model not in self.running_models else tk.DISABLED)
+        self.stop_btn.config(
+            text=self._text('取消预热', 'Cancel Warm-up') if cancel_model else self._text('卸载模型', 'Unload Model'),
+            state=tk.NORMAL if not self.quitting and (can_cancel_model or manual and model in self.running_models) else tk.DISABLED,
+        )
+        self.start_starfire_btn.config(state=tk.NORMAL if not busy and self._applied is None and not self.quitting else tk.DISABLED)
+        can_stop = not self.user_stopped and self._applied is not None
+        can_retry_stop = self.user_stopped and not busy and (
+            self._applied is not None or self.starfire_process is not None or self._owned_ollama is not None)
+        standalone = self._applied is None and (cancel_model or self._owned_ollama is not None)
+        self.stop_starfire_btn.config(
+            text=self._text('关闭托管 Ollama', 'Stop Managed Ollama') if standalone else self.i18n.translate_source('⏹️ 停止算力注册'),
+            state=tk.NORMAL if can_stop or can_retry_stop or can_cancel_model else tk.DISABLED,
+        )
+        if self._service_action == 'stop':
+            status = (self._text(" ● 停止中 ", " ● Stopping "), "#FEF3C7", "#92400E")
+        elif can_stop and (not self.starfire_running or self.restart_after_id is not None):
+            status = (self._text(" ● 启动中 ", " ● Starting "), "#FEF3C7", "#92400E")
+        elif self.starfire_running and self._gateway_online:
+            status = (self._text(' ● 已注册 ', ' ● Registered '), '#90EE90', 'darkgreen')
+        elif self.starfire_running:
+            status = (self._text(' ● 等待网关 ', ' ● Awaiting gateway '), '#FEF3C7', '#92400E')
         else:
-            _log()
+            status = (self._text(" ● 未运行 ", " ● Stopped "), "#D3D3D3", "gray")
+        self.starfire_status_label.config(text=status[0], bg=status[1], fg=status[2])
+        self._update_pool_status()
+
+    def _can_change_residency(self):
+        return self.model_mode_var.get() == 'ollama' and (
+            self._applied is None or (self._applied.mode == 'ollama' and self._applied.parallel == 0
+                                      and not self.ollama_managed_var.get()))
+
+    def starfire_log(self, message, color=None):
+        if threading.current_thread() is not threading.main_thread():
+            self._post_ui(self.starfire_log, message, color)
+            return
+        widget = self.log_text
+        widget.config(state=tk.NORMAL)
+        if color:
+            widget.tag_configure(color, foreground=color)
+        widget.insert(tk.END, f'[{datetime.now():%H:%M:%S}] {message}\n', (color,) if color else ())
+        widget.delete('1.0', 'end-1001lines')  # Keep the most recent 1000 lines.
+        widget.see(tk.END)
+        widget.config(state=tk.DISABLED)
     
     def save_config_action(self):
         self._sync_form_to_config()
@@ -1791,57 +2001,16 @@ class StarFireAPP:
             
             captcha_window.destroy()
             
+            snapshot = {'host': host, 'username': username, 'password': password}
+            request = self._login_request = object()
+
             def _login():
                 try:
-                    import urllib.request
-                    import urllib.parse
-                    
-                    base_url = f"http://{host}" if not host.startswith('http') else host
-                    login_url = f"{base_url}/api/login"
-                    
-                    login_data = {
-                        'username': username,
-                        'password': password,
-                        'captcha': True
-                    }
-                    
-                    data = json.dumps(login_data).encode('utf-8')
-                    req = urllib.request.Request(login_url, data=data, method='POST')
-                    req.add_header('Content-Type', 'application/json')
-                    
-                    with urllib.request.urlopen(req, timeout=10) as response:
-                        result = json.loads(response.read().decode('utf-8'))
-                        
-                        if response.status == 200 or response.status == 201:
-                            jwt_token = result['token']
-                            self.config['jwt_token'] = jwt_token
-                            self.save_config()
-                            
-                            def _update_ui():
-                                self.login_status_label.config(
-                                    text=self._text(" ● 已登录 ", " ● Signed in "),
-                                    bg="#90EE90",
-                                    fg="darkgreen"
-                                )
-                                self.fetch_income_btn.config(state=tk.NORMAL)
-                                self.starfire_log(f"✓ 登录成功！", "green")
-                                self._message('showinfo', "成功", "Success", "登录成功！", "Signed in successfully.")
-                                # 自动获取收益
-                                self.fetch_income_data()
-                                # 自动获取会员信息
-                                self.fetch_membership_data()
-                            
-                            self.root.after(0, _update_ui)
-                        else:
-                            print("result:", result)
-                            error_msg = result.get('message', '登录失败')
-                            self.root.after(0, lambda: self.starfire_log(f"❌ {error_msg}", "red"))
-                            self.root.after(0, lambda: self._message('showerror', "错误", "Error", "{error}", "{error}", error=error_msg))
-                            
-                except Exception as e:
-                    error_msg = f"登录失败: {str(e)}"
-                    self.root.after(0, lambda: self.starfire_log(f"❌ {error_msg}", "red"))
-                    self.root.after(0, lambda: self._message('showerror', "错误", "Error", "{error}", "{error}", error=error_msg))
+                    token = self._login_token(snapshot)
+                except (OSError, ValueError, RuntimeError) as error:
+                    self._post_ui(self._finish_login, request, snapshot, '', error)
+                else:
+                    self._post_ui(self._finish_login, request, snapshot, token, None)
             
             threading.Thread(target=_login, daemon=True).start()
         
@@ -1853,11 +2022,29 @@ class StarFireAPP:
         refresh_widget_texts(captcha_window, self.i18n)
         
         answer_entry.bind('<Return>', lambda e: do_login())
+
+    def _finish_login(self, request, snapshot, token, error):
+        if request is not self._login_request:
+            return
+        self._login_request = None
+        account = self._account_key(snapshot)
+        if self.quitting or account != self._form_account() or snapshot['password'] != self.password_entry.get().strip():
+            return
+        if error is not None:
+            self._report_service_error(error)
+            return
+        self.config.update(snapshot, jwt_token=token, jwt_identity=list(account))
+        self.save_config(backup=False)
+        self._update_login_status()
+        self.starfire_log(self._text("✓ 登录成功", "✓ Signed in"), 'green')
+        self.fetch_income_data()
+        self.fetch_membership_data()
     
     def fetch_income_data(self):
         """获取用户收益数据"""
-        jwt_token = self.config.get('jwt_token', '')
-        host = self.host_entry.get().strip()
+        account = self._form_account()
+        jwt_token = self._jwt_for(self.config) if account == self._account_key(self.config) else ''
+        host, _ = account
         
         if not jwt_token:
             self._message('showwarning', "提示", "Notice", "请先登录！", "Sign in first.")
@@ -1888,6 +2075,8 @@ class StarFireAPP:
                 latest_revenue = calculate_income_record(data_list[0]) if data_list else 0.0
 
                 def _update():
+                    if account != self._form_account() or jwt_token != self._jwt_for(self.config) or self.quitting:
+                        return
                     self.total_income = total_revenue
                     self.total_income_label.config(text=f"{total_revenue:.6f} ¥")
                     self.latest_income_label.config(text=f"{latest_revenue:.6f} ¥")
@@ -1900,94 +2089,78 @@ class StarFireAPP:
                         "green"
                     )
 
-                self.root.after(0, _update)
+                self._post_ui(_update)
                         
             except Exception as e:
                 error_msg = f"获取收益失败: {str(e)}"
-                self.root.after(0, lambda: self.starfire_log(f"❌ {error_msg}", "red"))
+                self._post_ui(self.starfire_log, f"❌ {error_msg}", "red")
         
         threading.Thread(target=_fetch, daemon=True).start()
 
+    def _membership_identity(self):
+        config = self._applied.config if self._applied else self.config
+        account = self._account_key(config) if self._applied else self._form_account()
+        return account, self._jwt_for(config) if account == self._account_key(config) else ''
+
     def fetch_membership_data(self):
-        """获取贡献者会员等级、到期时间、当前连接数和连接池使用程度"""
-        jwt_token = self.config.get('jwt_token', '')
-        host = self.host_entry.get().strip()
-
-        if not jwt_token:
+        identity = self._membership_identity()
+        account, jwt = identity
+        if self._membership_scope != account:
+            self._membership_scope, self._membership_cap = account, None
+            self.membership_label.config(text='—')
+            self.membership_expire_label.config(text='—')
+            self.conn_label.config(text='—')
+            self._conn_current = 0
+            self._update_conn_slider(100)
+            self._update_pool_status()
+        if self.quitting or not jwt or (self._membership_request and self._membership_request[0] == identity):
             return
+        request = self._membership_request = (identity, object())
 
-        def _fetch():
+        def fetch():
             try:
-                import urllib.request
+                req = Request(f"{account[0]}/api/user/membership", headers={'Authorization': f'Bearer {jwt}'})
+                with urlopen(req, timeout=10) as response:
+                    result = json.load(response)
+                if not isinstance(result, dict):
+                    raise ValueError('Invalid membership response')
+                cap = int(result['max_connections'])
+                usage = int(result.get('usage_percent', 0))
+                current = int(result.get('current_connections', 0))
+            except (OSError, KeyError, TypeError, ValueError) as error:
+                self._post_ui(self._finish_membership, request, None, error)
+            else:
+                self._post_ui(self._finish_membership, request, (result, cap, usage, current), None)
 
-                base_url = f"http://{host}" if not host.startswith('http') else host
-                headers = {'Authorization': f'Bearer {jwt_token}'}
+        threading.Thread(target=fetch, daemon=True).start()
 
-                req = urllib.request.Request(f"{base_url}/api/user/membership", headers=headers)
-                with urllib.request.urlopen(req, timeout=10) as response:
-                    result = json.loads(response.read().decode('utf-8'))
-
-                # 贡献者 client，只显示贡献者会员
-                membership = result.get('contributor_membership', 'normal')
-                expire_at = result.get('contributor_expire_at', '')
-                max_conn = result.get('max_connections', 3)
-                current_conn = result.get('current_connections', 0)
-                usage_percent = result.get('usage_percent', 0)
-
-                # 会员等级中文名
-                membership_names = {
-                    'normal': self._text("普通会员", "Normal"),
-                    'vip': self._text("VIP 会员", "VIP"),
-                    'svip': self._text("SVIP 会员", "SVIP"),
-                }
-                membership_name = membership_names.get(membership, membership)
-
-                # 到期时间
-                expire_str = self._text("未开通", "Not activated")
-                if expire_at:
-                    try:
-                        expire_str = expire_at[:10]
-                    except Exception:
-                        expire_str = expire_at
-
-                # 连接池显示（紧凑格式，百分比由进度条填充展示）
-                max_str = self._text("无限", "∞") if max_conn == -1 else str(max_conn)
-                conn_text = f"{current_conn}/{max_str} ({int(usage_percent)}%)"
-
-                def _update():
-                    self.membership_label.config(text=membership_name)
-                    self.membership_expire_label.config(text=expire_str)
-                    self.conn_label.config(text=conn_text)
-                    # 连接池使用程度颜色
-                    if max_conn > 0:
-                        if usage_percent >= 90:
-                            self.conn_label.config(foreground="red")
-                        elif usage_percent >= 70:
-                            self.conn_label.config(foreground="orange")
-                        else:
-                            self.conn_label.config(foreground="green")
-                    else:
-                        # SVIP 无限连接池：文字用蓝色，表示无限容量
-                        self.conn_label.config(foreground="#3B82F6")
-                    # 记录当前连接数并重绘进度条（填充 = 当前/最大）
-                    self._conn_current = current_conn
-                    # 更新进度条上限（0 ~ 会员上限）
-                    self._update_conn_slider(max_conn)
-
-                self.root.after(0, _update)
-
-            except Exception as e:
-                # 静默失败，不打扰用户
-                print(f"获取会员信息失败: {e}")
-
-        threading.Thread(target=_fetch, daemon=True).start()
+    def _finish_membership(self, request, result, error):
+        if request is not self._membership_request:
+            return
+        self._membership_request = None
+        if self.quitting or request[0] != self._membership_identity():
+            return
+        if error is not None:
+            print(f"获取会员信息失败: {error}")
+            return
+        data, cap, usage, current = result
+        membership = data.get('contributor_membership', 'normal')
+        name = {'normal': self._text("普通会员", "Normal"), 'vip': self._text("VIP 会员", "VIP"),
+                'svip': self._text("SVIP 会员", "SVIP")}.get(membership, membership)
+        expires = data.get('contributor_expire_at')
+        self.membership_label.config(text=name)
+        self.membership_expire_label.config(text=expires[:10] if expires else self._text("未开通", "Not activated"))
+        self.conn_label.config(text=f'{current}/{cap} ({usage}%)' if cap > 0 else f'{current}/∞',
+                               foreground='red' if usage >= 90 else 'orange' if usage >= 70 else 'green')
+        self._membership_cap = cap if cap > 0 else None
+        self._conn_current = current
+        self._update_conn_slider(cap if cap > 0 else 100)
+        self._update_pool_status()
 
     def start_membership_refresh(self):
         """独立定时刷新会员/连接池信息（不依赖模型模式）"""
         def _refresh():
-            if self.config.get('jwt_token'):
-                self.fetch_membership_data()
-            # 每 5 秒刷新一次
+            self.fetch_membership_data()
             self.root.after(5000, _refresh)
         self.root.after(1000, _refresh)
 
@@ -2016,12 +2189,8 @@ class StarFireAPP:
             span = max(1, x1 - x0)
 
             upper = max(1, self._conn_upper)
-            # 滑块值 = 用户设置的最大连接数（0=自动，绘制为最右=会员上限）
-            slider_val = int(self.config.get('max_connections', 0) or 0)
-            if slider_val <= 0:
-                slider_val = upper
-            slider_val = max(0, min(upper, slider_val))
-            hx = x0 + span * slider_val / float(upper)
+            slider_val = self.config['max_connections']
+            hx = x0 + span * min(upper, slider_val) / upper
 
             # 轨道（粗条）
             c.create_rectangle(x0, y0, x1, y1, fill="#E5E7EB", outline="#9CA3AF", width=1)
@@ -2037,18 +2206,14 @@ class StarFireAPP:
                                fill="#2563EB", outline="#1D4ED8", width=1)
             # 拖动/悬停时在手柄上方显示当前数值气泡
             if self._conn_drag_value is not None:
-                self._draw_conn_value_bubble(c, hx, y0, slider_val, upper)
+                self._draw_conn_value_bubble(c, hx, y0, self._conn_drag_value)
         except Exception:
             pass
 
-    def _draw_conn_value_bubble(self, canvas, hx, y0, slider_val, upper):
+    def _draw_conn_value_bubble(self, canvas, hx, y0, slider_val):
         """在手柄上方绘制数值气泡（拖动时实时显示滑块代表的连接数）。"""
         try:
-            # 显示值：0 表示自动（跟随会员上限），其余显示具体数值
-            if slider_val <= 0 or slider_val >= upper:
-                text = self._text("自动", "Auto") if slider_val <= 0 else str(slider_val)
-            else:
-                text = str(slider_val)
+            text = self._text("自动", "Auto") if slider_val == 0 else str(slider_val)
             # 气泡背景（圆角矩形用普通矩形近似）
             bw, bh = 34, 16
             bx, by = hx - bw / 2, y0 - bh - 6
@@ -2080,7 +2245,7 @@ class StarFireAPP:
             self.config['max_connections'] = val
             self._conn_drag_value = val
             self._draw_conn_bar()
-            self.send_max_connections()
+            self._update_pool_status()
         except Exception:
             pass
 
@@ -2091,6 +2256,7 @@ class StarFireAPP:
             self.config['max_connections'] = val
             self._conn_drag_value = val
             self._draw_conn_bar()
+            self._update_pool_status()
         except Exception:
             pass
 
@@ -2099,7 +2265,7 @@ class StarFireAPP:
         try:
             self._conn_drag_value = None
             self._draw_conn_bar()
-            self.send_max_connections()
+            self._save_pool_preference()
         except Exception:
             pass
 
@@ -2124,181 +2290,120 @@ class StarFireAPP:
             pass
 
     def _update_conn_slider(self, max_conn):
-        """根据会员等级更新进度条上限（0 ~ 会员上限）。max_conn<=0 表示无限，用 100 作为上限。
-        默认滑块在最右（最大），即使用会员默认上限。"""
+        self._conn_upper = max(1, max_conn)
+        self._draw_conn_bar()
+
+    def _save_pool_preference(self):
+        self.save_config(backup=False)
+        if (applied := self._editable_registration()) is not None:
+            self._apply_live_configuration(applied, ('max_connections',), 'max_connections')
+        self._update_pool_status()
+
+    def _editable_registration(self):
+        applied = self._applied
+        if (applied is None or self.user_stopped or self.quitting or self._service_cancel is not None
+                or self._account_key(applied.config) != self._form_account()
+                or applied.mode != self.model_mode_var.get()):
+            return None
+        config = {**self.config, 'model_mode': self.model_mode_var.get(),
+                  'ollama_managed': self.ollama_managed_var.get(),
+                  'ollama_num_parallel': self.ollama_num_parallel_entry.get().strip() or '1'}
         try:
-            if not hasattr(self, 'conn_bar'):
-                return
-            upper = max_conn if max_conn > 0 else 100
-            self._conn_upper = upper
-            # 若当前配置值超过新上限，钳制到上限（不超过会员限制数）
-            cur = int(self.config.get('max_connections', 0) or 0)
-            if cur > upper:
-                self.config['max_connections'] = upper
-                self.send_max_connections()
-            self._draw_conn_bar()
-        except Exception:
-            pass
+            if self._ollama_settings(config) == (applied.endpoint, applied.parallel):
+                return applied
+        except ValueError:
+            pass  # The pending value is already reported by the pool status label.
+        return None
 
-    def send_max_connections(self):
-        """通过TCP发送连接数上限配置到starfire.exe（Go客户端）"""
+    def _cache_node_configuration(self, settings):
+        messages = {}
+        if settings.mode == 'proxy':
+            messages['proxy_backends'] = tcp_config_message('proxy_backends', settings.config['proxy_backends'])
+        messages['model_prices'] = tcp_config_message('model_prices', model_price_payload(settings.config))
+        messages['max_connections'] = tcp_config_message('max_connections', {'max_connections': settings.pool})
+        self._node_messages = messages
+
+    def _apply_live_configuration(self, applied, fields, kind):
+        config = {**applied.config, **{field: deepcopy(self.config[field]) for field in fields}}
+        if kind == 'proxy_backends':
+            config['proxy_backends'] = self.get_proxy_backends(enabled_only=True, config=config)
+        if kind == 'model_prices' and applied.parallel:
+            # A managed node keeps its warmed selection until the next start.
+            config['registered_models'] = applied.config['registered_models']
+            config['model_engines'] = applied.config['model_engines']
+        elif kind == 'model_prices':
+            self._select_registration_models(config)
+        settings = replace(applied, config=config)
+        if settings == applied:
+            return 0
         try:
-            max_conn = int(self.config.get('max_connections', 0) or 0)
-            message = {
-                'id': 'max_connections_config',
-                'type': 'max_connections',
-                'timestamp': int(datetime.now().timestamp()),
-                'data': {
-                    'max_connections': max_conn
-                }
-            }
-            message_json = json.dumps(message, ensure_ascii=False)
-            if self.tcp_server and hasattr(self.tcp_server, 'clients'):
-                with self.tcp_server.clients_lock:
-                    client_count = len(self.tcp_server.clients)
-                if client_count > 0:
-                    self.tcp_server.send_to_all_clients(message_json)
-                    self.starfire_log(f"📋 已发送连接数上限: {max_conn if max_conn > 0 else '自动'}", "gray")
-        except Exception as e:
-            print(f"发送连接数上限失败: {e}")
+            self._cache_node_configuration(settings)
+        except ValueError as error:
+            self._report_service_error(error)
+            return 0
+        self._applied = settings
+        return self.tcp_server.send_to_all_clients(self._node_messages[kind], self._process_generation)
 
-    def _refresh_jwt_token(self):
-        """JWT过期时，用保存的账号密码重新登录获取新JWT token"""
-        username = self.config.get('username', '')
-        password = self.config.get('password', '')
-        host = self.host_entry.get().strip()
+    @staticmethod
+    def _request_token(request: Request) -> str:
+        with urlopen(request, timeout=10) as response:
+            result = json.load(response)
+        token = result.get('token') if isinstance(result, dict) else None
+        if not isinstance(token, str) or not token:
+            raise RuntimeError('The server did not return a token.')
+        return token
 
-        if not all([host, username, password]):
-            self.starfire_log("❌ 无法刷新登录：缺少账号密码，请重新登录", "red")
-            return None
+    @classmethod
+    def _login_token(cls, config) -> str:
+        host, username = cls._account_key(config)
+        password = config.get('password', '')
+        if not host or not username or not password:
+            raise ValueError('Server, username and password are required to sign in.')
+        data = json.dumps({'username': username, 'password': password, 'captcha': True}).encode('utf-8')
+        return cls._request_token(Request(f'{host}/api/login', data=data, headers={'Content-Type': 'application/json'}))
 
+    @classmethod
+    def get_register_token(cls, config, cancelled: threading.Event) -> tuple[str, str]:
+        host, _ = cls._account_key(config)
+        jwt = cls._jwt_for(config)
+        if not jwt:
+            raise ValueError('Sign in to this server and account first.')
+
+        def request(jwt_token):
+            return cls._request_token(Request(f'{host}/api/user/register-token', data=b'',
+                                              headers={'Authorization': f'Bearer {jwt_token}'}))
+
+        if cancelled.is_set():
+            return '', jwt
         try:
-            import urllib.request
+            return request(jwt), jwt
+        except HTTPError as error:
+            if error.code != 401:
+                raise
+            error.close()
+        if cancelled.is_set():
+            return '', jwt
+        jwt = cls._login_token(config)
+        return ('' if cancelled.is_set() else request(jwt)), jwt
 
-            base_url = f"http://{host}" if not host.startswith('http') else host
-            login_url = f"{base_url}/api/login"
+    def _remember_registration_jwt(self, jwt):
+        applied = self._applied
+        if not applied or not jwt or jwt == self._jwt_for(applied.config):
+            return
+        account = self._account_key(applied.config)
+        previous = self._jwt_for(applied.config)
+        self._applied = replace(applied, config={**applied.config, 'jwt_token': jwt, 'jwt_identity': list(account)})
+        if account == self._form_account() == self._account_key(self.config) and self._jwt_for(self.config) == previous:
+            self.config.update(jwt_token=jwt, jwt_identity=list(account))
+            self.save_config(backup=False)
+        self.fetch_membership_data()
 
-            login_data = {
-                'username': username,
-                'password': password,
-                'captcha': True
-            }
-
-            data = json.dumps(login_data).encode('utf-8')
-            req = urllib.request.Request(login_url, data=data, method='POST')
-            req.add_header('Content-Type', 'application/json')
-
-            with urllib.request.urlopen(req, timeout=10) as response:
-                result = json.loads(response.read().decode('utf-8'))
-                if response.status == 200 or response.status == 201:
-                    new_token = result['token']
-                    self.config['jwt_token'] = new_token
-                    self.save_config(backup=False)
-                    self.starfire_log("✓ JWT已过期，已自动重新登录获取新token", "green")
-                    return new_token
-                else:
-                    self.starfire_log(f"❌ 自动重新登录失败: {result.get('message', '登录失败')}", "red")
-                    return None
-        except urllib.error.HTTPError as e:
-            if e.code == 401:
-                self.starfire_log("❌ 自动重新登录失败: 账号或密码错误（服务器已拒绝），请在界面重新登录", "red")
-            else:
-                self.starfire_log(f"❌ 自动重新登录失败: HTTP {e.code}", "red")
-            return None
-        except Exception as e:
-            self.starfire_log(f"❌ 自动重新登录失败: {str(e)}", "red")
-            return None
-
-    def get_register_token(self):
-        """从服务器获取注册token（注册token是一次性的，每次都要重新获取）"""
-        jwt_token = self.config.get('jwt_token', '')
-        host = self.host_entry.get().strip()
-        
-        if not jwt_token:
-            self.starfire_log("❌ 未登录，无法获取注册token", "red")
-            return None
-        
-        try:
-            import urllib.request
-            import urllib.error
-            
-            base_url = f"http://{host}" if not host.startswith('http') else host
-            token_url = f"{base_url}/api/user/register-token"
-            
-            req = urllib.request.Request(token_url,method="POST",data=b'')
-            req.add_header('Authorization', f'Bearer {jwt_token}')
-            
-            with urllib.request.urlopen(req, timeout=10) as response:
-                result = json.loads(response.read().decode('utf-8'))
-                
-                if response.status == 200 or response.status == 201:
-                    token = result['token']
-                    self.starfire_log(f"✓ 获取注册token成功", "green")
-                    return token
-                else:
-                    error_msg = result.get('message', '获取token失败')
-                    self.starfire_log(f"❌ {error_msg}", "red")
-                    return None
-                    
-        except urllib.error.HTTPError as e:
-            # JWT过期（401）时，自动重新登录获取新JWT，再重试获取注册token
-            if e.code == 401:
-                self.starfire_log("⚠️ JWT已过期，尝试自动重新登录...", "orange")
-                new_jwt = self._refresh_jwt_token()
-                if new_jwt:
-                    return self.get_register_token()
-            else:
-                self.starfire_log(f"❌ 获取注册token失败: HTTP {e.code}", "red")
-            return None
-        except Exception as e:
-            self.starfire_log(f"❌ 获取注册token失败: {str(e)}", "red")
-            return None
-
-    def get_all_available_models(self):
-        """返回所有可用模型及其引擎类型的字典 {model_name: engine}"""
-        models = {}
-        
-        # 获取ollama当前在线运行的模型（使用 ollama ps）
-        try:
-            result = subprocess.run(
-                ["ollama", "ps"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                creationflags=SUBPROCESS_FLAGS
-            )
-            if result.returncode == 0:
-                lines = result.stdout.strip().split('\n')
-                for line in lines[1:]:
-                    parts = line.split()
-                    if parts:
-                        models[parts[0]] = 'ollama'
-        except Exception as e:
-            self.starfire_log(f"❌ 获取Ollama模型列表失败: {str(e)}", "red")
-
-        # 获取所有启用代理后端的模型，同名模型自然去重
-        for backend in self.get_proxy_backends(enabled_only=True):
-            try:
-                base_url = backend['base_url'].rstrip('/')
-                models_url = f"{base_url}/models"
-                import urllib.request
-                req = urllib.request.Request(models_url)
-                req.add_header('Authorization', f"Bearer {backend['api_key']}")
-                with urllib.request.urlopen(req, timeout=10) as response:
-                    data = json.loads(response.read().decode('utf-8'))
-                    if 'data' in data:
-                        for m in data['data']:
-                            models[m['id']] = 'openai'
-                    elif 'models' in data:
-                        for m in data['models']:
-                            models[m] = 'openai'
-            except Exception as e:
-                self.starfire_log(f"❌ 获取代理后端 {backend['name']} 模型失败: {str(e)}", "red")
-
-        return models
-    
     def open_model_price_window(self):
         """打开模型配置窗口"""
+        if self.model_price_window is not None:
+            self.model_price_window.lift()
+            return
+        self._model_price_rows = []
         # 创建新窗口
         price_window = tk.Toplevel(self.root)
         price_window.title(self._text("模型配置", "Model Configuration"))
@@ -2322,8 +2427,8 @@ class StarFireAPP:
         ttk.Label(
             info_frame,
             text=self._text(
-                "💡 默认不注册任何模型。请选择模型并配置价格；Ollama 普通模型仅显示运行中的模型。",
-                "💡 No models are registered by default. Select models and configure pricing; regular Ollama models must be running."
+                "请选择要注册的模型。托管模式会在注册前加载所选对话模型，外部模式请先运行模型。",
+                "Select models to register. Managed mode loads selected chat models before registration. In external mode, run chat models first."
             ),
             foreground="blue",
             font=("Arial", 9),
@@ -2337,7 +2442,7 @@ class StarFireAPP:
         ttk.Button(
             button_frame,
             text=self._text("🔄 刷新模型", "🔄 Refresh Models"),
-            command=lambda: self.refresh_model_price_list(tree, price_window)
+            command=lambda: self.refresh_model_price_list(tree)
         ).pack(side=tk.LEFT, padx=5)
         
         ttk.Button(
@@ -2435,18 +2540,21 @@ class StarFireAPP:
         refresh_widget_texts(price_window, self.i18n)
 
         # 加载模型列表
-        self.refresh_model_price_list(tree, price_window)
+        self.refresh_model_price_list(tree)
 
         # 关闭窗口时自动保存并发送
         def on_close():
-            self.save_all_model_prices(tree, price_window, auto=True)
+            if not self.save_all_model_prices(tree, price_window, auto=True):
+                return
+            self._price_request = None
+            self._model_price_rows = []
             self.model_price_tree = None
             self.model_price_window = None
             price_window.destroy()
         price_window.protocol("WM_DELETE_WINDOW", on_close)
 
     def set_model_rows_registered(self, tree, registered, all_rows=False):
-        rows = tree.get_children() if all_rows else tree.selection()
+        rows = self._model_price_rows if all_rows else tree.selection()
         if not rows:
             return
         status = self._text("已选择", "Selected") if registered else self._text("未选择", "Not selected")
@@ -2454,7 +2562,8 @@ class StarFireAPP:
         for item in rows:
             values = list(tree.item(item)['values'])
             values[0] = status
-            tree.item(item, values=values, tags=(tag,))
+            configured = 'configured' in tree.item(item, 'tags')
+            tree.item(item, values=values, tags=(tag, 'configured') if configured else (tag,))
         # 注册状态变化后重新过滤（"仅显示已注册"开关可能需要更新可见性）
         self.filter_model_price_tree(tree)
 
@@ -2462,41 +2571,64 @@ class StarFireAPP:
         """根据搜索框和"仅显示已注册"开关过滤模型列表"""
         keyword = self.model_price_search_var.get().strip().lower() if hasattr(self, 'model_price_search_var') else ''
         registered_only = self.model_price_show_registered_only.get() if hasattr(self, 'model_price_show_registered_only') else False
-        selected_text = self._text("已选择", "Selected")
-
-        for item in tree.get_children():
+        for item in self._model_price_rows:
             values = tree.item(item)['values']
             model_name = str(values[1]).lower()
-            is_registered = values[0] == selected_text
+            is_registered = 'registered' in tree.item(item, 'tags')
 
             match_keyword = keyword in model_name
             match_filter = (not registered_only) or is_registered
 
             if match_keyword and match_filter:
-                # 重新 attach（如果之前被 detach 了）
-                try:
-                    tree.reattach(item, '', tk.END)
-                except Exception:
-                    pass
+                tree.reattach(item, '', tk.END)
             else:
                 tree.detach(item)
     
-    def refresh_model_price_list(self, tree, window):
-        """刷新模型价格列表"""
-        # 清空现有数据
-        for item in tree.get_children():
-            tree.delete(item)
-        
-        # 获取模型列表（字典：{model_name: engine}）
-        models_dict = self.get_all_available_models()
-        
-        if not models_dict:
-            self._message('showwarning', "提示", "Notice", "未找到可用模型！", "No available models found.", parent=window)
+    def refresh_model_price_list(self, tree):
+        request = self._price_request = object()
+        revision = self._inventory_revision
+        config, owned = self._inventory_settings()
+
+        def refresh():
+            models, _, errors = self._read_inventory(config, owned)
+            self._post_ui(self._render_model_price_list, revision, request, tree, config, models, errors)
+
+        threading.Thread(target=refresh, daemon=True).start()
+
+    def _clear_model_price_rows(self, *, sync=False):
+        tree = self.model_price_tree
+        if tree is None:
+            return True
+        if self._model_price_rows:
+            if not self.save_all_model_prices(tree, self.model_price_window, auto=True, sync=sync):
+                return False
+            tree.delete(*self._model_price_rows)
+            self._model_price_rows = []
+        for widget in tree.winfo_children():
+            widget.destroy()  # Inline editors belong to rows that have just been replaced.
+        return True
+
+    def _render_model_price_list(self, revision, request, tree, config, models, errors):
+        if (self.quitting or revision != self._inventory_revision or request is not self._price_request
+                or tree is not self.model_price_tree):
             return
+        self._price_request = None
+        if not self._clear_model_price_rows(sync=True):
+            return
+        self._log_inventory_errors(errors)
+
+        models_dict = {}
+        for engine, entries in models.items():
+            for name in entries:
+                models_dict.setdefault(name, engine)
+        registered_models = set(self.config.get('registered_models', []))
+        for name in registered_models:
+            engine = model_engine(self.config, name, models_dict.get(name, ''))
+            if self._engine_in_mode(config, engine):
+                models_dict[name] = engine
         
         # 获取已保存的价格配置（确保是同一个引用，便于就地更新）
         model_prices = self.config.setdefault('model_prices', {})
-        registered_models = set(self.config.get('registered_models', []))
 
         # 全局默认价格（确保为字符串，便于显示）
         # 强制使用 3.8 和 8.3 作为默认值，忽略配置文件中的旧全局设置
@@ -2510,6 +2642,8 @@ class StarFireAPP:
         # 填充数据
         for model, engine in sorted(models_dict.items()):
             entry = model_prices.get(model, {})
+            if entry.get('engine', engine) != engine:
+                entry = {}
 
             ippm = str(entry.get('ippm', default_ippm)) if entry else default_ippm
             oppm = str(entry.get('oppm', default_oppm)) if entry else default_oppm
@@ -2522,12 +2656,14 @@ class StarFireAPP:
             if not cippm:
                 cippm = default_cippm
 
-            is_registered = model in registered_models
+            is_registered = model in registered_models and model_engine(self.config, model, engine) == engine
             registration = selected_text if is_registered else not_selected_text
             price_status = self._text("已设置", "Configured") if entry else self._text("默认，请设置", "Default - review")
             # 用 tag 标记注册状态，便于着色和过滤
             tag = 'registered' if is_registered else 'unregistered'
-            tree.insert("", tk.END, values=(registration, model, str(engine), ippm, oppm, cippm, price_status), tags=(tag,))
+            item = tree.insert('', tk.END, values=(registration, model, engine, ippm, oppm, cippm, price_status),
+                               tags=(tag, 'configured') if entry else (tag,))
+            self._model_price_rows.append(item)
 
         # 配置行颜色：已注册=浅绿底深绿字，未注册=浅灰底灰字
         tree.tag_configure('registered', background='#D1FAE5', foreground='#065F46')
@@ -2535,7 +2671,8 @@ class StarFireAPP:
 
         # 刷新后重新应用过滤
         self.filter_model_price_tree(tree)
-        self.starfire_log(f"✓ 已加载 {len(models_dict)} 个模型的价格配置", "green")
+        self.starfire_log(self._text('模型配置已列出 {n} 个模型。', 'Model Configuration lists {n} models.', n=len(models_dict)),
+                          None if models_dict else 'orange')
     
     def edit_model_price_inline(self, tree, event, parent_window):
         """在单元格内直接编辑模型价格"""
@@ -2585,17 +2722,15 @@ class StarFireAPP:
         
         def save_edit(event=None):
             new_value = edit_entry.get().strip()
-            try:
-                # 验证是有效数字
-                float(new_value)
-                values[col_index] = new_value
-                values[6] = self._text("已设置", "Configured")
-                tree.item(row_id, values=values)
-            except ValueError:
-                self._message('showerror', "错误", "Error", "请输入有效的数字！", "Enter a valid number.", parent=parent_window)
+            if not valid_model_price(new_value):
+                self._message('showerror', "错误", "Error", "请输入有限的非负价格。", "Enter a finite, non-negative price.", parent=parent_window)
                 edit_entry.focus()
                 return
-            
+            current = list(tree.item(row_id, 'values'))
+            current[col_index] = new_value
+            current[6] = self._text("已设置", "Configured")
+            tags = set(tree.item(row_id, 'tags')) | {'configured'}
+            tree.item(row_id, values=current, tags=tuple(tags))
             confirm_btn.destroy()
             edit_entry.destroy()
         
@@ -2610,258 +2745,105 @@ class StarFireAPP:
         edit_entry.bind('<Return>', save_edit)
         edit_entry.bind('<Escape>', cancel_edit)
     
-    def edit_model_price(self, tree, event):
-        """编辑模型价格（旧方法，保留以防万一）"""
-        region = tree.identify("region", event.x, event.y)
-        if region != "cell":
-            return
-        
-        column = tree.identify_column(event.x)
-        row_id = tree.identify_row(event.y)
-        
-        if not row_id or column in ("#1", "#2"):  # 不允许编辑模型名称和引擎
-            return
-        
-        # 获取当前值
-        values = list(tree.item(row_id)['values'])
-        col_index = int(column[1:]) - 1
-        current_value = values[col_index]
-        
-        # 创建编辑框
-        bbox = tree.bbox(row_id, column)
-        if not bbox:
-            return
-        
-        edit_window = tk.Toplevel(self.root)
-        edit_window.title(self._text("编辑价格", "Edit Price"))
-        edit_window.geometry("300x150")
-        edit_window.transient(self.root)
-        
-        frame = ttk.Frame(edit_window, padding="20")
-        frame.pack(fill=tk.BOTH, expand=True)
-        
-        model_name = values[0]
-        price_type = "输入价格" if col_index == 2 else "输出价格"
-        
-        ttk.Label(frame, text=f"模型: {model_name}", font=("Arial", 10, "bold")).pack(pady=5)
-        ttk.Label(frame, text=f"{price_type} (¥/M tokens):", font=("Arial", 9)).pack(pady=5)
-        
-        price_entry = ttk.Entry(frame, width=20, font=("Arial", 10))
-        price_entry.insert(0, str(current_value))
-        price_entry.pack(pady=10)
-        price_entry.focus()
-        
-        def save_price():
-            new_value = price_entry.get().strip()
-            try:
-                float(new_value)  # 验证是数字
-                values[col_index] = new_value
-                tree.item(row_id, values=values)
-                edit_window.destroy()
-            except ValueError:
-                self._message('showerror', "错误", "Error", "请输入有效的数字！", "Enter a valid number.", parent=edit_window)
-        
-        ttk.Button(frame, text="保存", command=save_price).pack(pady=5)
-        refresh_widget_texts(edit_window, self.i18n)
-        
-        price_entry.bind('<Return>', lambda e: save_price())
-    
-    def save_all_model_prices(self, tree, window, auto=False):
-        """保存所有模型价格到配置"""
-        model_prices = {}
-        registered_models = []
-        selected_text = self._text("已选择", "Selected")
-        configured_text = self._text("已设置", "Configured")
-        default_price_count = 0
-        for item in tree.get_children():
-            values = tree.item(item)['values']
-            if values[0] != selected_text:
-                continue
-            model_name = values[1]
-            registered_models.append(model_name)
-            if values[6] == configured_text:
-                model_prices[model_name] = {
-                    'engine': str(values[2]),
-                    'ippm': str(values[3]),
-                    'oppm': str(values[4]),
-                    'cippm': str(values[5])
-                }
-            else:
-                default_price_count += 1
-        self.config['registered_models'] = registered_models
-        self.config['model_prices'] = model_prices
-        self.save_config()
-        self.send_prices_to_starfire()
-        self.starfire_log(f"✓ 已选择注册 {len(registered_models)} 个模型", "green")
-        if default_price_count:
-            self.starfire_log(f"⚠️ {default_price_count} 个模型未设置价格，当前使用默认价格", "orange")
-        # 仅非自动保存时弹窗
-        if not auto:
-            self._message('showinfo', "成功", "Success", "已选择注册 {count} 个模型。", "Selected {count} models for registration.", parent=window, count=len(registered_models))
-    
-    def send_prices_to_starfire(self):
-        """通过TCP发送价格配置到starfire.exe"""
-        try:
-            model_prices = self.config.get('model_prices', {})
-            available_models = self.get_all_available_models()
-            registered_models = self.config.get('registered_models', [])
-            models_data = []
-            
-            for model_name in registered_models:
-                prices = model_prices.get(model_name, {})
-                models_data.append({
-                    'model': model_name,
-                    'engine': str(prices.get('engine') or available_models.get(model_name, 'ollama')),
-                    'ippm': str(prices.get('ippm', '3.8')),
-                    'oppm': str(prices.get('oppm', '8.3')),
-                    'cippm': str(prices.get('cippm', '1.0'))
-                })
-            if not registered_models:
-                self.starfire_log("⚠️ 当前未选择任何注册模型", "orange")
-            
-            message = {
-                'id': 'model_price_config',
-                'type': 'model_prices',
-                'timestamp': int(datetime.now().timestamp()),
-                'data': models_data
-            }
-            message_json = json.dumps(message, ensure_ascii=False)
-            self.pending_price_message = message_json
-            self.starfire_log(f"📋 准备发送的消息: {message_json[:200]}...", "gray")
-            
-            tcp_status = False
-            sent_count = 0
-            if self.tcp_server and hasattr(self.tcp_server, 'clients'):
-                with self.tcp_server.clients_lock:
-                    client_count = len(self.tcp_server.clients)
-                if client_count > 0:
-                    sent_count = self.tcp_server.send_to_all_clients(message_json)
-                    tcp_status = True
-            
-            # 统计各引擎的模型数量
-            engine_counts = {}
-            for model_data in models_data:
-                eng = model_data['engine']
-                engine_counts[eng] = engine_counts.get(eng, 0) + 1
-            
-            engine_info = ', '.join([f"{eng}:{cnt}" for eng, cnt in engine_counts.items()])
-            
-            if tcp_status and sent_count > 0:
-                self.starfire_log(f"✓ 价格配置已通过TCP发送到 {sent_count} 个客户端 (模型: {len(models_data)}, 引擎: {engine_info})", "green")
-            else:
-                self.starfire_log(f"✓ 价格配置已缓存，等待TCP客户端连接 (模型: {len(models_data)}, 引擎: {engine_info})", "blue")
-        except Exception as e:
-            self.starfire_log(f"❌ 准备价格配置失败: {str(e)}", "red")
-            self.starfire_log(f"详细错误: {traceback.format_exc()}", "red")
+    def save_all_model_prices(self, tree, window, auto=False, *, sync=True):
+        prices = dict(self.config.get('model_prices', {}))
+        engines = dict(self.config.get('model_engines', {}))
+        selected = dict.fromkeys(self.config.get('registered_models', []))
+        selected_count = 0
+        for item in self._model_price_rows:
+            _, name, engine, ippm, oppm, cippm, _ = map(str, tree.item(item, 'values'))
+            tags = tree.item(item, 'tags')
+            registered = 'registered' in tags
+            saved_engine = model_engine(self.config, name, engine)
+            if 'configured' in tags and (registered or name not in selected or saved_engine == engine):
+                if not all(map(valid_model_price, (ippm, oppm, cippm))):
+                    self._message('showerror', '错误', 'Error', '{model} 的价格必须为有限非负数。',
+                                  '{model} requires finite, non-negative prices.', parent=window, model=name)
+                    return False
+                prices[name] = {'engine': engine, 'ippm': ippm, 'oppm': oppm, 'cippm': cippm}
+            elif registered and prices.get(name, {}).get('engine', engine) != engine:
+                prices.pop(name)
+            if registered:
+                selected[name] = None
+                engines[name] = engine
+                selected_count += 1
+            elif saved_engine == engine:
+                selected.pop(name, None)
 
-    def send_proxy_backends_to_starfire(self):
-        backends = self.get_proxy_backends(enabled_only=True)
-        message = json.dumps({
-            'type': 'proxy_backends',
-            'data': backends,
-            'timestamp': int(time.time() * 1000),
-        }, ensure_ascii=False)
-        self.pending_backend_message = message
-        if self.tcp_server and self.tcp_server.get_client_count() > 0:
-            sent = self.tcp_server.send_to_all_clients(message)
-            self.starfire_log(f"✓ 已同步 {len(backends)} 个启用的代理后端到 {sent} 个客户端", "green")
-            return sent
-        self.starfire_log(f"✓ 已缓存 {len(backends)} 个代理后端配置，等待客户端连接", "blue")
-        return 0
-    
+        fields = {'registered_models': list(selected), 'model_prices': prices, 'model_engines': engines}
+        changed = any(self.config.get(key) != value for key, value in fields.items())
+        if changed:
+            self.config.update(fields)
+            self.save_config(backup=not auto)
+        applied = self._editable_registration() if sync and self._model_price_rows else None
+        if applied is not None:
+            self._apply_live_configuration(applied, fields, 'model_prices')
+        if changed or not auto:
+            notice = self._text('已保存模型配置，当前列表选择 {n} 个模型。', 'Model configuration saved. {n} models selected in this list.', n=selected_count)
+            if self.model_mode_var.get() == 'ollama' and self.ollama_managed_var.get():
+                notice += self._text(' 下次启动算力注册时自动预热所选对话模型。', ' Selected chat models warm up next time registration starts.')
+            self.starfire_log(notice, 'green')
+            if not auto:
+                self._message('showinfo', '成功', 'Success', '{notice}', '{notice}', parent=window, notice=notice)
+        return True
+
     def on_closing(self):
-        """窗口关闭事件：默认最小化到系统托盘，而非退出程序"""
-        """窗口关闭事件"""
-        if platform.system() == "Darwin":
-            # macOS：直接退出，用户可以使用 Cmd+Q
-            self._do_real_quit()
+        if self.quitting:
             return
-        # 若托盘不可用或用户已确认退出，则执行真正的清理退出
-        if not TRAY_AVAILABLE or self.quitting:
+        response = self._message(
+            'askyesnocancel', '关闭窗口', 'Close Window',
+            '是 = 最小化，保持后台运行\n否 = 停止算力注册并退出\n取消 = 返回窗口',
+            'Yes = Minimize and keep running\nNo = Stop registration and quit\nCancel = Return to the window',
+            parent=self.root,
+        )
+        if response is True:
+            self._minimize_to_tray()
+        elif response is False:
             self._do_real_quit()
-            return
-
-        # Starfire 正在运行时，提示用户确认是否最小化
-        if self.starfire_running:
-            response = self._message(
-                'askyesnocancel',
-                "关闭窗口", "Close Window",
-                "Starfire 正在运行中。\n\n是 = 最小化到系统托盘（后台继续运行）\n否 = 完全退出程序（停止算力注册）\n取消 = 返回程序",
-                "Starfire is running.\n\nYes = Minimize to system tray (keep running)\nNo = Quit completely (stop registration)\nCancel = Return to app"
-            )
-            if response is None:
-                # 取消：不做任何事
-                return
-            if response is False:
-                # 否：完全退出
-                self._do_real_quit()
-                return
-            # 是：继续最小化到托盘
-
-        # 最小化到系统托盘
-        self._minimize_to_tray()
 
     def _minimize_to_tray(self):
-        """隐藏主窗口，驻留到系统托盘"""
-        try:
-            self.root.withdraw()
-            if self.tray_icon:
-                self.tray_icon.visible = True
-            # 仅在首次最小化时提示
-            if not getattr(self, '_tray_notified', False):
-                self._tray_notified = True
-                self.starfire_log("📌 程序已最小化到系统托盘，后台继续运行", "blue")
-        except Exception as e:
-            print(f"最小化到托盘失败: {e}")
-
-    def _restore_from_tray(self, icon=None, item=None):
-        """从系统托盘恢复主窗口"""
-        def _restore():
+        if self.tray_icon is not None and self._tray_ready.is_set():
             try:
-                self.root.deiconify()
-                self.root.lift()
-                self.root.focus_force()
-                if self.tray_icon:
-                    # 窗口可见后隐藏托盘图标（保持单实例视觉）
-                    self.tray_icon.visible = False
-            except Exception as e:
-                print(f"从托盘恢复失败: {e}")
-        # pystray 回调在子线程，需通过 after 切回主线程
-        try:
-            self.root.after(0, _restore)
-        except Exception:
-            _restore()
+                self.tray_icon.visible = True
+                if _tray_icon_registered(self.tray_icon):
+                    self.root.withdraw()
+                    return
+                self.tray_icon.visible = False
+                self.starfire_log(self._text('托盘图标不可用，窗口将最小化到任务栏。',
+                                             'Tray icon unavailable. Minimizing to the taskbar.'), 'orange')
+            except (OSError, RuntimeError, ValueError, tk.TclError) as error:
+                self.starfire_log(self._text('无法最小化到托盘：{error}', 'Could not minimize to tray: {error}', error=error), 'orange')
+        self.root.iconify()
+
+    def _restore_from_tray(self):
+        if self.quitting:
+            return
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+        if self.tray_icon is not None:
+            self.tray_icon.visible = False
+
+    def _tray_stopped(self):
+        self.tray_icon = None
+        if not self.quitting and self.root.state() == 'withdrawn':
+            self.root.deiconify()
+            self.root.iconify()
 
     def _do_real_quit(self):
-        """执行真正的退出流程：停止所有服务并销毁窗口"""
-        self.user_stopped = True
+        if self.quitting:
+            return
         self.quitting = True
-        if self.restart_after_id is not None:
-            self.root.after_cancel(self.restart_after_id)
-            self.restart_after_id = None
+        self.stop_starfire()
 
-        # 停止TCP服务器
-        if hasattr(self, 'tcp_server'):
-            self.tcp_server.stop()
-
-        # 停止Starfire进程
-        if self.starfire_running and self.starfire_process:
-            try:
-                self.starfire_process.terminate()
-                self.starfire_process.wait(timeout=3)
-            except:
-                pass
-
-        # 停止系统托盘图标
-        if self.tray_icon:
-            try:
+    def _finish_quit(self):
+        self._closed = True
+        self.tcp_server.stop()
+        try:
+            if self.tray_icon is not None:
                 self.tray_icon.stop()
-                self.tray_icon = None
-            except:
-                pass
-
-        # 关闭窗口
-        self.root.destroy()
+        finally:
+            self.root.destroy()
 
     def setup_tray_icon(self):
         """创建系统托盘图标（macOS 自动禁用）"""
@@ -2903,41 +2885,42 @@ class StarFireAPP:
         menu = pystray.Menu(
             pystray.MenuItem(
                 self._text("显示窗口", "Show Window"),
-                self._restore_from_tray,
+                lambda icon, item: self._post_ui(self._restore_from_tray),
                 default=True  # 双击触发
             ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 self._text("退出程序", "Quit"),
-                lambda icon, item: self.root.after(0, self._do_real_quit)
+                lambda icon, item: self._post_ui(self._do_real_quit)
             )
         )
 
-        self.tray_icon = pystray.Icon(
-            "StarFire_MaaS",
-            image,
-            self._text("StarFire MaaS 算力分享", "StarFire MaaS"),
-            menu
-        )
-        # 后台线程运行托盘图标，初始隐藏（关闭窗口时才显示）
-        self.tray_icon.visible = False
-        threading.Thread(target=self.tray_icon.run, daemon=True).start()
-    
-    def start_starfire(self, automatic=False):
-        if not automatic:
-            self.user_stopped = False
-            self.restart_attempt = 0
-            if self.restart_after_id is not None:
-                self.root.after_cancel(self.restart_after_id)
-                self.restart_after_id = None
-
-        host = self.host_entry.get().strip()
-        
-        is_valid, err_msg = validate_host(host)
-        if not is_valid:
-            self._message('showwarning', "提示", "Notice", "服务器地址格式错误: {error}\n\n正确格式示例:\n• http://111.228.58.164\n• https://chat.example.com\n• http://123.12.1.123:8080", "Invalid server URL: {error}\n\nExamples:\n• http://111.228.58.164\n• https://chat.example.com\n• http://123.12.1.123:8080", error=err_msg)
+        try:
+            icon = pystray.Icon('StarFire_MaaS', image, self._text('StarFire MaaS 算力分享', 'StarFire MaaS'), menu)
+        except (OSError, RuntimeError, ValueError) as error:
+            self.starfire_log(self._text('托盘不可用：{error}', 'System tray unavailable: {error}', error=error), 'orange')
             return
+        self.tray_icon = icon
 
+        def ready(icon):
+            if self._closed:
+                icon.stop()
+            else:
+                self._tray_ready.set()
+
+        def run_tray():
+            try:
+                # The default pystray setup shows the icon immediately.
+                icon.run(setup=ready)
+            except (OSError, RuntimeError, ValueError) as error:
+                self._post_ui(self.starfire_log, self._text('托盘不可用：{error}', 'System tray unavailable: {error}', error=error), 'orange')
+            finally:
+                self._tray_ready.clear()
+                self._post_ui(self._tray_stopped)
+
+        threading.Thread(target=run_tray, daemon=True).start()
+
+    def start_starfire(self):
         if not self.config.get('registered_models'):
             self._message(
                 'showwarning', "请先配置模型", "Configure Models First",
@@ -2945,250 +2928,326 @@ class StarFireAPP:
                 "No models are selected. Open Model Configuration, select at least one model, and save."
             )
             return
-
-        # 获取注册token（每次启动/重连都重新获取，注册token是一次性的）
-        token = self.get_register_token()
-        if not token:
-            if automatic:
-                # 自动重连模式下获取token失败（可能是临时网络问题），继续调度重试
-                self.starfire_log("❌ 获取注册token失败，稍后自动重试...", "orange")
-                self._schedule_starfire_restart()
-                return
-            self._message('showwarning', "配置不完整", "Incomplete Configuration", "请先登录以获取注册Token！", "Sign in to obtain a registration token.")
+        if self._service_cancel is not None or self._applied is not None or self.quitting:
             return
-
-        model_mode = self.model_mode_var.get()
-
-        if not host:
-            self._message('showwarning', "配置不完整", "Incomplete Configuration", "请填写服务器地址！", "Enter the server URL.")
-            return
-        
-        # 代理模式需要额外检查配置
-        if model_mode == 'proxy':
-            proxy_backends = self.get_proxy_backends(enabled_only=True)
-            if not proxy_backends:
-                self._message('showwarning', "配置不完整", "Incomplete Configuration", "代理模式需要配置 Base URL 和 API Key！", "Proxy mode requires a Base URL and API Key.")
-                return
-            proxy_url = proxy_backends[0]['base_url']
-            proxy_key = proxy_backends[0]['api_key']
-            is_valid, err_msg = validate_url(proxy_url)
-            if not is_valid:
-                self._message('showwarning', "提示", "Notice", "Base URL格式错误: {error}\n\n正确格式示例:\n• https://chat.example.com/v1\n• http://123.12.1.123:8080/v1\n• https://chat.example.com/v1/\n• http://123.12.1.123:8080/chat/v1/", "Invalid Base URL: {error}\n\nExamples:\n• https://chat.example.com/v1\n• http://123.12.1.123:8080/v1\n• https://chat.example.com/v1/\n• http://123.12.1.123:8080/chat/v1/", error=err_msg)
-                return
-        
-        #starfire_exe = "starfire.exe" if platform.system() == "Windows" else "./starfire"
-        # 改为：
-        if platform.system() == "Windows":
-            starfire_exe = get_resource_path("starfire.exe")
-        else:
-            starfire_exe = get_resource_path("starfire")
-        
-        if not os.path.exists(starfire_exe):
-            self._message('showerror', "文件不存在", "File Not Found", "未找到 {path}\n请将 starfire 可执行文件放在程序同一目录下", "Could not find {path}\nPlace the starfire executable in the application folder.", path=starfire_exe)
-            return
-        
         try:
             self._sync_form_to_config()
-            self.save_config(backup=False)
-
-            # 基础命令参数（不传递ippm/oppm，价格由配置文件通过TCP发送）
-            cmd = [
-                starfire_exe,
-                "-host", host,
-                "-token", token,
-                "-config", os.path.abspath(self.config_file)
-            ]
-            
-            # 根据模型模式添加额外参数
-            if model_mode == 'proxy':
-                cmd.extend([
-                    "-engine", "all"
-                ])
-            
-            self.starfire_log("=" * 50, "blue")
-            self.starfire_log(f"正在启动 Starfire 算力注册...", "blue")
-            self.starfire_log(f"模型模式: {model_mode}", "blue")
-            self.starfire_log(f"服务器: {host}", "blue")
-            if model_mode == 'proxy':
-                self.starfire_log(f"代理地址: {proxy_url}", "blue")
-            self.starfire_log(f"价格将通过TCP从配置文件同步", "blue")
-            
-            # 设置环境变量
-            env = os.environ.copy()
-            ollama_parallel = self.ollama_num_parallel_entry.get().strip()
-            if ollama_parallel and model_mode == 'ollama':
-                env['OLLAMA_NUM_PARALLEL'] = ollama_parallel
-                self.starfire_log(f"并发请求数: {ollama_parallel}", "blue")
-            
-            self.starfire_log("=" * 50, "blue")
-            
-            if platform.system() == "Windows":
-                self.starfire_process = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    bufsize=0,
-                    creationflags=SUBPROCESS_FLAGS,
-                    env=env
-                )
-            else:
-                self.starfire_process = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
-                    universal_newlines=True,
-                    env=env
-                )
-            
-            self.starfire_running = True
-            self.starfire_started_at = time.monotonic()
-            
-            self.start_starfire_btn.config(state=tk.DISABLED)
-            self.stop_starfire_btn.config(state=tk.NORMAL)
-            self.starfire_status_label.config(
-                text=self._text(" ● 运行中 ", " ● Running "),
-                bg="#90EE90",
-                fg="darkgreen"
-            )
-            
-            self.starfire_log(f"✓ Starfire 进程已启动", "green")
-            self.starfire_log("开始接收日志输出...\n", "gray")
-            
-            # 自动准备价格配置，starfire.exe通过TCP连接后会自动发送
-            if model_mode == 'proxy':
-                self.send_proxy_backends_to_starfire()
-            self.send_prices_to_starfire()
-            self.starfire_log("✓ 价格配置已准备，等待starfire.exe连接后自动同步", "blue")
-            
-            threading.Thread(
-                target=self._read_starfire_output,
-                args=(self.starfire_process,),
-                daemon=True
-            ).start()
-            
-        except Exception as e:
-            self.starfire_log(f"✗ 启动失败: {str(e)}", "red")
-            self._message('showerror', "启动失败", "Startup Failed", "无法启动 Starfire:\n{error}", "Could not start StarFire:\n{error}", error=str(e))
-    
-    def _read_starfire_output(self, process):
-        return_code = None
-        try:
-            if platform.system() == "Windows":
-                while self.starfire_running and process:
-                    line_bytes = b''
-                    while self.starfire_running and process:
-                        byte = process.stdout.read(1)
-                        if not byte:
-                            if process.poll() is not None:
-                                break
-                            continue
-                        
-                        if byte == b'\n':
-                            break
-                        line_bytes += byte
-                    
-                    if line_bytes:
-                        line = None
-                        for encoding in ['utf-8', 'gbk', 'gb2312', 'latin1']:
-                            try:
-                                line = line_bytes.decode(encoding).rstrip()
-                                break
-                            except:
-                                continue
-                        
-                        if line is None:
-                            line = line_bytes.decode('utf-8', errors='ignore').rstrip()
-                        
-                        if line:
-                            # 检测收益消息
-                            is_income, amount, currency = parse_income_message(line)
-                            if is_income:
-                                self.starfire_log(line, "green")
-                                # 显示toast通知
-                                self.total_income += float(amount)
-                                self.show_income_toast(amount, currency)
-                            elif any(keyword in line.lower() for keyword in ['error', 'failed', '失败', '错误']):
-                                self.starfire_log(line, "red")
-                            elif any(keyword in line.lower() for keyword in ['success', 'connected', '成功', '连接']):
-                                self.starfire_log(line, "green")
-                            elif any(keyword in line.lower() for keyword in ['warning', '警告']):
-                                self.starfire_log(line, "orange")
-                            elif any(keyword in line.lower() for keyword in ['info', '信息', 'request', '请求']):
-                                self.starfire_log(line, "blue")
-                            else:
-                                self.starfire_log(line)
-                    
-                    if process.poll() is not None:
-                        break
-            else:
-                while self.starfire_running and process:
-                    line = process.stdout.readline()
-                    
-                    if line:
-                        line = line.rstrip()
-                        
-                        # 检测收益消息
-                        is_income, amount, currency = parse_income_message(line)
-                        if is_income:
-                            self.starfire_log(line, "green")
-                            # 显示toast通知
-                            self.total_income += float(amount)
-                            self.show_income_toast(amount, currency)
-                        elif any(keyword in line.lower() for keyword in ['error', 'failed', '失败', '错误']):
-                            self.starfire_log(line, "red")
-                        elif any(keyword in line.lower() for keyword in ['success', 'connected', '成功', '连接']):
-                            self.starfire_log(line, "green")
-                        elif any(keyword in line.lower() for keyword in ['warning', '警告']):
-                            self.starfire_log(line, "orange")
-                        elif any(keyword in line.lower() for keyword in ['info', '信息', 'request', '请求']):
-                            self.starfire_log(line, "blue")
-                        else:
-                            self.starfire_log(line)
-                    elif process.poll() is not None:
-                        break
-            
-            if process:
-                return_code = process.poll()
-                self.starfire_log("\n" + "=" * 50, "gray")
-                
-                if return_code == 0:
-                    self.starfire_log(f"✓ Starfire 已正常停止 (退出码: {return_code})", "green")
-                elif return_code == 2:
-                    # starfire.exe 以退出码 2 表示注册凭证永久失效（服务器重启丢失内存
-                    # 注册token / 替换token已被使用）。此时需要用 JWT 重新换取注册token
-                    # 再重启进程，而不是按普通异常退出做指数退避。
-                    self.starfire_log("⚠️ 注册凭证已失效 (退出码: 2)，将重新获取注册token后自动重连...", "orange")
-                else:
-                    self.starfire_log(f"✗ Starfire 异常退出 (退出码: {return_code})", "red")
-                
-                self.starfire_log("=" * 50, "gray")
-                
-        except Exception as e:
-            self.starfire_log(f"\n✗ 读取输出时出错: {str(e)}", "red")
-        finally:
-            self.root.after(0, self._reset_starfire_ui)
-            if not self.user_stopped and return_code not in (None, 0):
-                if return_code == 2:
-                    # 注册凭证失效：立即重新获取注册token并重启（不走指数退避，
-                    # 避免服务器重启后客户端长时间离线）。
-                    self.root.after(0, self._restart_with_fresh_token)
-                else:
-                    self.root.after(0, self._schedule_starfire_restart)
-
-    def _restart_with_fresh_token(self):
-        """注册凭证失效（starfire.exe 退出码 2）后的重连入口：
-        重新用 JWT 换取一次性注册token（JWT 过期时 get_register_token 内部会
-        自动用保存的账号密码重新登录），成功后立即重启 starfire.exe。"""
-        if self.user_stopped or self.starfire_running:
+            config = deepcopy(self.config)
+            config['host'], config['username'] = self._account_key(config)
+            valid, error = validate_host(config['host'])
+            if not valid:
+                raise ValueError(error)
+            if not self._jwt_for(config):
+                raise ValueError(self._text("请先登录此服务器上的账号。", "Sign in to this account on the configured server first."))
+            if not self.tcp_server.running:
+                raise RuntimeError(self._text("桌面 TCP 服务未启动，请检查端口 19527。", "The desktop TCP service is unavailable. Check port 19527."))
+            if config['model_mode'] not in ('ollama', 'proxy'):
+                raise ValueError(self._text("请选择 Ollama 或代理模式。", "Choose Ollama or proxy mode."))
+            if config['model_mode'] == 'proxy':
+                backends = self.get_proxy_backends(enabled_only=True, config=config)
+                for backend in backends:
+                    valid, error = validate_url(backend['base_url'])
+                    if not valid:
+                        raise ValueError(f"{backend['name']}: {error}")
+                config['proxy_backends'] = backends
+            self._select_registration_models(config)
+            if not config['registered_models']:
+                raise ValueError(self._text('请刷新模型列表，并在「模型配置」中为当前模式选择至少一个模型。',
+                                            'Refresh the model list and select at least one model for this mode in Model Configuration.'))
+            endpoint, parallel = self._ollama_settings(config)
+            model_price_payload(config)
+            settings = RegistrationSettings('', config, endpoint, parallel)
+            if settings.mode == 'proxy' and not backends and not settings.ollama_models:
+                raise ValueError(self._text("请先添加并启用代理后端。", "Add and enable a proxy backend first."))
+            executable = get_resource_path('starfire.exe' if os.name == 'nt' else 'starfire')
+            if not Path(executable).is_file():
+                raise FileNotFoundError(self._text("未找到节点程序 {path}。", "Node executable not found at {path}.", path=executable))
+        except (OSError, RuntimeError, ValueError) as error:
+            self._report_service_error(error)
             return
-        if self.restart_after_id is not None:
-            self.root.after_cancel(self.restart_after_id)
-            self.restart_after_id = None
+        self.save_config(backup=False)
+        self._applied = replace(settings, executable=executable)
+        self.user_stopped = False
+        self.restart_attempt = 0
+        self._fast_token_retry_used = False
+        self.starfire_started_at = None
+        self.fetch_membership_data()
+        self._launch_applied()
 
-        self.starfire_log("🔄 正在重新获取注册token...", "blue")
-        self.start_starfire(automatic=True)
+    @staticmethod
+    def _ollama_settings(config):
+        if config['model_mode'] == 'ollama' and config.get('ollama_managed') is True:
+            return MANAGED_URL, parse_parallel(str(config.get('ollama_num_parallel') or '1'))
+        if node_engine(config) == 'openai':
+            return None, 0
+        return external_url(config), 0
+
+    @staticmethod
+    def _select_registration_models(config):
+        config['registered_models'] = [
+            name for name in config['registered_models'] if StarFireAPP._engine_in_mode(config, model_engine(config, name))
+        ]
+
+    @staticmethod
+    def _engine_in_mode(config, engine):
+        scope = node_engine(config)
+        if engine == 'ollama':
+            return scope in ('ollama', 'all')
+        return scope in ('openai', 'all') and engine in ('openai', 'anthropic', 'responses')
+
+    def _launch_applied(self, automatic=False):
+        if self._applied is None or self.user_stopped or self.quitting or self._service_cancel is not None:
+            return
+        self._process_generation += 1
+        self._gateway_online = False
+        self.starfire_log(self._text('{source} 节点准备注册，已选择 {count} 个模型。',
+                                     'Preparing {source} registration with {count} selected models.',
+                                     source='Proxy' if self._applied.mode == 'proxy' else 'Ollama',
+                                     count=len(self._applied.config['registered_models'])))
+        self._cache_node_configuration(self._applied)
+        self._begin_service_action('recover' if automatic else 'register', self._launch_starfire,
+                                   self._applied, self._process_generation)
+
+    def _begin_service_action(self, action, operation, *args):
+        cancelled = threading.Event()
+        self._service_cancel = cancelled
+        self._service_action = action
+        self._inventory_revision += 1
+        self._update_service_controls()
+
+        def work():
+            try:
+                result = operation(cancelled, *args)
+            except Exception as error:
+                self._post_ui(self._finish_service_action, cancelled, None, error)
+            else:
+                self._post_ui(self._finish_service_action, cancelled, result, None)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_service_action(self, cancelled, result, error):
+        if cancelled is not self._service_cancel:
+            return
+        action = self._service_action
+        self._service_cancel = None
+        self._service_action = ''
+
+        if action == 'stop':
+            if error is not None:
+                self.quitting = False
+                self._report_service_error(error)
+                self._update_service_controls()
+                return
+            self._applied = None
+            self.starfire_running = False
+            self._gateway_online = False
+            self.starfire_log(self._text('停止完成。', 'Shutdown complete.'), 'green')
+            if self.quitting:
+                self._finish_quit()
+                return
+        elif cancelled.is_set() or self.quitting or (self.user_stopped and self._applied is not None):
+            if error is not None and not cancelled.is_set():
+                self.starfire_log(str(error), 'red')
+            self._begin_service_action('stop', self._stop_services)
+            return
+        elif action == 'daemon_exit':
+            if error is not None:
+                self._report_service_error(error)
+            if self._applied is not None:
+                self._schedule_starfire_restart()
+        elif action in ('register', 'recover'):
+            if error is not None or self.starfire_process is None:
+                if action == 'recover':
+                    self.starfire_log(str(error), 'red')
+                    self._schedule_starfire_restart()
+                else:
+                    self.user_stopped = True
+                    if error is not None:
+                        self._report_service_error(error)
+                    self._begin_service_action('stop', self._stop_services)
+                    return
+            else:
+                self._remember_registration_jwt(result)
+                self.starfire_running = True
+                self.starfire_started_at = time.monotonic()
+                self.starfire_log(self._text("✓ 节点进程已启动", "✓ Node process started"), 'green')
+                threading.Thread(target=self._read_starfire_output,
+                                 args=(self.starfire_process, self._process_generation), daemon=True).start()
+        elif error is not None and not cancelled.is_set():
+            self._report_service_error(error)
+        elif result and not cancelled.is_set():
+            name, resident = result
+            self.starfire_log(self._text('✓ 已加载 {model}（保持 24 小时）', '✓ Loaded {model} (24-hour keep-alive)', model=name)
+                              if resident else self._text('✓ 已卸载 {model}', '✓ Unloaded {model}', model=name), 'green')
+
+        self._watch_owned_ollama()
+        self.load_models(refresh_prices=True)
+        self._probe_residency()
+        self._update_service_controls()
+
+    def _launch_starfire(self, cancelled, settings, generation):
+        self._stop_node()
+        api = self._prepare_ollama(settings.endpoint, settings.parallel, cancelled)
+        if api is not None and settings.ollama_models and not cancelled.is_set():
+            if settings.parallel:
+                def on_load(name):
+                    self._progress(cancelled, '正在预热 {model}…', 'Warming up {model}…', model=name)
+
+                self._run_managed_warmup(cancelled, lambda: api.warm_selected(settings.ollama_models, cancelled, on_load))
+            else:
+                self._progress(cancelled, '正在检查外部 Ollama 对话模型的驻留状态…', 'Checking chat model residency on external Ollama…')
+                try:
+                    api.require_selected_resident(settings.ollama_models, cancelled)
+                except (OSError, HTTPException) as error:
+                    address = urlsplit(api.url).netloc.rsplit('@', 1)[-1]
+                    reason = self.i18n.translate_source(discovery_error(error))
+                    raise RuntimeError(self._text('检查外部 Ollama（{address}）失败。{reason} 请确认 ollama serve 已启动，并检查 OLLAMA_HOST。',
+                                                  'External Ollama check failed ({address}). {reason} Check that ollama serve is running and verify OLLAMA_HOST.',
+                                                  address=address, reason=reason)) from error
+            self._progress(cancelled, '所选 Ollama 模型已通过驻留检查。', 'Selected Ollama models passed the residency check.')
+        if cancelled.is_set():
+            return None
+        self._progress(cancelled, '正在获取节点注册凭证…', 'Requesting a node registration credential…')
+        token, jwt = self.get_register_token(settings.config, cancelled)
+        if cancelled.is_set():
+            return None
+        if settings.parallel and (self._owned_ollama is None or not self._owned_ollama.is_running()):
+            raise RuntimeError('Managed Ollama exited before node startup.')
+        runtime = TemporaryDirectory(prefix='starfire-applied-')
+        self._runtime_config = runtime
+        path = Path(runtime.name) / 'starfire_config.json'
+        payload = model_price_payload(settings.config)
+        config = {key: value for key, value in settings.config.items()
+                  if key not in ('username', 'password', 'jwt_token', 'jwt_identity', 'token')}
+        config['openai_only'] = node_engine(settings.config) == 'openai'
+        config['model_prices'] = {item['model']: {key: item[key] for key in ('engine', 'ippm', 'oppm', 'cippm')}
+                                  for item in payload}
+        try:
+            path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding='utf-8')
+            if not cancelled.is_set():
+                self.tcp_server.set_session(generation)
+                self.starfire_process = subprocess.Popen(
+                    settings.command(token, path, self.tcp_server.port), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=SUBPROCESS_FLAGS,
+                )
+        finally:
+            if self.starfire_process is None:
+                self._stop_node()
+        return jwt
+
+    def _progress(self, cancelled, chinese, english, **fields):
+        def display():
+            if self._service_cancel is cancelled and not cancelled.is_set():
+                self.starfire_log(self._text(chinese, english, **fields))
+
+        self._post_ui(display)
+
+    def _prepare_ollama(self, endpoint, parallel, cancelled):
+        if cancelled.is_set():
+            return None
+        owned = self._owned_ollama
+        if owned is not None and (owned.parallel != parallel or not owned.is_running()):
+            self._stop_owned_ollama()
+        if parallel:
+            if self._owned_ollama is None:
+                self._progress(cancelled, '正在启动托管 Ollama，并发数 {n}…', 'Starting managed Ollama with concurrency {n}…', n=parallel)
+                self._owned_ollama = ManagedOllama(parallel)
+                self._owned_ollama.start(cancelled)
+                self._progress(cancelled, '托管 Ollama 已就绪。', 'Managed Ollama is ready.')
+            return self._owned_ollama.api
+        return OllamaAPI(endpoint) if endpoint is not None else None
+
+    def _run_managed_warmup(self, cancelled, operation):
+        results = SimpleQueue()
+
+        def warm():
+            try:
+                operation()
+            except Exception as error:
+                results.put(error)
+            else:
+                results.put(None)
+
+        threading.Thread(target=warm, daemon=True).start()
+        while not cancelled.is_set():
+            try:
+                error = results.get(timeout=0.1)
+            except Empty:
+                continue
+            if error is not None:
+                raise error
+            return
+        # The stop action owns cleanup, including cancellations posted after warmup returns.
+
+    def _watch_owned_ollama(self):
+        owned = self._owned_ollama
+        if owned is None or owned is self._watched_ollama:
+            return
+        self._watched_ollama = owned
+
+        def watch():
+            self._post_ui(self._on_ollama_exit, owned, owned.wait_for_exit())
+
+        threading.Thread(target=watch, daemon=True).start()
+
+    def _on_ollama_exit(self, owned, code):
+        if owned is self._watched_ollama:
+            self._watched_ollama = None
+        if owned is not self._owned_ollama or self._service_cancel is not None or self.quitting:
+            return
+        self.starfire_log(self._text('托管 Ollama 已退出 ({code})', 'Managed Ollama exited ({code})', code=code), 'orange')
+        if self._applied is not None and not self.user_stopped:
+            self.starfire_running = False
+            self._begin_service_action('daemon_exit', self._stop_services)
+        else:
+            self.stop_starfire()
+
+    def _read_starfire_output(self, process, generation):
+        try:
+            if process.stdout is not None:
+                with process.stdout as output:
+                    for raw in output:
+                        try:
+                            line = raw.decode('utf-8').rstrip()
+                        except UnicodeDecodeError:
+                            line = raw.decode('gbk', errors='replace').rstrip()
+                        if event := node_log_event(line):
+                            self._post_ui(self._apply_node_event, generation, *event)
+        except OSError:
+            self._post_ui(self._apply_node_event, generation, 'read_error', '')
+        self._post_ui(self._on_node_exit, generation, process, process.wait())
+
+    def _apply_node_event(self, generation, kind, value):
+        if generation != self._process_generation or self.user_stopped:
+            return
+        if kind == 'income':
+            self._record_income(value)
+        elif kind == 'dispatch':
+            source = 'Ollama' if value == 'ollama' else f'Proxy ({value})'
+            self.starfire_log(self._text('正在向 {source} 转发请求。', 'Forwarding request to {source}.', source=source))
+        else:
+            zh, en, color = _NODE_MESSAGES[kind]
+            self.starfire_log(self._text(zh, en), color)
+            if kind in ('sent', 'online', 'disconnected'):
+                self._gateway_online = kind == 'online'
+                self._update_service_controls()
+
+    def _on_node_exit(self, generation, process, code):
+        if (generation != self._process_generation or process is not self.starfire_process or self.user_stopped
+                or self._service_action == 'daemon_exit'):
+            return
+        self.starfire_running = False
+        self._gateway_online = False
+        self.tcp_server.set_session(None)
+        self.starfire_log(self._text("节点进程已退出 ({code})", "Node process exited ({code})", code=code),
+                          'green' if code == 0 else 'orange')
+        if code == 0:
+            self.stop_starfire()
+        elif code == 2 and not self._fast_token_retry_used and self._service_cancel is None:
+            self._fast_token_retry_used = True
+            self._launch_applied(automatic=True)
+        else:
+            self._schedule_starfire_restart()
 
     def _schedule_starfire_restart(self):
         if self.user_stopped or self.restart_after_id is not None:
@@ -3196,6 +3255,8 @@ class StarFireAPP:
 
         if self.starfire_started_at and time.monotonic() - self.starfire_started_at >= 60:
             self.restart_attempt = 0
+            self._fast_token_retry_used = False
+        self.starfire_started_at = None
 
         delay = calculate_restart_delay(self.restart_attempt)
         self.restart_attempt += 1
@@ -3204,187 +3265,109 @@ class StarFireAPP:
         def restart():
             self.restart_after_id = None
             if not self.user_stopped and not self.starfire_running:
-                self.start_starfire(automatic=True)
+                if self._service_cancel is not None:
+                    self._schedule_starfire_restart()
+                else:
+                    self._launch_applied(automatic=True)
 
         self.restart_after_id = self.root.after(delay * 1000, restart)
-    
+
     def stop_starfire(self):
+        if self._service_action != 'stop' and (self._service_cancel is None or not self._service_cancel.is_set()):
+            self.starfire_log(self._text('正在停止服务…', 'Stopping services…'))
         self.user_stopped = True
         if self.restart_after_id is not None:
             self.root.after_cancel(self.restart_after_id)
             self.restart_after_id = None
+        if self._service_cancel is not None:
+            if self._service_action != 'stop':
+                self._service_cancel.set()
+            self._update_service_controls()
+        else:
+            self._begin_service_action('stop', self._stop_services)
 
-        if self.starfire_process:
+    def _stop_services(self, _cancelled):
+        self._stop_node()
+        self._stop_owned_ollama()
+
+    def _stop_node(self):
+        process = self.starfire_process
+        if process is not None and process.poll() is None:
+            process.terminate()
             try:
-                self.starfire_log("\n" + "=" * 50, "orange")
-                self.starfire_log("正在停止 Starfire...", "orange")
-                self.starfire_running = False
-                
-                self.starfire_process.terminate()
-                
-                try:
-                    self.starfire_process.wait(timeout=5)
-                    self.starfire_log("✓ Starfire 已正常停止", "green")
-                except subprocess.TimeoutExpired:
-                    self.starfire_log("强制终止 Starfire 进程...", "red")
-                    self.starfire_process.kill()
-                    self.starfire_process.wait()
-                    self.starfire_log("✓ Starfire 已强制停止", "orange")
-                
-                self.starfire_log("=" * 50 + "\n", "orange")
-                
-                self.starfire_process = None
-                self._reset_starfire_ui()
-                
-            except Exception as e:
-                self.starfire_log(f"✗ 停止时出错: {str(e)}", "red")
-    
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+        self.starfire_process = None
+        self.tcp_server.set_session(None)
+        if self._runtime_config is not None:
+            self._runtime_config.cleanup()
+            self._runtime_config = None
+
+    def _stop_owned_ollama(self):
+        if self._owned_ollama is not None:
+            self._owned_ollama.stop()
+            self._owned_ollama = None
+
+    def _report_service_error(self, error):
+        self.starfire_log(str(error), 'red')
+        if not self.quitting:
+            self._message('showerror', "操作失败", "Operation Failed", "{error}", "{error}", error=str(error))
+
     def handle_tcp_message(self, msg_type, content):
-        """处理TCP服务器接收到的消息"""
-        if msg_type == 'connect':
-            self.starfire_log(f"🔗 {content}", "blue")
+        if msg_type == 'disconnect':
+            self.starfire_log(self._text('节点已断开桌面 TCP 连接。', 'Node disconnected from desktop TCP.'))
+            return
+        if msg_type == 'error':
+            self.starfire_log(self._text('桌面 TCP 通信失败。', 'Desktop TCP communication failed.'), 'red')
+            return
+        if msg_type != 'message':
+            return
 
-            if self.pending_backend_message and self.tcp_server:
+        try:
+            data = json.loads(content)
+        except json.JSONDecodeError:
+            parsed, amount, _ = parse_income_message(content)
+            if parsed:
+                self._record_income(amount)
+                return
+            data = None
+
+        if isinstance(data, dict):
+            if data.get('type') == 'income' or ('type' not in data and 'total_income' in data):
+                self._record_income(data.get('amount'), data.get('total_income'), data.get('model'), data.get('usage'))
+                return
+            if data.get('type') == 'latency_exceeded':
                 try:
-                    sent_count = self.tcp_server.send_to_all_clients(self.pending_backend_message)
-                    if sent_count > 0:
-                        self.starfire_log(f"📤 已发送代理后端配置到 {sent_count} 个客户端", "green")
-                except Exception as e:
-                    self.starfire_log(f"❌ 发送代理后端配置失败: {str(e)}", "red")
-            
-            # 当客户端连接时，如果有待发送的价格配置，立即发送
-            if self.pending_price_message and self.tcp_server:
-                try:
-                    sent_count = self.tcp_server.send_to_all_clients(self.pending_price_message)
-                    if sent_count > 0:
-                        self.starfire_log(f"📤 已发送价格配置到 {sent_count} 个客户端", "green")
-                        # 发送成功后清空待发送消息（可选，根据需求决定是否每次连接都发送）
-                        # self.pending_price_message = None
-                    else:
-                        self.starfire_log(f"⚠️ 没有客户端接收价格配置", "orange")
-                except Exception as e:
-                    self.starfire_log(f"❌ 发送价格配置失败: {str(e)}", "red")
-                    
-        elif msg_type == 'disconnect':
-            self.starfire_log(f"🔌 {content}", "gray")
-        elif msg_type == 'error':
-            self.starfire_log(f"❌ {content}", "red")
-        elif msg_type == 'message':
-            # 输出原始消息用于调试
-            self.starfire_log(f"🔍 [DEBUG] 收到原始消息: {content}", "purple")
-            
-            # 解析收益消息
-            try:
-                # 尝试解析JSON格式
-                data = json.loads(content)
-                
-                # 输出解析后的数据
-                self.starfire_log(f"🔍 [DEBUG] 解析后数据类型: {type(data)}", "purple")
-                self.starfire_log(f"🔍 [DEBUG] 数据内容: {data}", "purple")
-                
-                # 支持Go语言发送的格式 - 优先检查是否有total_income字段
-                if 'total_income' in data:
-                    # 新格式: 包含total_income字段
-                    amount = float(data.get('amount', 0))
-                    total = float(data.get('total_income', 0))
-                    model = data.get('model', '')
-                    usage = data.get('usage', {})
-                    currency = '¥'
-                    
-                    # 调试日志
-                    self.starfire_log(f"🔍 解析收益: amount={amount}, total_income={total}", "gray")
-                    
-                    # 更新累计收益(直接使用服务端传来的total_income)
-                    self.total_income = total
-                    
-                    # 更新界面显示
-                    def _update_income_ui():
-                        self.total_income_label.config(text=f"{total:.6f} {currency}")
-                        self.latest_income_label.config(text=f"{amount:.6f} {currency}")
-                    self.root.after(0, _update_income_ui)
-                    
-                    # 显示toast通知
-                    self.show_income_toast(amount, currency, model, usage)
-                    
-                    # 记录日志
-                    log_msg = f"💰 收益到账: {amount:.6f} {currency}"
-                    if model:
-                        log_msg += f" (模型: {model})"
-                    if usage:
-                        tokens = usage.get('total_tokens', 0)
-                        if tokens:
-                            log_msg += f" [tokens: {tokens}]"
-                    self.starfire_log(log_msg, "green")
-                    self.starfire_log(f"📊 累计收益: {self.total_income:.6f} {currency}", "blue")
-                    
-                # 兼容旧格式: 只有type和amount,没有total_income
-                elif 'type' in data and data['type'] == 'income' and 'total_income' not in data:
-                    amount = data.get('amount', '0')
-                    currency = '¥'
-                    message = data.get('message', '')
-                    
-                    # 更新累计收益
-                    self.total_income += float(amount)
-                    
-                    # 更新界面显示
-                    def _update_income_ui():
-                        self.total_income_label.config(text=f"{self.total_income:.6f} {currency}")
-                        self.latest_income_label.config(text=f"{float(amount):.6f} {currency}")
-                    self.root.after(0, _update_income_ui)
-                    
-                    # 显示toast通知
-                    self.show_income_toast(amount, currency)
-                    
-                    # 记录日志
-                    log_msg = f"💰 收益到账: {amount} {currency}"
-                    if message:
-                        log_msg += f" ({message})"
-                    self.starfire_log(log_msg, "green")
-                elif 'type' in data and data['type'] == 'latency_exceeded':
-                    # 网络延迟过高，暂不采纳该用户的模型算力
-                    model = data.get('model', '')
-                    latency = data.get('latency', 0)
-                    limit = data.get('limit', 0)
-                    try:
-                        latency_ms = int(float(latency))
-                        limit_ms = int(float(limit))
-                    except (TypeError, ValueError):
-                        latency_ms, limit_ms = 0, 0
-                    self.starfire_log(
-                        f"⚠️ 网络延迟过高({latency_ms}ms > {limit_ms}ms)，暂不采纳模型算力"
-                        + (f" (模型: {model})" if model else ""),
-                        "orange"
-                    )
-                    # 显示toast通知
-                    ToastNotification(
-                        self.root,
-                        message=self._text(
-                            f"⚠️ 网络延迟过高({latency_ms}ms)，暂不采纳您的模型算力\n请检查网络环境后重试",
-                            f"⚠️ Network latency too high ({latency_ms}ms), your model compute is temporarily not adopted\nPlease check your network and retry"
-                        ),
-                        title=self._text("网络延迟过高", "High Network Latency"),
-                        duration=6000,
-                        toast_type="warning"
-                    )
-                else:
-                    # 其他类型的消息
-                    self.starfire_log(f"📨 收到消息: {content}", "blue")
-            except json.JSONDecodeError:
-                # 不是JSON格式,尝试文本解析
-                is_income, amount, currency = parse_income_message(content)
-                if is_income:
-                    self.total_income += float(amount)
-                    
-                    # 更新界面显示
-                    def _update_income_ui():
-                        self.total_income_label.config(text=f"{self.total_income:.6f} {currency}")
-                        self.latest_income_label.config(text=f"{float(amount):.6f} {currency}")
-                    self.root.after(0, _update_income_ui)
-                    
-                    self.show_income_toast(amount, currency)
-                    self.starfire_log(f"💰 收益到账: {amount} {currency}", "green")
-                else:
-                    self.starfire_log(f"📨 {content}", "blue")    
+                    latency, limit = (int(float(data[key])) for key in ('latency', 'limit'))
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    self.starfire_log(self._text('节点发来了无效延迟数据。', 'Node sent invalid latency data.'), 'orange')
+                    return
+                message = self._text('网络延迟过高（{ms} ms，上限 {limit} ms），暂不采纳模型算力。',
+                                     'Network latency is too high ({ms} ms, limit {limit} ms). Model sharing is paused.',
+                                     ms=latency, limit=limit)
+                self.starfire_log(message, 'orange')
+                ToastNotification(self.root, message, self._text('网络延迟过高', 'High Network Latency'), 6000, 'warning')
+                return
+        self.starfire_log(self._text('已忽略无法识别的节点消息。', 'Ignored an unrecognized node message.'), 'gray')
+
+    def _record_income(self, amount, total=None, model='', usage=None):
+        try:
+            amount = float(amount)
+            total = self.total_income + amount if total is None else float(total)
+            if not isfinite(amount) or not isfinite(total):
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            self.starfire_log(self._text('节点发来了无效收益金额。', 'Node sent an invalid income amount.'), 'orange')
+            return
+        self.total_income = total
+        self.latest_income_label.config(text=f'{amount:.6f} ¥')
+        self.total_income_label.config(text=f'{total:.6f} ¥')
+        self.starfire_log(self._text('💰 收益到账 {amount:.6f} ¥，累计 {total:.6f} ¥。',
+                                     '💰 Income received {amount:.6f} ¥. Total {total:.6f} ¥.', amount=amount, total=total), 'green')
+        self.show_income_toast(amount, '¥', model, usage)
+
     def show_income_toast(self, amount, currency, model='', usage=None):
         """显示收益通知"""
         currency = '¥'
@@ -3423,144 +3406,94 @@ class StarFireAPP:
             toast_type="money"
         )
     
-    def test_toast_notification(self):
-        """测试Toast通知效果"""
-        import random
-        
-        # 模拟不同类型的收益
-        test_types = [
-            ("15.80", "¥"),
-            ("23.50", "¥"),
-            ("8.20", "¥"),
-            ("42.00", "¥")
-        ]
-        
-        amount, currency = random.choice(test_types)
-        self.total_income += float(amount)
-        self.show_income_toast(amount, currency)
-        
-        # 同时在日志中显示
-        self.starfire_log(f"✓ 测试收益通知: {amount} {currency} (累计: {self.total_income:.2f} {currency})", "green")
-    
-    def _reset_starfire_ui(self):
-        self.start_starfire_btn.config(state=tk.NORMAL)
-        self.stop_starfire_btn.config(state=tk.DISABLED)
-        self.starfire_status_label.config(
-            text=self._text(" ● 未运行 ", " ● Stopped "),
-            bg="#D3D3D3",
-            fg="gray"
-        )
-        self.starfire_running = False
-    
-    def check_ollama(self):
-        """检查Ollama是否已安装 - 关键修复：添加 CREATE_NO_WINDOW"""
-        # 只在 ollama 模式下检查
-        if self.model_mode_var.get() != 'ollama':
-            return
-        
-        try:
-            result = subprocess.run(
-                ["ollama", "--version"], 
-                capture_output=True, 
-                text=True, 
-                timeout=5,
-                creationflags=SUBPROCESS_FLAGS  # ← 关键修复
-            )
-            
-            if result.returncode == 0:
-                version = result.stdout.strip()
-                self.status_label.config(
-                    text=self._text("✓ Ollama 已安装 ({version})", "✓ Ollama installed ({version})", version=version),
-                    foreground="green"
-                )
-                self.log(f"检测到 Ollama: {version}", "green")
-                self.load_models()
-            else:
-                self.show_install_prompt()
-        except FileNotFoundError:
-            self.show_install_prompt()
-        except Exception as e:
-            self.status_label.config(
-                text=self._text("✗ 检查失败: {error}", "✗ Check failed: {error}", error=str(e)),
-                foreground="red"
-            )
-            self.log(f"错误: {str(e)}", "red")
-    
-    def show_install_prompt(self):
-        # 只在ollama模式下显示安装提示
-        if self.model_mode_var.get() != 'ollama':
-            return
-        
-        self.status_label.config(
-            text=self._text("✗ 未检测到 Ollama", "✗ Ollama not detected"),
-            foreground="red"
-        )
-        self.log("未检测到 Ollama 安装", "red")
-        
-        response = self._message(
-            'askyesno',
-            "Ollama 未安装",
-            "Ollama Not Installed",
-            "未检测到 Ollama 安装。\n\n是否前往官网下载安装？",
-            "Ollama was not detected.\n\nOpen the official download page?"
-        )
-        
-        if response:
-            webbrowser.open("https://ollama.com/download")
-            self.log("已打开 Ollama 官网")
-    
+    def _inventory_settings(self):
+        config = deepcopy(self.config)
+        config['model_mode'] = self.model_mode_var.get()
+        config['ollama_managed'] = self.ollama_managed_var.get() and config['model_mode'] == 'ollama'
+        config['proxy_backends'] = self.get_proxy_backends(enabled_only=True, config=config)
+        return config, self._owned_ollama if config['ollama_managed'] else None
+
+    @staticmethod
+    def _inventory_api(config, owned):
+        if config['ollama_managed']:
+            return owned.api if owned is not None and owned.is_running() else None
+        return OllamaAPI(external_url(config))
+
+    @staticmethod
+    def _read_inventory(config, owned):
+        models, running, errors = {}, set(), []
+        mode = config['model_mode']
+        if StarFireAPP._engine_in_mode(config, 'ollama'):
+            try:
+                api = StarFireAPP._inventory_api(config, owned)
+                entries = api.models() if api else local_model_manifests()
+                models['ollama'] = {item['name']: item for item in entries}
+                if api:
+                    running = api.running()
+                elif not shutil.which('ollama'):
+                    errors.append(('Ollama', '未找到 Ollama 可执行文件。'))
+            except (OSError, HTTPException, ValueError, RuntimeError, KeyError) as error:
+                errors.append(('Ollama', discovery_error(error)))
+        if mode == 'proxy':
+            for index, backend in enumerate(config['proxy_backends'], 1):
+                try:
+                    base = backend['base_url'].rstrip('/')
+                    engine = backend.get('format', 'openai')
+                    headers = ({'x-api-key': backend['api_key'], 'anthropic-version': '2023-06-01'}
+                               if engine == 'anthropic' else {'Authorization': f"Bearer {backend['api_key']}"})
+                    url = base + ('/models' if base.endswith('/v1') else '/v1/models')
+                    with urlopen(Request(url, headers=headers), timeout=10) as response:
+                        payload = json.load(response)
+                    entries = payload.get('data', payload.get('models')) if isinstance(payload, dict) else None
+                    if not isinstance(entries, list):
+                        raise ValueError('Expected a model list.')
+                    names = [entry.get('id') if isinstance(entry, dict) else entry for entry in entries]
+                    models.setdefault(engine, {}).update({name: {} for name in names if isinstance(name, str) and name})
+                except (OSError, HTTPException, ValueError) as error:
+                    errors.append((f'Proxy #{index}', discovery_error(error)))
+        return models, running, errors
+
     def check_running_models(self):
-        """检查正在运行的模型 - 关键修复：添加 CREATE_NO_WINDOW"""
-        # 只在 ollama 模式下检查
-        if self.model_mode_var.get() != 'ollama':
+        if not self._closed:
+            self._probe_residency()
             self.root.after(5000, self.check_running_models)
+
+    def _probe_residency(self):
+        revision = self._inventory_revision
+        if (self.model_mode_var.get() != 'ollama' or self._residency_probe == revision
+                or self._service_cancel is not None or self.quitting):
             return
-        
-        try:
-            result = subprocess.run(
-                ["ollama", "ps"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                creationflags=SUBPROCESS_FLAGS  # ← 关键修复
-            )
-            
-            if result.returncode == 0:
-                lines = result.stdout.strip().split('\n')
-                old_running = self.running_models.copy()
-                self.running_models.clear()
-                
-                for line in lines[1:]:
-                    parts = line.split()
-                    if parts:
-                        model_name = parts[0]
-                        self.running_models.add(model_name)
-                
-                if old_running != self.running_models:
-                    self.update_model_colors()
-                    self.update_running_label()
-        except:
-            pass
-        
-        # 每 5 秒检查一次（降低频率）
-        self.root.after(5000, self.check_running_models)
+        self._residency_probe = revision
+        config, owned = self._inventory_settings()
+
+        def probe():
+            try:
+                api = self._inventory_api(config, owned)
+                running = api.running() if api else set()
+                error = None
+            except (OSError, HTTPException, ValueError, RuntimeError, KeyError) as exc:
+                running, error = set(), discovery_error(exc)
+            self._post_ui(self._finish_residency_probe, revision, running, error)
+
+        threading.Thread(target=probe, daemon=True).start()
+
+    def _finish_residency_probe(self, revision, running, error):
+        if self._residency_probe == revision:
+            self._residency_probe = None
+        if self.quitting or revision != self._inventory_revision:
+            return
+        if running != self.running_models:
+            self.running_models = running
+            self.update_model_colors()
+            self._update_service_controls()
+        self.update_running_label()
+        if error:
+            self.running_label.config(text=self._text('驻留状态不可用', 'Residency unavailable'), foreground='red')
     
     def update_running_label(self):
-        mode = self.model_mode_var.get()
-        if mode == 'proxy':
-            total = len(self.model_tree.get_children())
-            if total > 0:
-                self.running_label.config(text=f"● 代理模型 {total} 个")
-            else:
-                self.running_label.config(text="")
-        else:
-            if self.running_models:
-                running_list = ", ".join(list(self.running_models)[:2])
-                if len(self.running_models) > 2:
-                    running_list += f" +{len(self.running_models)-2}"
-                self.running_label.config(text=f"● {running_list}")
-            else:
-                self.running_label.config(text="")
+        names = sorted(self.running_models)
+        suffix = f' +{len(names)-2}' if len(names) > 2 else ''
+        self.running_label.config(text=f"● {', '.join(names[:2])}{suffix}" if names else '', foreground='green')
     
     def update_model_colors(self):
         mode = self.model_mode_var.get()
@@ -3568,9 +3501,8 @@ class StarFireAPP:
             values = self.model_tree.item(item)['values']
             if len(values) >= 2:
                 model_name = values[1]
-                # 代理模式下所有模型视为运行中
                 if mode == 'proxy':
-                    self.model_tree.item(item, tags=('running',))
+                    self.model_tree.item(item, tags=())
                 else:
                     if model_name in self.running_models:
                         self.model_tree.item(item, tags=('running',))
@@ -3580,213 +3512,123 @@ class StarFireAPP:
         self.model_tree.tag_configure('running', background='#90EE90', foreground='darkgreen')
         self.model_tree.tag_configure('idle', background='#D3D3D3', foreground='gray')
     
-    def load_models(self):
-        """加载已安装的模型列表 - 关键修复：添加 CREATE_NO_WINDOW"""
-        try:
-            for item in self.model_tree.get_children():
-                self.model_tree.delete(item)
-            
-            self.log("正在获取模型列表...")
+    def load_models(self, *, refresh_prices=False):
+        self._inventory_revision += 1
+        revision = self._inventory_revision
+        config, owned = self._inventory_settings()
+        source = 'Ollama' if config['model_mode'] == 'ollama' else 'Proxy'
+        status = self._text('正在刷新 {source} 模型列表…', 'Refreshing {source} model list…', source=source)
+        self.status_label.config(text=status, foreground='gray')
+        self.starfire_log(status)
+        tree = self.model_price_tree if refresh_prices else None
+        request = object()
+        if tree is not None:
+            self._price_request = request
 
-            mode = self.model_mode_var.get()
-            if mode == 'proxy':
-                # 使用代理接口获取模型
-                all_models = self.get_all_available_models()
-                models = [name for name, engine in all_models.items() if engine == 'openai']
-                if not models:
-                    self.log("代理模式下未获取到模型", "orange")
-                    self._message('showinfo', "提示", "Notice", "代理模式未获取到模型\n请检查 Base URL 与 API Key", "No proxy models were returned.\nCheck the Base URL and API Key.")
-                    return
+        def load():
+            models, running, errors = self._read_inventory(config, owned)
+            self._post_ui(self._render_inventory, revision, config, models, running, errors)
+            if tree is not None:
+                self._post_ui(self._render_model_price_list, revision, request, tree, config, models, [])
 
-                category_count = {}
-                for name in models:
-                    category = self.get_model_category(name)
-                    icon = self.get_category_icon(category)
-                    category_name = self.get_category_name(category)
-                    category_display = f"{icon} {category_name}"
+        threading.Thread(target=load, daemon=True).start()
 
-                    category_count[category] = category_count.get(category, 0) + 1
+    def _render_inventory(self, revision, config, models, running, errors):
+        if self.quitting or revision != self._inventory_revision:
+            return
+        # Legacy selections without custom prices had no owner. Only migrate names a source actually lists.
+        resolved = {}
+        for name in self.config.get('registered_models', []):
+            if not model_engine(self.config, name):
+                for engine, items in models.items():
+                    if name in items:
+                        resolved[name] = engine
+                        break
+        if resolved:
+            self.config.setdefault('model_engines', {}).update(resolved)
+            self.save_config(backup=False)
+        selection = self.model_tree.selection()
+        selected = self.model_tree.item(selection[0], 'values')[1] if selection else None
+        if rows := self.model_tree.get_children():
+            self.model_tree.delete(*rows)
+        entries = {}
+        for engine, items in models.items():
+            if (engine == 'ollama') == (config['model_mode'] == 'ollama'):
+                entries.update(items)
+        for name, item in sorted(entries.items()):
+            category = self.get_model_category(name)
+            size = item.get('size')
+            row = self.model_tree.insert('', tk.END, values=(
+                f'{self.get_category_icon(category)} {self.get_category_name(category)}', name,
+                f'{size / 1024**3:.2f} GiB' if isinstance(size, int) else '-', item.get('modified_at', '-')))
+            if name == selected:
+                self.model_tree.selection_set(row)
+        self.running_models = running
+        self.update_model_colors()
+        self.update_running_label()
+        self._update_service_controls()
+        source = 'Ollama' if config['model_mode'] == 'ollama' else 'Proxy'
+        status = self._text('{source} 可用模型 {n} 个。', '{source} models available: {n}.', source=source, n=len(entries))
+        if errors:
+            status += self._text(' 有来源读取失败，详见运行日志。', ' Some sources could not be read. See Runtime Log.')
+        elif not entries and config['model_mode'] == 'proxy' and not config['proxy_backends']:
+            status += self._text(' 请先添加并启用代理后端。', ' Add and enable a proxy backend first.')
+        color = 'orange' if errors or not entries else 'green'
+        self.status_label.config(text=status, foreground=color)
+        self.starfire_log(status, color)
+        self._log_inventory_errors(errors)
 
-                    # 代理模式无大小/修改时间信息
-                    self.model_tree.insert(
-                        "",
-                        tk.END,
-                        values=(category_display, name, "-", "-")
-                    )
+    def _log_inventory_errors(self, errors):
+        for source, reason in errors:
+            self.starfire_log(self._text('{source} 模型发现失败：{reason}', '{source} model discovery failed: {reason}',
+                                         source=source, reason=self.i18n.translate_source(reason)), 'red')
 
-                self.update_model_colors()
-                self.update_running_label()
-                total = len(models)
-                category_info = ", ".join([f"{self.get_category_name(cat)}: {count}" for cat, count in category_count.items()])
-                self.log(f"成功加载 {total} 个代理模型 ({category_info})", "green")
-                # 代理模式不支持本地运行/停止
-                self.run_btn.config(state=tk.DISABLED)
-                self.stop_btn.config(state=tk.DISABLED)
-            else:
-                # Ollama 本地列表
-                result = subprocess.run(
-                    ["ollama", "list"], 
-                    capture_output=True, 
-                    text=True, 
-                    timeout=10,
-                    creationflags=SUBPROCESS_FLAGS  # ← 关键修复
-                )
-                
-                if result.returncode == 0:
-                    lines = result.stdout.strip().split('\n')
-                    
-                    if len(lines) <= 1:
-                        self.log("未找到已安装的模型", "orange")
-                        self._message('showinfo', "提示", "Notice", "未找到已安装的模型\n请先使用 'ollama pull <model>' 下载模型", "No installed models found.\nUse 'ollama pull <model>' to download one.")
-                        return
-                    
-                    category_count = {}
-                    
-                    for line in lines[1:]:
-                        parts = line.split()
-                        if len(parts) >= 3:
-                            name = parts[0]
-                            size = parts[1] if len(parts) > 1 else "N/A"
-                            modified = " ".join(parts[2:]) if len(parts) > 2 else "N/A"
-                            
-                            category = self.get_model_category(name)
-                            icon = self.get_category_icon(category)
-                            category_name = self.get_category_name(category)
-                            category_display = f"{icon} {category_name}"
-                            
-                            category_count[category] = category_count.get(category, 0) + 1
-                            
-                            self.model_tree.insert(
-                                "", 
-                                tk.END, 
-                                values=(category_display, name, size, modified)
-                            )
-                    
-                    self.update_model_colors()
-                    self.update_running_label()
-                    
-                    total = len(lines) - 1
-                    category_info = ", ".join([f"{self.get_category_name(cat)}: {count}" for cat, count in category_count.items()])
-                    self.log(f"成功加载 {total} 个模型 ({category_info})", "green")
-                    
-                    self.run_btn.config(state=tk.NORMAL)
-                    if self.running_models:
-                        self.stop_btn.config(state=tk.NORMAL)
-                else:
-                    error_msg = result.stderr.strip()
-                    self.log(f"获取模型列表失败: {error_msg}", "red")
-                    self._message('showerror', "错误", "Error", "获取模型列表失败:\n{error}", "Failed to load models:\n{error}", error=error_msg)
-        
-        except Exception as e:
-            self.log(f"加载模型列表时出错: {str(e)}", "red")
-            self._message('showerror', "错误", "Error", "加载模型列表失败:\n{error}", "Failed to load models:\n{error}", error=str(e))
-    
     def run_model(self):
-        selection = self.model_tree.selection()
-        
-        if not selection:
-            self._message('showwarning', "提示", "Notice", "请先选择一个模型", "Select a model first.")
-            return
-        
-        item = self.model_tree.item(selection[0])
-        model_name = item['values'][1]
-        category = item['values'][0]
-        
-        if model_name in self.running_models:
-            self._message('showinfo', "提示", "Notice", "模型 {model} 已经在运行中", "Model {model} is already running.", model=model_name)
-            return
-        
-        self.log(f"\n{'='*50}", "blue")
-        self.log(f"正在启动: {model_name} [{category}]", "blue")
-        self.log(f"{'='*50}\n", "blue")
-        
-        threading.Thread(target=self._run_model_thread, args=(model_name,), daemon=True).start()
-    
-    def _run_model_thread(self, model_name):
-        """在后台线程中运行模型 - 关键修复：添加 CREATE_NO_WINDOW"""
-        try:
-            if platform.system() == "Windows":
-                process = subprocess.Popen(
-                    ["ollama", "run", "--keepalive", "24h", model_name],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    creationflags=SUBPROCESS_FLAGS  # ← 关键修复
-                )
-            else:
-                process = subprocess.Popen(
-                    ["ollama", "run", "--keepalive", "24h", model_name],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True
-                )
-            
-            try:
-                process.stdin.write("/bye\n")
-                process.stdin.flush()
-                process.stdin.close()
-                
-                process.wait(timeout=10)
-                
-                self.log(f"✓ 模型 {model_name} 已启动 (保持24h)", "green")
-                
-                self.running_models.add(model_name)
-                self.root.after(100, self.update_model_colors)
-                self.root.after(100, self.update_running_label)
-                self.root.after(100, lambda: self.stop_btn.config(state=tk.NORMAL))
-                
-            except subprocess.TimeoutExpired:
-                process.kill()
-                self.log(f"✗ 启动模型超时", "red")
-            
-        except Exception as e:
-            self.log(f"✗ 运行模型时出错: {str(e)}", "red")
-    
+        self._change_model_residency(True)
+
     def stop_model(self):
-        """停止选中的模型 - 关键修复：添加 CREATE_NO_WINDOW"""
+        if self._service_action == 'managed_model' and self._service_cancel is not None:
+            self.starfire_log(self._text('正在取消单独预热…', 'Cancelling standalone warm-up…'))
+            self._service_cancel.set()
+            self._update_service_controls()
+        else:
+            self._change_model_residency(False)
+
+    def _change_model_residency(self, resident):
+        if self._service_cancel is not None or self.quitting or not self._can_change_residency():
+            return
         selection = self.model_tree.selection()
-        
         if not selection:
-            self._message('showwarning', "提示", "Notice", "请先选择一个模型", "Select a model first.")
+            self._message('showwarning', '提示', 'Notice', '请先选择一个模型', 'Select a model first.')
             return
-        
-        item = self.model_tree.item(selection[0])
-        model_name = item['values'][1]
-        
-        if model_name not in self.running_models:
-            self._message('showinfo', "提示", "Notice", "模型 {model} 未在运行中", "Model {model} is not running.", model=model_name)
-            return
-        
+        name = str(self.model_tree.item(selection[0], 'values')[1])
+        self._sync_form_to_config()
         try:
-            self.log(f"\n正在停止: {model_name}...", "orange")
-            
-            result = subprocess.run(
-                ["ollama", "stop", model_name],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                creationflags=SUBPROCESS_FLAGS  # ← 关键修复
-            )
-            
-            if result.returncode == 0:
-                self.log(f"✓ 模型 {model_name} 已停止", "green")
-                
-                self.running_models.discard(model_name)
-                self.update_model_colors()
-                self.update_running_label()
-                
-                if not self.running_models:
-                    self.stop_btn.config(state=tk.DISABLED)
-            else:
-                error_msg = result.stderr.strip()
-                self.log(f"✗ 停止模型失败: {error_msg}", "red")
-                
-        except subprocess.TimeoutExpired:
-            self.log(f"✗ 停止模型超时", "red")
-        except Exception as e:
-            self.log(f"✗ 停止模型时出错: {str(e)}", "red")
+            endpoint, parallel = self._ollama_settings(self.config)
+        except ValueError as error:
+            self._report_service_error(error)
+            return
+        self.save_config(backup=False)
+        self.starfire_log(self._text('正在加载 {model}…', 'Loading {model}…', model=name) if resident else
+                          self._text('正在卸载 {model}…', 'Unloading {model}…', model=name))
+        self._begin_service_action('managed_model' if parallel and resident else 'model',
+                                   self._set_model_residency, endpoint, parallel, name, resident)
+
+    def _set_model_residency(self, cancelled, endpoint, parallel, name, resident):
+        if parallel and not resident:
+            owned = self._owned_ollama
+            if owned is None or not owned.is_running():
+                raise RuntimeError('Managed Ollama is not running.')
+            api = owned.api
+        else:
+            api = self._prepare_ollama(endpoint, parallel, cancelled)
+        if api is None or cancelled.is_set():
+            return None
+        if parallel and resident:
+            self._run_managed_warmup(cancelled, lambda: api.set_resident(name, True, cancelled))
+        else:
+            api.set_resident(name, resident, cancelled)
+        return name, resident
     
     def open_starfire(self):
         """打开Starfire官网（使用配置中的服务器地址）"""
@@ -3803,7 +3645,7 @@ class StarFireAPP:
             url = f"http://{host}/"
         
         webbrowser.open(url)
-        self.starfire_log(f"已打开 Starfire 官网: {url}")
+        self.starfire_log(self._text('已打开 StarFire 官网。', 'Opened the StarFire website.'))
 
 
 def main():

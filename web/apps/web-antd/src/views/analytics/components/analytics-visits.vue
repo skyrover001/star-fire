@@ -1,8 +1,7 @@
 <script lang="ts" setup>
 import type { EchartsUIType } from '@vben/plugins/echarts';
 
-import { onMounted, ref, watch, inject } from 'vue';
-import type { Ref } from 'vue';
+import { onMounted, ref, watch } from 'vue';
 import { requestClient } from '#/api/request';
 import { $t } from '#/locales';
 

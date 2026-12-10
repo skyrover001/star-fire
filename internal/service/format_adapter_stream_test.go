@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -137,6 +138,46 @@ func TestResponsesMixedToolTransports(t *testing.T) {
 	}
 }
 
+func TestNativeNodeStreamOutlivesFirstWindow(t *testing.T) {
+	gateway, node := streamSocketPair(t)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", nil)
+	// Four minutes of output every ten seconds, with two milliseconds per simulated second.
+	const second = 2 * time.Millisecond
+	start := time.Now()
+	reader := &nodeResponseReader{conn: gateway, fingerprint: "long-chat", window: 180 * second, totalDeadline: start.Add(600 * second)}
+	reader.setWindow(start, "first frame timeout")
+	sent := make(chan error, 1)
+	go func() {
+		defer node.Close()
+		tick := time.NewTicker(10 * second)
+		defer tick.Stop()
+		chunk := public.WSMessage{Type: public.MESSAGE_STREAM, Content: json.RawMessage(`{"choices":[{"delta":{"content":"token"}}]}`)}
+		for range 24 {
+			<-tick.C
+			if err := node.WriteJSON(chunk); err != nil {
+				sent <- err
+				return
+			}
+		}
+		sent <- node.WriteJSON(public.WSMessage{Type: public.CLOSE, Content: public.ChatStreamDone})
+	}()
+	first, err := reader.readFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempt := &nodeAttempt{client: &models.Client{ID: "long-stream-node"}}
+	finished := handleChatResponseWithFirst(c, attempt, first, reader)
+	if err := <-sent; err != nil {
+		t.Fatal(err)
+	}
+	body := w.Body.String()
+	if !finished || strings.Count(body, `"content":"token"`) != 24 || !strings.HasSuffix(body, "data: [DONE]\n\n") {
+		t.Fatalf("incomplete native stream: %s", body)
+	}
+}
+
 func TestResponsesNodeReadTimeoutAfterPartialOutput(t *testing.T) {
 	server := newStreamRouteServer(t)
 	const userID, model, clientID = "timeout-user", "timeout-model", "timeout-node"
@@ -154,22 +195,17 @@ func TestResponsesNodeReadTimeoutAfterPartialOutput(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := gateway.SetReadDeadline(deadline); err != nil {
-		t.Fatal(err)
-	}
-	var first nodeResponseFrame
-	if err := gateway.ReadJSON(&first); err != nil {
-		t.Fatal(err)
-	}
-	// Keep the node connected and the downstream request live. Only the next WS read times out.
-	if err := gateway.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+	reader := &nodeResponseReader{conn: gateway, fingerprint: "timeout-request", window: 100 * time.Millisecond, totalDeadline: deadline}
+	reader.setWindow(time.Now(), "first frame timeout")
+	first, err := reader.readFrame()
+	if err != nil {
 		t.Fatal(err)
 	}
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", nil)
 	c.Set("user_id", userID)
-	handleMultiFormatResponse(c, server, "timeout-request", clientID, 2, 6, 0, model, first, gateway,
+	handleMultiFormatResponse(c, server, reader.fingerprint, clientID, 2, 6, 0, model, first, reader,
 		&format.ResponsesConverter{}, &format.OpenAIConverter{}, public.FormatOpenAI, "vllm")
 
 	body := w.Body.String()
@@ -428,6 +464,121 @@ func streamSocketPair(t *testing.T) (gateway, node *websocket.Conn) {
 	return gateway, node
 }
 
+func TestNodePoolSharedAcrossHTTPHandlers(t *testing.T) {
+	server := newStreamRouteServer(t)
+	user := seedStreamTestUser(t, server.DB, "requester")
+	owner := seedStreamTestUser(t, server.DB, "contributor")
+	if err := server.UserDB.SetContributorMembership(owner.ID, models.MembershipVIP, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	control, peer := streamSocketPair(t)
+	client := models.NewClient("shared-pool", "127.0.0.1", control)
+	client.SetUser(owner)
+	server.TrackClient(client)
+	t.Cleanup(func() { client.CloseControl(); client.StopControlWriter(); server.UntrackClient(client) })
+	limit := 4
+	if !server.PublishClient(client, []*public.Model{
+		{Name: "chat-model", Engine: "ollama", Type: "LLM"}, {Name: "vector-model", Engine: "ollama", Type: "embedding"},
+	}, 0, &limit) {
+		t.Fatal("could not publish node")
+	}
+	const chat, responses, embed = "/v1/chat/completions", "/v1/responses", "/v1/embeddings"
+	router := gin.New()
+	router.Use(func(c *gin.Context) { c.Set("user_id", user.ID) })
+	router.POST(chat, func(c *gin.Context) { HandleChatRequest(c, server) })
+	router.POST(responses, func(c *gin.Context) { HandleMultiFormatChatRequest(c, server, public.FormatResponses) })
+	router.POST(embed, func(c *gin.Context) { HandleEmbeddingRequest(c, server) })
+	bodies := map[string]string{
+		chat:      `{"model":"chat-model","messages":[{"role":"user","content":"hi"}]}`,
+		responses: `{"model":"chat-model","input":"hi"}`, embed: `{"model":"vector-model","input":"hi"}`,
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	var handlers sync.WaitGroup
+	defer func() { cancel(); handlers.Wait() }()
+	deadline, _ := ctx.Deadline()
+	if err := peer.SetReadDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	post := func(path string) <-chan *httptest.ResponseRecorder {
+		done := make(chan *httptest.ResponseRecorder, 1)
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(bodies[path]))
+		req.Header.Set("Content-Type", "application/json")
+		handlers.Add(1)
+		go func() {
+			defer handlers.Done()
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			done <- w
+		}()
+		return done
+	}
+	read := func(want string) public.WSMessage {
+		t.Helper()
+		var m public.WSMessage
+		if err := peer.ReadJSON(&m); err != nil || m.Type != want {
+			t.Fatalf("control frame: got %q, want %q, err %v", m.Type, want, err)
+		}
+		return m
+	}
+	pending := map[string]bool{}
+	hold := func(path, typ string) (string, <-chan *httptest.ResponseRecorder) {
+		t.Helper()
+		done := post(path)
+		fp := read(typ).FingerPrint
+		if fp == "" || pending[fp] {
+			t.Fatalf("invalid dispatch fingerprint %q", fp)
+		}
+		pending[fp] = true
+		return fp, done
+	}
+	hold(chat, public.MESSAGE)
+	hold(responses, public.MESSAGE)
+	fp, embeddingDone := hold(embed, public.EMBEDDING_REQUEST)
+	hold(chat, public.MESSAGE)
+	for _, path := range []string{chat, responses, embed} {
+		if w := <-post(path); w.Code < 400 || ctx.Err() != nil {
+			t.Fatalf("full pool on %s: HTTP %d, body %s, context %v", path, w.Code, w.Body, ctx.Err())
+		}
+	}
+	// A marker on the same ordered socket proves rejected requests produced no dispatch.
+	if err := client.SendControl(public.WSMessage{Type: "barrier"}); err != nil {
+		t.Fatal(err)
+	}
+	read("barrier")
+	if n := client.GetActiveConnections(); n != 4 {
+		t.Fatalf("full pool has %d reservations", n)
+	}
+	response, nodeResponse := streamSocketPair(t)
+	if !server.AttachResponse(fp, response) || server.AttachResponse(fp, response) {
+		t.Fatal("expected exactly one response socket for the embedding request")
+	}
+	if err := nodeResponse.WriteJSON(public.WSMessage{Type: public.EMBEDDING_RESPONSE, FingerPrint: fp,
+		Content: json.RawMessage(`{"model":"vector-model","data":[{"embedding":[0.5]}],"usage":{"total_tokens":1}}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if w := <-embeddingDone; w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "0.5") {
+		t.Fatalf("embedding completion: HTTP %d, body %s", w.Code, w.Body)
+	}
+	if n := client.GetActiveConnections(); n != 3 || server.AttachResponse(fp, response) {
+		t.Fatalf("completed attempt still accepts responses or reservations = %d, want 3", n)
+	}
+	delete(pending, fp)
+	hold(embed, public.EMBEDDING_REQUEST)
+	cancel()
+	handlers.Wait()
+	for range 4 {
+		m := read(public.CLOSE)
+		if !pending[m.FingerPrint] || m.Content != public.ABORT {
+			t.Fatalf("unexpected abort %+v", m)
+		}
+		delete(pending, m.FingerPrint)
+	}
+	if n := client.GetActiveConnections(); n != 0 {
+		t.Fatalf("after cancel: %d reservations", n)
+	}
+}
+
 func replayNodeStream(t *testing.T, server *models.Server, model *public.Model, userID string, tc streamReplay, w http.ResponseWriter) string {
 	t.Helper()
 	control, nodeControl := streamSocketPair(t)
@@ -437,8 +588,11 @@ func replayNodeStream(t *testing.T, server *models.Server, model *public.Model, 
 	if err := server.ClientDB.SaveClient(client); err != nil {
 		t.Fatal(err)
 	}
-	server.RegisterModel(model, client)
-	t.Cleanup(func() { server.RemoveClient(model.Name, client.ID) })
+	server.TrackClient(client)
+	if !server.PublishClient(client, client.Models, 0, nil) {
+		t.Fatal("could not publish test node")
+	}
+	t.Cleanup(func() { server.UntrackClient(client) })
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	deadline, _ := ctx.Deadline()
 	_ = nodeControl.SetReadDeadline(deadline)
@@ -458,8 +612,9 @@ func replayNodeStream(t *testing.T, server *models.Server, model *public.Model, 
 	if err := nodeControl.ReadJSON(&req); err != nil || req.Type != public.MESSAGE || req.Format != public.FormatOpenAI || req.FingerPrint == "" {
 		t.Fatalf("invalid node request: %+v, err %v", req, err)
 	}
-	server.AddRespClient(req.FingerPrint, response)
-	server.NotifyRespClientReady(req.FingerPrint)
+	if !server.AttachResponse(req.FingerPrint, response) {
+		t.Fatal("response waiter not installed before dispatch")
+	}
 	send := func(typ string, content any) {
 		t.Helper()
 		if err := nodeResponse.WriteJSON(public.WSMessage{Type: typ, Content: content, FingerPrint: req.FingerPrint}); err != nil {
@@ -487,8 +642,12 @@ func replayNodeStream(t *testing.T, server *models.Server, model *public.Model, 
 	case <-ctx.Done():
 		t.Fatalf("handler did not terminate on %s", tc.end)
 	}
-	if _, ok := server.GetRespClient(req.FingerPrint); ok || client.GetActiveConnections() != 0 {
-		t.Error("node response connection still registered after the request")
+	if server.ExpectResponse(req.FingerPrint) == nil {
+		t.Error("response waiter still registered after the request")
+	}
+	server.DiscardResponse(req.FingerPrint)
+	if client.GetActiveConnections() != 0 {
+		t.Error("node pool slot still held after the request")
 	}
 	if tc.success {
 		// Billing also notifies the node asynchronously. Wait before closing the control socket and DB.

@@ -49,6 +49,10 @@ func (h *ClientHandler) RegisterClient(c *gin.Context) {
 	defer conn.Close()
 	log.Printf("Client connected: %s for user: %s (%s)", id, user.Username, user.Email)
 	client := models.NewClient(id, c.ClientIP(), conn)
+	defer func() {
+		client.CloseControl()
+		client.StopControlWriter()
+	}()
 
 	client.SetUser(user)
 	reconnectResponse, err := h.registerTokenService.GenerateRegisterToken(user.ID, -1)
@@ -82,17 +86,9 @@ func (h *ClientHandler) RegisterClient(c *gin.Context) {
 		User:        user,
 		Client:      client,
 	}
-	if err := h.server.TrendDB.SaveTrend(&trend); err != nil {
-		log.Printf("save trend to database failed: %v", err)
-	}
-
-	if err := h.server.ClientDB.SaveClient(client); err != nil {
-		log.Printf("save client to database failed: %v", err)
-	}
-	// 记录 client 上线（smart 负载均衡：在线稳定性统计）
-	if h.server.ClientStatsDB != nil {
-		if err := h.server.ClientStatsDB.RecordOnline(client.ID); err != nil {
-			log.Printf("record client online failed: %v", err)
+	if h.server.TrendDB != nil {
+		if err := h.server.TrendDB.SaveTrend(&trend); err != nil {
+			log.Printf("save trend to database failed: %v", err)
 		}
 	}
 	service.HandleClientConnection(client, h.server)
@@ -106,8 +102,9 @@ func (h *ClientHandler) ResponseClient(c *gin.Context) {
 		log.Println("Error while upgrading to websocket:", err)
 		return
 	}
-	h.server.AddRespClient(fingerPrint, conn)
-	h.server.NotifyRespClientReady(fingerPrint)
+	if !h.server.AttachResponse(fingerPrint, conn) {
+		_ = conn.Close()
+	}
 }
 
 func (h *ClientHandler) GenerateRegisterToken(c *gin.Context) {

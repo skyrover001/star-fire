@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"reflect"
 	"slices"
 	"star-fire/client/internal/config"
 	"star-fire/client/internal/inference"
@@ -28,29 +29,37 @@ import (
 type Client struct {
 	ID              string `json:"id"`
 	engines         []inference.Engine
-	enginesMu       sync.RWMutex
+	desktopOllama   inference.Engine
+	desktopHost     string
+	desktopProxies  map[config.ProxyBackend]inference.Engine
 	lifecycleMu     sync.Mutex
 	controlConn     *websocket.Conn
 	starFireHost    string
 	joinToken       string
-	Models          []*public.Model `json:"models"`
-	modelsMu        sync.RWMutex
+	Models          []*public.Model               `json:"models"`
+	modelsMu        sync.RWMutex                  // Models, modelEngines and cfg.ModelPrices
+	modelEngines    map[string][]inference.Engine // published together with Models
 	ctx             context.Context
 	cancel          context.CancelFunc
 	cfg             *config.Config
+	runtime         *Runtime
+	requestCancels  sync.Map
 	Debug           bool // 是否输出高频 [TRACE] 链路日志
 	ModelPriceScope map[string]struct {
 		inputPriceMax       float64
 		outputPriceMax      float64
 		cachedInputPriceMax float64
 	}
-	AppClient net.Conn
-	wsMu      sync.Mutex // 保护 WebSocket 并发写入
-	routingMu sync.Mutex
-	routingRR map[string]int
+	desktopConn    net.Conn
+	desktopMu      sync.Mutex
+	desktopWriteMu sync.Mutex
+	desktopWG      sync.WaitGroup
+	wsMu           sync.Mutex // 保护 WebSocket 并发写入
+	routingMu      sync.Mutex
+	routingRR      map[modelRoute]int
 }
 
-func NewClient(cfg *config.Config) (*Client, error) {
+func NewClient(cfg *config.Config, pool *Runtime) (*Client, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	client := &Client{
 		starFireHost: cfg.StarFireHost,
@@ -59,8 +68,9 @@ func NewClient(cfg *config.Config) (*Client, error) {
 		cancel:       cancel,
 		engines:      []inference.Engine{},
 		Models:       []*public.Model{},
-		routingRR:    make(map[string]int),
+		routingRR:    make(map[modelRoute]int),
 		cfg:          cfg,
+		runtime:      pool,
 		Debug:        cfg.Debug,
 		ModelPriceScope: make(map[string]struct {
 			inputPriceMax       float64
@@ -69,19 +79,20 @@ func NewClient(cfg *config.Config) (*Client, error) {
 		}),
 	}
 	if err := client.generateID(); err != nil {
+		cancel()
 		return nil, fmt.Errorf("generate id error: %w", err)
 	}
-	if err := client.initializeEngines(cfg); err != nil {
-		return nil, fmt.Errorf("init engine error: %w", err)
+	if !cfg.DesktopInventory {
+		if err := client.initializeEngines(cfg); err != nil {
+			cancel()
+			return nil, fmt.Errorf("init engine error: %w", err)
+		}
 	}
 	if err := client.refreshModels(); err != nil {
 		log.Printf("alert: refresh models error: %v", err)
 	}
 
-	// 初始化 TCP 连接到应用服务器
-	if err := client.initTCPConnection(); err != nil {
-		log.Printf("alert: init TCP connection error: %v", err)
-	}
+	client.startDesktopConnection(cfg.APPPort)
 
 	return client, nil
 }
@@ -114,9 +125,14 @@ func (c *Client) initializeEngines(cfg *config.Config) error {
 		c.engines = append(c.engines, ollamaEngine)
 
 	case "openai":
-		if err := c.initializeProxyEngines(cfg); err != nil {
+		proxyEngines, err := c.buildProxyEngines(cfg, cfg.ConfiguredProxyBackends())
+		if err != nil {
 			return err
 		}
+		if len(proxyEngines) == 0 {
+			return fmt.Errorf("no proxy backend available")
+		}
+		c.engines = append(c.engines, proxyEngines...)
 
 		// 如果不是 OpenAIOnly 模式，也尝试初始化本地 Ollama 引擎
 		if !cfg.OpenAIOnly {
@@ -134,11 +150,11 @@ func (c *Client) initializeEngines(cfg *config.Config) error {
 
 	case "all":
 		// 先初始化 OpenAI（如果配置了）
-		if cfg.OpenAIKey != "" || len(cfg.ProxyBackends) > 0 {
-			if err := c.initializeProxyEngines(cfg); err != nil {
-				log.Printf("init proxy engines error: %v", err)
-			}
+		proxyEngines, err := c.buildProxyEngines(cfg, cfg.ConfiguredProxyBackends())
+		if err != nil {
+			log.Printf("init proxy engines error: %v", err)
 		}
+		c.engines = append(c.engines, proxyEngines...)
 
 		// 如果不是 OpenAIOnly 模式，才初始化本地引擎
 		if !cfg.OpenAIOnly {
@@ -163,131 +179,128 @@ func (c *Client) initializeEngines(cfg *config.Config) error {
 	return nil
 }
 
-func (c *Client) initializeProxyEngines(cfg *config.Config) error {
-	backends := cfg.ProxyBackends
-	if len(backends) == 0 {
-		backends = []config.ProxyBackend{{
-			Name: "default", BaseURL: cfg.OpenAIBaseURL, APIKey: cfg.OpenAIKey, Enabled: true,
-		}}
-	}
-
-	engines, err := c.buildProxyEngines(cfg, backends)
-	if err != nil {
-		return err
-	}
-	c.engines = append(c.engines, engines...)
-	return nil
-}
-
 func (c *Client) buildProxyEngines(cfg *config.Config, backends []config.ProxyBackend) ([]inference.Engine, error) {
 	engines := make([]inference.Engine, 0, len(backends))
+	var lastErr error
 	for _, backend := range backends {
-		if !backend.Enabled || backend.BaseURL == "" || backend.APIKey == "" {
+		if !backend.Usable() {
 			continue
 		}
-		baseURL := strings.TrimRight(backend.BaseURL, "/")
-		if !strings.HasSuffix(baseURL, "/v1") {
-			baseURL += "/v1"
-		}
-		format := backend.Format
-		if format == "" {
-			format = "openai"
-		}
-		var engine inference.Engine
-		var err error
-		switch format {
-		case "anthropic":
-			engine, err = anthropic.NewEngine(c.ctx, backend.APIKey, baseURL, cfg)
-		case "responses":
-			engine, err = responses.NewEngine(c.ctx, backend.APIKey, baseURL, cfg)
-		default:
-			engine, err = openai.NewEngine(c.ctx, backend.APIKey, baseURL, cfg)
-		}
+		engine, err := c.newProxyEngine(cfg, backend)
 		if err != nil {
-			log.Printf("init proxy backend %q (%s) error: %v", backend.Name, format, err)
+			lastErr = err
+			log.Printf("init proxy backend %q error: %v", backend.Name, err)
 			continue
 		}
 		engines = append(engines, engine)
 	}
-	if len(engines) == 0 {
-		return nil, fmt.Errorf("no proxy backend available")
+	if len(engines) == 0 && lastErr != nil {
+		return nil, fmt.Errorf("no proxy backend available: %w", lastErr)
 	}
 	return engines, nil
 }
 
-func (c *Client) refreshModels() error {
-	c.lifecycleMu.Lock()
-	defer c.lifecycleMu.Unlock()
-	return c.refreshModelsLocked()
+func (c *Client) newProxyEngine(cfg *config.Config, backend config.ProxyBackend) (inference.Engine, error) {
+	baseURL := strings.TrimRight(backend.BaseURL, "/")
+	if !strings.HasSuffix(baseURL, "/v1") {
+		baseURL += "/v1"
+	}
+	switch backend.Format {
+	case "anthropic":
+		return anthropic.NewEngine(c.ctx, backend.APIKey, baseURL, cfg)
+	case "responses":
+		return responses.NewEngine(c.ctx, backend.APIKey, baseURL, cfg)
+	default:
+		return openai.NewEngine(c.ctx, backend.APIKey, baseURL, cfg)
+	}
 }
 
-func (c *Client) refreshModelsLocked() error {
-	// 收集所有引擎的新模型列表
-	newModels := make([]*public.Model, 0)
-	discoveredNames := make(map[string]struct{})
-	registeredNames := make(map[string]struct{}, len(c.cfg.RegisteredModels))
-	discoverySucceeded := false
-	for _, name := range c.cfg.RegisteredModels {
-		registeredNames[name] = struct{}{}
-	}
+func (c *Client) refreshModels() error {
+	_, err := c.discoverModels(c.ctx)
+	return err
+}
 
-	c.enginesMu.RLock()
-	engines := append([]inference.Engine(nil), c.engines...)
-	c.enginesMu.RUnlock()
-	log.Println("c.engines:", engines, len(engines))
-	for _, engine := range engines {
-		models, err := engine.ListModels(c.ctx, c.cfg)
-		if err != nil {
-			log.Printf("get models from %s error: %v", engine.Name(), err)
+func (c *Client) discoverModels(ctx context.Context) (bool, error) {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	return c.refreshModelsLocked(ctx, true)
+}
+
+func (c *Client) refreshModelsLocked(ctx context.Context, preserveOnFailure bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	newModels := make([]*public.Model, 0)
+	modelEngines := make(map[string][]inference.Engine)
+	selectedOwners := make(map[string]string, len(c.cfg.RegisteredModels))
+	discoverySucceeded := false
+	c.modelsMu.RLock()
+	for _, name := range c.cfg.RegisteredModels {
+		selectedOwners[name] = c.cfg.ModelPrices[name].Engine
+	}
+	c.modelsMu.RUnlock()
+
+	if c.cfg.DesktopInventory {
+		c.reconcileDesktopEngines(selectedOwners)
+	}
+	// Give every source the same discovery window, including when another source is offline.
+	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	results := make([]struct {
+		models []*public.Model
+		err    error
+	}, len(c.engines))
+	var probes sync.WaitGroup
+	for i, engine := range c.engines {
+		probes.Add(1)
+		go func() {
+			defer probes.Done()
+			results[i].models, results[i].err = engine.ListModels(probeCtx, c.cfg)
+		}()
+	}
+	probes.Wait()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	for i, engine := range c.engines {
+		if results[i].err != nil {
+			log.Printf("get models from %s error: %v", engine.Name(), results[i].err)
 			continue
 		}
 		discoverySucceeded = true
 
-		// 为每个模型检查是否支持embedding
-		for _, model := range models {
-			if _, selected := registeredNames[model.Name]; !selected {
+		for _, model := range results[i].models {
+			if owner, selected := selectedOwners[model.Name]; !selected || (owner != "" && owner != model.Engine) {
 				continue
 			}
-			if _, exists := discoveredNames[model.Name]; exists {
+			modelEngines[model.Name] = append(modelEngines[model.Name], engine)
+			if len(modelEngines[model.Name]) > 1 {
 				continue
 			}
-			discoveredNames[model.Name] = struct{}{}
 			// 标记embedding支持
-			if c.isEmbeddingModel(model.Name) && c.engineSupportsEmbedding(engine, model.Name) {
-				log.Printf("Found embedding model: %s from engine: %s", model.Name, engine.Name())
-				model.Type = "embedding" // 设置模型类型为embedding
+			if engine.SupportsEmbedding(model.Name) {
+				model.Type = "embedding"
 			}
 
 			newModels = append(newModels, model)
 		}
 	}
-	if !discoverySucceeded && len(registeredNames) > 0 {
+	if preserveOnFailure && !c.cfg.DesktopInventory && len(c.engines) > 0 && !discoverySucceeded && len(selectedOwners) > 0 {
 		log.Println("⚠️ Model discovery failed for all engines; preserving current model list")
-		return nil
+		return false, nil
 	}
 
 	c.modelsMu.Lock()
-	c.Models = mergeModelPrices(c.Models, newModels, c.cfg)
+	newModels = mergeModelPrices(c.Models, newModels, c.cfg)
+	changed := !reflect.DeepEqual(c.Models, newModels)
+	c.Models = newModels
+	c.modelEngines = modelEngines
 	modelCount := len(c.Models)
 	c.modelsMu.Unlock()
 
-	if c.cfg.OpenAIOnly {
-		log.Printf("📊 OpenAI-only mode: discovered %d models (OpenAI + running local models)", modelCount)
-	} else {
-		log.Printf("📊 Discovery %d models (including all local models)", modelCount)
-	}
+	log.Printf("Advertising %d selected models", modelCount)
 
-	// 记录发现的embedding模型
-	embeddingCount := 0
-	for _, model := range c.Models {
-		if model.Type == "embedding" || c.isEmbeddingModel(model.Name) {
-			log.Printf("Embedding model discovered: %s", model.Name)
-			embeddingCount++
-		}
-	}
-	log.Printf("Total embedding models found: %d", embeddingCount)
-
-	return nil
+	return changed, nil
 }
 
 func mergeModelPrices(existing, discovered []*public.Model, cfg *config.Config) []*public.Model {
@@ -297,11 +310,11 @@ func mergeModelPrices(existing, discovered []*public.Model, cfg *config.Config) 
 	}
 
 	for _, model := range discovered {
-		if price, ok := cfg.ModelPrices[model.Name]; ok {
+		if price, ok := cfg.ModelPrices[model.Name]; ok && (price.Engine == "" || price.Engine == model.Engine) {
 			model.IPPM = price.InputPrice
 			model.OPPM = price.OutputPrice
 			model.CIPPM = price.CachedInputPrice
-		} else if current, ok := existingModels[model.Name]; ok {
+		} else if current, ok := existingModels[model.Name]; ok && current.Engine == model.Engine {
 			model.IPPM = current.IPPM
 			model.OPPM = current.OPPM
 			model.CIPPM = current.CIPPM
@@ -326,163 +339,36 @@ func (c *Client) modelsSnapshot() []*public.Model {
 	return models
 }
 
-// isEmbeddingModel 检查模型名称是否为embedding模型
-func (c *Client) isEmbeddingModel(modelName string) bool {
-	embeddingModels := []string{
-		// OpenAI embedding models
-		"text-embedding-ada-002",
-		"text-embedding-3-small",
-		"text-embedding-3-large",
-		"text-similarity-davinci-001",
-		"text-similarity-curie-001",
-		"text-similarity-babbage-001",
-		"text-similarity-ada-001",
-		"text-search-ada-doc-001",
-		"text-search-ada-query-001",
-		"text-search-babbage-doc-001",
-		"text-search-babbage-query-001",
-		"text-search-curie-doc-001",
-		"text-search-curie-query-001",
-		"text-search-davinci-doc-001",
-		"text-search-davinci-query-001",
-		"code-search-ada-code-001",
-		"code-search-ada-text-001",
-		"code-search-babbage-code-001",
-		"code-search-babbage-text-001",
-
-		// BGE (BAAI General Embedding) models
-		"bge-large-en",
-		"bge-base-en",
-		"bge-small-en",
-		"bge-large-zh",
-		"bge-base-zh",
-		"bge-small-zh",
-		"bge-large-en-v1.5",
-		"bge-base-en-v1.5",
-		"bge-small-en-v1.5",
-		"bge-large-zh-v1.5",
-		"bge-base-zh-v1.5",
-		"bge-small-zh-v1.5",
-		"bge-m3",
-		"bge-multilingual-gemma2",
-		"bge-reranker-large",
-		"bge-reranker-base",
-		"bge-reranker-v2-m3",
-		"bge-reranker-v2-gemma",
-
-		// BGE model variations with different naming patterns
-		"BAAI/bge-large-en",
-		"BAAI/bge-base-en",
-		"BAAI/bge-small-en",
-		"BAAI/bge-large-zh",
-		"BAAI/bge-base-zh",
-		"BAAI/bge-small-zh",
-		"BAAI/bge-large-en-v1.5",
-		"BAAI/bge-base-en-v1.5",
-		"BAAI/bge-small-en-v1.5",
-		"BAAI/bge-large-zh-v1.5",
-		"BAAI/bge-base-zh-v1.5",
-		"BAAI/bge-small-zh-v1.5",
-		"BAAI/bge-m3",
-		"BAAI/bge-multilingual-gemma2",
-		"BAAI/bge-reranker-large",
-		"BAAI/bge-reranker-base",
-		"BAAI/bge-reranker-v2-m3",
-		"BAAI/bge-reranker-v2-gemma",
-	}
-
-	// 精确匹配
-	for _, embeddingModel := range embeddingModels {
-		if modelName == embeddingModel {
-			return true
-		}
-	}
-
-	// 关键词匹配（增加BGE相关关键词）
-	embeddingKeywords := []string{"embed", "embedding", "similarity", "search", "bge", "reranker"}
-	modelLower := strings.ToLower(modelName)
-	for _, keyword := range embeddingKeywords {
-		if strings.Contains(modelLower, keyword) {
-			return true
-		}
-	}
-
-	// BGE模型的特殊模式匹配
-	if strings.Contains(modelLower, "bge-") ||
-		strings.Contains(modelLower, "baai/bge") ||
-		strings.Contains(modelLower, "bge_") {
-		return true
-	}
-
-	return false
+type modelRoute struct {
+	model, format string
+	embedding     bool
 }
 
-// engineSupportsEmbedding 检查引擎是否支持embedding
-func (c *Client) engineSupportsEmbedding(engine inference.Engine, modelName string) bool {
-	// 检查引擎是否实现了SupportsEmbedding方法
-	type EmbeddingSupporter interface {
-		SupportsEmbedding(modelName string) bool
-	}
+func (c *Client) findEngine(route modelRoute) (inference.Engine, error) {
+	c.modelsMu.RLock()
+	engines := c.modelEngines[route.model]
+	c.modelsMu.RUnlock()
 
-	if embeddingEngine, ok := engine.(EmbeddingSupporter); ok {
-		return embeddingEngine.SupportsEmbedding(modelName)
-	}
-
-	// 如果引擎没有实现SupportsEmbedding方法，基于引擎类型判断
-	switch engine.Name() {
-	case "openai":
-		return c.isEmbeddingModel(modelName)
-	case "ollama":
-		// Ollama目前不支持embedding
-		return false
-	default:
-		return false
-	}
-}
-
-func (c *Client) findEngineForModel(modelName string) (inference.Engine, error) {
-	return c.findEngineForModelFormat(modelName, "")
-}
-
-// findEngineForModelFormat 按模型名 + 上游格式查找引擎。
-// format 非空时，优先选择 Format() 匹配的引擎（多格式路由）；
-// format 为空时，回退到按模型名匹配（兼容旧逻辑）。
-func (c *Client) findEngineForModelFormat(modelName, format string) (inference.Engine, error) {
-	c.enginesMu.RLock()
-	engines := append([]inference.Engine(nil), c.engines...)
-	c.enginesMu.RUnlock()
-
-	// 1. 优先按格式匹配
-	if format != "" {
-		var formatCandidates []inference.Engine
-		for _, engine := range engines {
-			if engine.Format() == format && engine.SupportsModel(modelName, c.cfg) {
-				formatCandidates = append(formatCandidates, engine)
-			}
-		}
-		if len(formatCandidates) > 0 {
-			c.routingMu.Lock()
-			index := c.routingRR[modelName] % len(formatCandidates)
-			c.routingRR[modelName] = (index + 1) % len(formatCandidates)
-			c.routingMu.Unlock()
-			return formatCandidates[index], nil
-		}
-	}
-
-	// 2. 回退：按模型名匹配
-	var candidates []inference.Engine
+	var candidates, preferred []inference.Engine
 	for _, engine := range engines {
-		if engine.SupportsModel(modelName, c.cfg) {
-			candidates = append(candidates, engine)
+		if route.embedding && !engine.SupportsEmbedding(route.model) {
+			continue
 		}
+		candidates = append(candidates, engine)
+		if route.format != "" && engine.Format() == route.format {
+			preferred = append(preferred, engine)
+		}
+	}
+	if len(preferred) != 0 {
+		candidates = preferred
 	}
 	if len(candidates) == 0 {
-		return nil, fmt.Errorf("no engine supports model: %s", modelName)
+		return nil, fmt.Errorf("no eligible engine for model %s", route.model)
 	}
 
 	c.routingMu.Lock()
-	index := c.routingRR[modelName] % len(candidates)
-	c.routingRR[modelName] = (index + 1) % len(candidates)
+	index := c.routingRR[route] % len(candidates)
+	c.routingRR[route] = (index + 1) % len(candidates)
 	c.routingMu.Unlock()
 	return candidates[index], nil
 }
@@ -491,43 +377,49 @@ func (c *Client) applyProxyBackends(backends []config.ProxyBackend) error {
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
 
-	if slices.Equal(c.cfg.ProxyBackends, backends) {
+	if backends == nil {
+		return fmt.Errorf("proxy_backends update requires an array")
+	}
+	if c.cfg.ProxyBackendPinned {
+		log.Println("skipping desktop proxy update: CLI or environment proxy configuration takes precedence")
+		return nil
+	}
+	if c.cfg.ProxyBackends != nil && slices.Equal(c.cfg.ProxyBackends, backends) {
 		log.Printf("proxy backend configuration unchanged; skipping rebuild")
 		return nil
 	}
 
-	proxyEngines := make([]inference.Engine, 0)
-	if len(backends) > 0 {
-		var err error
-		proxyEngines, err = c.buildProxyEngines(c.cfg, backends)
-		if err != nil {
-			return err
-		}
+	proxyEngines, err := c.buildProxyEngines(c.cfg, backends)
+	if err != nil {
+		return err
 	}
 
-	c.enginesMu.Lock()
 	engines := make([]inference.Engine, 0, len(c.engines)+len(proxyEngines))
 	for _, engine := range c.engines {
-		if engine.Name() != "openai" {
+		switch engine.Name() {
+		case "openai", "responses", "anthropic":
+		default:
 			engines = append(engines, engine)
 		}
 	}
 	c.engines = append(engines, proxyEngines...)
-	c.enginesMu.Unlock()
 
-	c.cfg.ProxyBackends = append([]config.ProxyBackend(nil), backends...)
+	c.cfg.ProxyBackends = slices.Clone(backends)
 	c.routingMu.Lock()
-	c.routingRR = make(map[string]int)
+	clear(c.routingRR)
 	c.routingMu.Unlock()
-	if err := c.refreshModelsLocked(); err != nil {
+	if _, err := c.refreshModelsLocked(c.ctx, false); err != nil {
 		return err
 	}
 	c.pushModelUpdate()
+	log.Printf("applied %d proxy backend configurations", len(backends))
 	return nil
 }
 
 // SetModelPrice 设置模型价格信息，支持按模型定价
 func (c *Client) SetModelPrice(engine string, inputTokenPrice float64, outputTokenPrice float64, cachedInputTokenPrice float64, modelName string) interface{} {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
 	c.modelsMu.Lock()
 	defer c.modelsMu.Unlock()
 	type TIP struct {
@@ -645,16 +537,20 @@ func (c *Client) bandwidthMbps() float64 {
 	return c.cfg.BandwidthMbps
 }
 
-// maxConnections 返回客户端自定义连接数上限（0 = 使用会员默认），cfg 为 nil 时返回 0。
-func (c *Client) maxConnections() int {
-	if c.cfg == nil {
-		return 0
+func (c *Client) maxConnections() *int {
+	if c.runtime == nil {
+		return nil
 	}
-	return c.cfg.MaxConnections
+	limit := c.runtime.limit()
+	return &limit
 }
 
 // pushModelUpdate 主动推送模型价格更新到 server（不等心跳）
 func (c *Client) pushModelUpdate() {
+	c.sendInventory(strconv.FormatInt(time.Now().UnixMilli(), 10))
+}
+
+func (c *Client) sendInventory(timestamp string) {
 	c.wsMu.Lock()
 	defer c.wsMu.Unlock()
 	if c.controlConn == nil {
@@ -665,7 +561,7 @@ func (c *Client) pushModelUpdate() {
 	models := c.modelsSnapshot()
 	pong := public.PPMessage{
 		Type:            public.PONG,
-		Timestamp:       strconv.FormatInt(time.Now().UnixMilli(), 10),
+		Timestamp:       timestamp,
 		AvailableModels: models,
 		BandwidthMbps:   c.bandwidthMbps(),
 		MaxConnections:  c.maxConnections(),
@@ -694,56 +590,6 @@ func (c *Client) WriteWSMessage(msg public.WSMessage) error {
 	return c.controlConn.WriteJSON(msg)
 }
 
-// initTCPConnection 初始化到应用服务器的 TCP 连接
-func (c *Client) initTCPConnection() error {
-	if c.cfg.APPPort == 0 {
-		log.Println("APPPort not configured, skipping TCP connection initialization")
-		return nil
-	}
-
-	address := fmt.Sprintf("127.0.0.1:%d", c.cfg.APPPort)
-	conn, err := net.DialTimeout("tcp", address, 5*time.Second)
-	if err != nil {
-		return fmt.Errorf("connect to TCP server %s error: %w", address, err)
-	}
-
-	c.AppClient = conn
-	log.Printf("✓ TCP connection to app server established: %s", address)
-
-	// 启动消息接收 goroutine
-	go c.receiveTCPMessages()
-
-	return nil
-}
-
-// ensureTCPConnection 确保 TCP 连接可用，如果断开则重连
-func (c *Client) ensureTCPConnection() error {
-	if c.cfg.APPPort == 0 {
-		return fmt.Errorf("APPPort not configured")
-	}
-
-	// 检查现有连接是否有效
-	if c.AppClient != nil {
-		// 尝试设置一个很短的超时来测试连接
-		if err := c.AppClient.SetReadDeadline(time.Now().Add(1 * time.Millisecond)); err == nil {
-			// 重置超时
-			_ = c.AppClient.SetReadDeadline(time.Time{})
-			return nil // 连接正常
-		}
-		// 连接无效，关闭它
-		_ = c.AppClient.Close()
-		c.AppClient = nil
-		log.Println("TCP connection lost, reconnecting...")
-	}
-
-	// 重新建立连接
-	if err := c.initTCPConnection(); err != nil {
-		return err
-	}
-
-	return nil
-}
-
 // Close 关闭客户端连接
 func (c *Client) Close() error {
 	var errors []error
@@ -751,15 +597,6 @@ func (c *Client) Close() error {
 	// 取消上下文
 	if c.cancel != nil {
 		c.cancel()
-	}
-
-	// 关闭 TCP 连接
-	if c.AppClient != nil {
-		if err := c.AppClient.Close(); err != nil {
-			errors = append(errors, fmt.Errorf("close TCP connection error: %w", err))
-		}
-		c.AppClient = nil
-		log.Println("TCP connection closed")
 	}
 
 	// 关闭 WebSocket 连接
@@ -772,6 +609,7 @@ func (c *Client) Close() error {
 		log.Println("WebSocket connection closed")
 	}
 	c.wsMu.Unlock()
+	c.desktopWG.Wait()
 
 	if len(errors) > 0 {
 		return fmt.Errorf("close client errors: %v", errors)
@@ -838,75 +676,6 @@ func parseFloat(v interface{}) float64 {
 	}
 }
 
-// receiveTCPMessages 接收来自TCP服务器的消息
-func (c *Client) receiveTCPMessages() {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("receiveTCPMessages panic recovered: %v", r)
-		}
-	}()
-
-	log.Println("TCP message receiver started")
-	for {
-		log.Println("waiting for message")
-		select {
-		case <-c.ctx.Done():
-			log.Println("TCP message receiver stopped due to context cancellation")
-			return
-		default:
-			if c.AppClient == nil {
-				log.Println("TCP connection is nil, stopping message receiver")
-				return
-			}
-			if err := c.AppClient.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
-				log.Printf("set read deadline error: %v", err)
-				return
-			}
-			// 读取消息长度头（4字节）
-			lengthBytes := make([]byte, 4)
-			n, err := c.AppClient.Read(lengthBytes)
-			if err != nil {
-				// 超时错误可以忽略，继续循环
-				if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-					fmt.Println("read timeout, continuing")
-					continue
-				}
-				log.Printf("read length header error: %v", err)
-				return
-			}
-
-			if n != 4 {
-				log.Printf("invalid length header, expected 4 bytes, got %d", n)
-				continue
-			}
-
-			// 解析消息长度（网络字节序）
-			length := uint32(lengthBytes[0])<<24 | uint32(lengthBytes[1])<<16 |
-				uint32(lengthBytes[2])<<8 | uint32(lengthBytes[3])
-
-			if length == 0 || length > 1024*1024 { // 最大1MB
-				log.Printf("invalid message length: %d", length)
-				continue
-			}
-
-			// 读取消息内容
-			messageBytes := make([]byte, length)
-			totalRead := 0
-			for totalRead < int(length) {
-				n, err := c.AppClient.Read(messageBytes[totalRead:])
-				if err != nil {
-					log.Printf("read message content error: %v", err)
-					return
-				}
-				totalRead += n
-			}
-
-			// 处理接收到的消息
-			c.handleTCPMessage(messageBytes)
-		}
-	}
-}
-
 // handleTCPMessage 处理接收到的TCP消息
 func (c *Client) handleTCPMessage(data []byte) {
 	// 尝试解析为模型价格消息
@@ -926,6 +695,21 @@ func (c *Client) handleTCPMessage(data []byte) {
 		return
 	}
 	log.Printf("📥 Received TCP message: type=%s", envelope.Type)
+	if envelope.Type == "registration_inventory" {
+		if c.cfg == nil || !c.cfg.DesktopInventory {
+			log.Print("ignoring registration inventory for a standalone node")
+			return
+		}
+		var message struct {
+			Data registrationInventory `json:"data"`
+		}
+		if err := json.Unmarshal(data, &message); err != nil {
+			log.Printf("invalid registration inventory: %v", err)
+		} else if err := c.applyRegistrationInventory(message.Data); err != nil {
+			log.Printf("apply registration inventory: %v", err)
+		}
+		return
+	}
 	if envelope.Type == "proxy_backends" {
 		var message struct {
 			Type string                `json:"type"`
@@ -937,36 +721,34 @@ func (c *Client) handleTCPMessage(data []byte) {
 		}
 		if err := c.applyProxyBackends(message.Data); err != nil {
 			log.Printf("apply proxy backends error: %v", err)
-			return
 		}
-		log.Printf("applied %d proxy backend configurations", len(message.Data))
 		return
 	}
 
-	// 处理连接数上限配置（Python 滑块配置，0 ~ 会员上限）
 	if envelope.Type == "max_connections" {
 		var message struct {
 			Type string `json:"type"`
 			Data struct {
-				MaxConnections int `json:"max_connections"`
+				MaxConnections *int `json:"max_connections"`
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(data, &message); err != nil {
 			log.Printf("unmarshal max_connections error: %v", err)
 			return
 		}
-		if c.cfg != nil {
-			c.cfg.MaxConnections = message.Data.MaxConnections
-			log.Printf("✅ max_connections updated to %d", message.Data.MaxConnections)
+		limit := message.Data.MaxConnections
+		if limit == nil || *limit < 0 || c.runtime == nil {
+			log.Print("invalid max_connections update: expected a non-negative integer")
+			return
 		}
-		// 立即通过 WebSocket 推送最新配置到 server
+		c.runtime.setMaxConnections(*limit)
 		c.pushModelUpdate()
 		return
 	}
 
 	var messages TcpMessageWithPrices
 	if err := json.Unmarshal(data, &messages); err != nil {
-		log.Printf("unmarshal TCP message error: %v, data: %s", err, string(data))
+		log.Printf("unmarshal TCP message error: %v", err)
 		return
 	}
 
@@ -995,8 +777,10 @@ func (c *Client) handleTCPMessage(data []byte) {
 	}
 	c.lifecycleMu.Lock()
 	c.cfg.RegisteredModels = registeredModels
+	c.modelsMu.Lock()
 	c.cfg.ModelPrices = modelPrices
-	if err := c.refreshModelsLocked(); err != nil {
+	c.modelsMu.Unlock()
+	if _, err := c.refreshModelsLocked(c.ctx, false); err != nil {
 		c.lifecycleMu.Unlock()
 		log.Printf("refresh selected models error: %v", err)
 		return

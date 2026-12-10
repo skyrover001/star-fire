@@ -3,6 +3,7 @@ import type { SupportedLanguagesType } from '@vben/locales';
 
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
+import { useResizeObserver } from '@vueuse/core';
 
 import { i18n, loadLocaleMessages } from '@vben/locales';
 import { updatePreferences } from '@vben/preferences';
@@ -105,6 +106,18 @@ async function switchLang(lang: SupportedLanguagesType) {
 }
 
 // ---- data helpers ----
+const modelsGrid = ref<HTMLDivElement>();
+const modelColumns = ref(1);
+const modelPreviewLimit = computed(() => modelColumns.value * 2);
+
+useResizeObserver(modelsGrid, ([entry]) => {
+  if (entry) {
+    // The grid resolves auto-fill to one track width per column.
+    const tracks = getComputedStyle(entry.target).gridTemplateColumns;
+    modelColumns.value = tracks.split(/\s+/).length;
+  }
+});
+
 const modelStats = computed(() =>
   [...(homepage.value?.stats.model_stats ?? [])]
     .sort((a, b) => b.calls - a.calls)
@@ -983,9 +996,9 @@ watch(currentLang, () => {
         <p class="section-desc">{{ $t('page.home.modelsDesc') }}</p>
         <div v-if="loading" class="loading-msg">{{ $t('page.home.loading') }}</div>
         <div v-else-if="failed" class="loading-msg">{{ $t('page.home.unavailable') }}</div>
-        <div v-else-if="homepage?.models?.length" class="models-grid">
+        <div v-else-if="homepage?.models?.length" ref="modelsGrid" class="models-grid">
           <div
-            v-for="model in homepage.models.slice(0, 7)"
+            v-for="model in homepage.models.slice(0, modelPreviewLimit)"
             :key="model.name"
             class="model-card"
           >
@@ -1055,6 +1068,15 @@ watch(currentLang, () => {
             </div>
             <div class="status"><span class="dot"></span> {{ $t('page.home.online') }}</div>
           </div>
+          <button
+            v-if="homepage.models.length > modelPreviewLimit"
+            type="button"
+            class="btn btn-outline models-more"
+            :aria-label="$t('page.home.loginForMoreModels')"
+            @click="goLogin"
+          >
+            {{ $t('page.home.moreModels') }}
+          </button>
         </div>
         <div v-else class="loading-msg">{{ $t('page.home.noModels') }}</div>
       </div>
@@ -1326,6 +1348,7 @@ watch(currentLang, () => {
 
 /* Models */
 .models-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 16px; margin-top: 24px; }
+.models-more { grid-column: 1 / -1; justify-self: center; }
 .model-card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 18px 16px 14px; transition: 0.3s; cursor: default; }
 .model-card:hover { border-color: rgba(255, 255, 255, 0.08); background: rgba(255, 255, 255, 0.04); }
 .model-header { display: flex; justify-content: space-between; align-items: center; }
