@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // ClientStats 记录 client 的在线稳定性（SLA）与服务等级统计。
@@ -52,31 +53,18 @@ func (csdb *ClientStatsDB) GetOrCreate(clientID string) (*ClientStats, error) {
 
 // RecordOnline 记录 client 上线：设置 LastOnlineAt = now。
 func (csdb *ClientStatsDB) RecordOnline(clientID string) error {
-	stats, err := csdb.GetOrCreate(clientID)
-	if err != nil {
-		return err
-	}
-	stats.LastOnlineAt = time.Now()
-	stats.UpdatedAt = time.Now()
-	return csdb.db.Save(stats).Error
+	return csdb.db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "client_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{"last_online_at", "updated_at"}),
+	}).Create(&ClientStats{ClientID: clientID, LastOnlineAt: time.Now()}).Error
 }
 
-// RecordOffline 记录 client 掉线：DisconnectCount++，TotalOnlineSeconds += now - LastOnlineAt。
-func (csdb *ClientStatsDB) RecordOffline(clientID string) error {
-	stats, err := csdb.GetOrCreate(clientID)
-	if err != nil {
-		return err
-	}
-	now := time.Now()
-	if !stats.LastOnlineAt.IsZero() {
-		onlineSec := int64(now.Sub(stats.LastOnlineAt).Seconds())
-		if onlineSec > 0 {
-			stats.TotalOnlineSeconds += onlineSec
-		}
-	}
-	stats.DisconnectCount++
-	stats.UpdatedAt = now
-	return csdb.db.Save(stats).Error
+// RecordOffline uses the lifetime of the closing socket, even after a same-ID reconnect.
+func (csdb *ClientStatsDB) RecordOffline(clientID string, uptime time.Duration) error {
+	return csdb.db.Model(&ClientStats{}).Where("client_id = ?", clientID).Updates(map[string]interface{}{
+		"total_online_seconds": gorm.Expr("total_online_seconds + ?", int64(uptime/time.Second)),
+		"disconnect_count":     gorm.Expr("disconnect_count + 1"),
+	}).Error
 }
 
 // GetStats 获取指定 client 的统计记录。

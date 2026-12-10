@@ -8,7 +8,6 @@ import os
 import sys
 import subprocess
 import shutil
-from create_icon import create_icon
 
 def run_command(cmd, description):
     """执行命令并显示进度"""
@@ -31,7 +30,7 @@ def main():
     
     # Step 1: Install dependencies
     if not run_command(
-        [sys.executable, "-m", "pip", "install", "pyinstaller", "pillow"],
+        [sys.executable, "-m", "pip", "install", "pyinstaller", "-r", "requirements.txt"],
         "Installing dependencies"
     ):
         print("\nFailed to install dependencies")
@@ -40,6 +39,7 @@ def main():
     # Step 1.5: Create icon
     print("\n[Creating icon]")
     try:
+        from create_icon import create_icon
         create_icon()
         print("✓ Icon created successfully")
     except Exception as e:

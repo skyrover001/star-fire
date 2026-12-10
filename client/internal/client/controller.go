@@ -8,18 +8,15 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
+	"time"
 
 	"star-fire/client/internal/config"
+	"star-fire/client/internal/inference"
 	"star-fire/pkg/public"
 
 	"github.com/gorilla/websocket"
 	"github.com/sashabaranov/go-openai"
 )
-
-// requestCancels 维护每个进行中请求的取消函数（fingerprint -> context.CancelFunc），
-// 用于 server 放弃某请求时按 fingerprint 取消对应的推理任务。
-var requestCancels sync.Map
 
 func parseHost(host string) (scheme, hostPart string, err error) {
 	parsed, err := url.Parse(host)
@@ -46,31 +43,34 @@ func RegisterClient(c *Client, host, token string) error {
 
 	conn, res, err := websocket.DefaultDialer.Dial(u.String(), requestHeader)
 	if res != nil && res.StatusCode != http.StatusSwitchingProtocols {
+		_ = res.Body.Close()
 		return fmt.Errorf("bad status: %v", res.Status)
 	}
 	if err != nil {
 		return fmt.Errorf("WebSocket connet error: %w", err)
 	}
 
-	c.wsMu.Lock()
-	c.controlConn = conn
-	c.wsMu.Unlock()
-
-	testInfo, _ := json.Marshal(c)
-	log.Println("register info:", string(testInfo), "c.models:", c.Models)
+	c.wsMu.Lock() // REGISTER must be sent before any TCP-triggered model/pool updates.
 	registerInfo := public.WSMessage{
-		Type:    public.REGISTER,
-		Content: c,
+		Type: public.REGISTER,
+		Content: public.ClientRegistration{
+			ID:             c.ID,
+			Models:         c.modelsSnapshot(),
+			BandwidthMbps:  c.bandwidthMbps(),
+			MaxConnections: c.maxConnections(),
+		},
 	}
-	c.wsMu.Lock()
 	err = conn.WriteJSON(registerInfo)
+	if err == nil {
+		c.controlConn = conn
+	}
 	c.wsMu.Unlock()
 	if err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("send register info error: %w", err)
 	}
 
-	log.Println("client register success...", registerInfo.Content)
+	log.Println("client register success")
 	return nil
 }
 
@@ -79,10 +79,40 @@ func (c *Client) HandleMessages() {
 	c.wsMu.Lock()
 	conn := c.controlConn
 	c.wsMu.Unlock()
+	if conn == nil {
+		return
+	}
+	readCtx, cancel := context.WithCancel(c.ctx)
+	refresh := make(chan struct{}, 1)
+	refreshed := make(chan struct{})
+	go func() {
+		defer close(refreshed)
+		for {
+			select {
+			case <-readCtx.Done():
+				return
+			case <-refresh:
+				changed, err := c.discoverModels(readCtx)
+				if err != nil {
+					if readCtx.Err() != nil {
+						return
+					}
+					log.Printf("refresh advertised models: %v", err)
+				} else if changed {
+					c.pushModelUpdate()
+				}
+			}
+		}
+	}()
 	defer func() {
+		cancel()
 		c.wsMu.Lock()
 		_ = conn.Close()
+		if c.controlConn == conn {
+			c.controlConn = nil
+		}
 		c.wsMu.Unlock()
+		<-refreshed
 	}()
 
 	// 创建消息通道
@@ -98,11 +128,16 @@ func (c *Client) HandleMessages() {
 				errorCh <- err
 				return
 			}
-			messageCh <- message
+			select {
+			case messageCh <- message:
+			case <-readCtx.Done():
+				return
+			}
 		}
 	}()
 
 	// 主循环
+	confirmed := false
 	for {
 		select {
 		case <-c.ctx.Done():
@@ -114,7 +149,11 @@ func (c *Client) HandleMessages() {
 		case message := <-messageCh:
 			switch message.Type {
 			case public.KEEPALIVE:
-				c.handleKeepAlive(message)
+				if c.handleKeepAlive(message, refresh) && !confirmed {
+					// The gateway starts sending heartbeats after accepting REGISTER.
+					confirmed = true
+					log.Println("gateway registration confirmed by heartbeat")
+				}
 			case public.MESSAGE:
 				c.handleChatMessage(message)
 			case public.EMBEDDING_REQUEST:
@@ -142,34 +181,19 @@ func (c *Client) HandleMessages() {
 	}
 }
 
-func (c *Client) handleKeepAlive(message public.WSMessage) {
-	log.Printf("recieve pong")
-	_ = c.refreshModels()
-	// for test update model price
-	log.Println("update model price...")
-	models := c.modelsSnapshot()
-	for _, model := range models {
-		fmt.Println("model:", model.Name, "price:", model.OPPM, "inputPrice:", model.IPPM)
+func (c *Client) handleKeepAlive(message public.WSMessage, refresh chan<- struct{}) bool {
+	content, _ := message.Content.(map[string]any)
+	timestamp, ok := content["timestamp"].(string)
+	if !ok || timestamp == "" {
+		log.Print("invalid heartbeat: missing timestamp")
+		return false
 	}
-	pong := public.PPMessage{
-		Type:            public.PONG,
-		Timestamp:       message.Content.(map[string]interface{})["timestamp"].(string),
-		AvailableModels: models,
-		BandwidthMbps:   c.bandwidthMbps(),
-		MaxConnections:  c.maxConnections(),
+	c.sendInventory(timestamp)
+	select {
+	case refresh <- struct{}{}:
+	default: // A discovery pass is already queued.
 	}
-	response := public.WSMessage{
-		Type:    public.KEEPALIVE,
-		Content: pong,
-	}
-
-	c.wsMu.Lock()
-	err := c.controlConn.WriteJSON(response)
-	c.wsMu.Unlock()
-	if err != nil {
-		log.Printf("send pong error: %v", err)
-	}
-	fmt.Println("pong message is:", response)
+	return true
 }
 
 func (c *Client) handleReconnect(message public.WSMessage) {
@@ -205,17 +229,15 @@ func (c *Client) handleModelPriceUpdate(message public.WSMessage) {
 	if c.cfg.ModelPrices == nil {
 		c.cfg.ModelPrices = make(map[string]config.ModelPrice)
 	}
-	c.cfg.ModelPrices[update.Model] = config.ModelPrice{
-		InputPrice:       update.IPPM,
-		OutputPrice:      update.OPPM,
-		CachedInputPrice: update.CIPPM,
-	}
+	price := c.cfg.ModelPrices[update.Model]
+	price.InputPrice, price.OutputPrice, price.CachedInputPrice = update.IPPM, update.OPPM, update.CIPPM
+	c.cfg.ModelPrices[update.Model] = price
 	log.Printf("model price updated by server: %s %.6f/%.6f/%.6f", update.Model, update.IPPM, update.OPPM, update.CIPPM)
 }
 
 func (c *Client) handleAbort(fingerprint string) {
 	log.Printf("recieve abort message for fingerprint: %v", fingerprint)
-	if cancel, ok := requestCancels.LoadAndDelete(fingerprint); ok {
+	if cancel, ok := c.requestCancels.Load(fingerprint); ok {
 		cancel.(context.CancelFunc)()
 	}
 }
@@ -268,32 +290,9 @@ func (c *Client) handleChatMessage(message public.WSMessage) {
 		}
 	}
 
-	// 为每个请求创建独立的可取消 context，便于按 fingerprint 单独取消
-	ctx, cancel := context.WithCancel(c.ctx)
-	requestCancels.Store(message.FingerPrint, cancel)
-
-	go func() {
-		defer func() {
-			cancel()
-			requestCancels.Delete(message.FingerPrint)
-		}()
-
-		engine, err := c.findEngineForModelFormat(openaiReq.Model, format)
-		if err != nil {
-			log.Printf("not found support model %s engine: %v", openaiReq.Model, err)
-			return
-		}
-
-		responseConn, err := openResponseConn(c.starFireHost, message.FingerPrint)
-		if err != nil {
-			log.Printf("open response connection error: %v", err)
-			return
-		}
-		defer responseConn.Close()
-		if err = engine.HandleChat(ctx, message.FingerPrint, &openaiReq, responseConn); err != nil {
-			log.Printf("handle chat message error: %v", err)
-		}
-	}()
+	c.handleInference(message.FingerPrint, modelRoute{model: openaiReq.Model, format: format}, openaiReq.Stream, func(ctx context.Context, engine inference.Engine, conn *websocket.Conn) error {
+		return engine.HandleChat(ctx, message.FingerPrint, &openaiReq, conn)
+	})
 }
 
 func (c *Client) handleEmbeddingMessage(message public.WSMessage) {
@@ -306,26 +305,68 @@ func (c *Client) handleEmbeddingMessage(message public.WSMessage) {
 		return
 	}
 
-	go func() {
-		engine, err := c.findEngineForModel(string(openaiReq.Model))
-		if err != nil {
-			log.Printf("not found support model %s engine: %v", openaiReq.Model, err)
-			return
-		}
+	c.handleInference(message.FingerPrint, modelRoute{model: string(openaiReq.Model), embedding: true}, false, func(ctx context.Context, engine inference.Engine, conn *websocket.Conn) error {
+		return engine.HandleEmbedding(ctx, message.FingerPrint, &openaiReq, conn)
+	})
+}
 
-		responseConn, err := openResponseConn(c.starFireHost, message.FingerPrint)
+func inferenceContext(parent context.Context, streaming bool) (context.Context, context.CancelFunc) {
+	if streaming {
+		// The gateway enforces the stream deadlines and cancels via ABORT or socket closure.
+		return context.WithCancel(parent)
+	}
+	return context.WithTimeout(parent, public.CHAT_MAX_TIME*time.Second)
+}
+
+func (c *Client) handleInference(fingerprint string, route modelRoute, streaming bool, infer func(context.Context, inference.Engine, *websocket.Conn) error) {
+	ctx, cancel := inferenceContext(c.ctx, streaming)
+	// Register before returning to the control loop so an immediate ABORT can find the request.
+	c.requestCancels.Store(fingerprint, cancel)
+	reserved := c.runtime.tryReserve()
+	go func() {
+		defer c.requestCancels.Delete(fingerprint)
+		defer cancel()
+		if reserved {
+			defer c.runtime.release()
+		}
+		conn, err := openResponseConn(ctx, c.starFireHost, fingerprint)
 		if err != nil {
-			log.Printf("open response connection error: %v", err)
+			log.Printf("open response connection for %s: %v", fingerprint, err)
 			return
 		}
-		defer responseConn.Close()
-		if err := engine.HandleEmbedding(c.ctx, message.FingerPrint, &openaiReq, responseConn); err != nil {
-			log.Printf("handle embedding request error: %v", err)
+		defer conn.Close()
+		if !reserved {
+			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			_ = conn.WriteJSON(public.WSMessage{Type: public.CLOSE, Content: "node pool is full", FingerPrint: fingerprint})
+			return
+		}
+		// Closing the response connection cancels inference even if the ABORT frame is lost.
+		stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+		defer stop()
+		go func() {
+			_, _, _ = conn.ReadMessage()
+			cancel()
+		}()
+		engine, err := c.findEngine(route)
+		if err != nil {
+			log.Printf("[%s] engine selection: %v", fingerprint, err)
+			_ = conn.WriteJSON(public.WSMessage{Type: public.MODEL_ERROR, Content: err.Error(), FingerPrint: fingerprint})
+			return
+		}
+		if ctx.Err() == nil {
+			kind := "chat"
+			if route.embedding {
+				kind = "embedding"
+			}
+			log.Printf("node dispatch: %s %s", engine.Name(), kind)
+			if err := infer(ctx, engine, conn); err != nil {
+				log.Printf("handle inference %s error: %v", fingerprint, err)
+			}
 		}
 	}()
 }
 
-func openResponseConn(host, fingerprint string) (*websocket.Conn, error) {
+func openResponseConn(ctx context.Context, host, fingerprint string) (*websocket.Conn, error) {
 	wsScheme, wsHost, err := parseHost(host)
 	if err != nil {
 		return nil, fmt.Errorf("parse host error: %w", err)
@@ -333,8 +374,13 @@ func openResponseConn(host, fingerprint string) (*websocket.Conn, error) {
 	u := url.URL{Scheme: wsScheme, Host: wsHost, Path: fmt.Sprintf("/response/%s", fingerprint)}
 	log.Printf("open response connection: %s", u.String())
 
-	conn, _, err := websocket.DefaultDialer.Dial(u.String(), nil)
+	dialCtx, cancel := context.WithTimeout(ctx, public.CHAT_MAX_TIME*time.Second)
+	defer cancel()
+	conn, res, err := websocket.DefaultDialer.DialContext(dialCtx, u.String(), nil)
 	if err != nil {
+		if res != nil {
+			_ = res.Body.Close()
+		}
 		return nil, fmt.Errorf("websocket connect error: %w", err)
 	}
 
@@ -405,7 +451,7 @@ func (c *Client) handleIncome(message public.WSMessage) {
 	}
 
 	// 发送到 TCP 服务器
-	if err := c.sendToTCPServer(string(jsonBytes)); err != nil {
+	if err := c.sendToTCPServer(jsonBytes); err != nil {
 		log.Printf("发送收益到 TCP 服务器失败: %v", err)
 	} else {
 		log.Printf("✓ 收益已发送: %.8f ¥ (模型: %v, 总收益: %v)", incomeValue, model, totalIncome)
@@ -441,45 +487,7 @@ func (c *Client) handleLatencyExceeded(message public.WSMessage) {
 		return
 	}
 
-	if err := c.sendToTCPServer(string(jsonBytes)); err != nil {
+	if err := c.sendToTCPServer(jsonBytes); err != nil {
 		log.Printf("发送延迟过高通知到 TCP 服务器失败: %v", err)
 	}
-}
-
-// sendToTCPServer 发送消息到 TCP 服务器（协议: 4字节长度头 + UTF-8内容）
-func (c *Client) sendToTCPServer(message string) error {
-	// 确保 TCP 连接可用
-	if err := c.ensureTCPConnection(); err != nil {
-		return fmt.Errorf("ensure TCP connection error: %w", err)
-	}
-
-	// 编码消息为 UTF-8
-	messageBytes := []byte(message)
-	length := uint32(len(messageBytes))
-
-	// 发送长度头（4字节，网络字节序）
-	lengthBytes := make([]byte, 4)
-	lengthBytes[0] = byte(length >> 24)
-	lengthBytes[1] = byte(length >> 16)
-	lengthBytes[2] = byte(length >> 8)
-	lengthBytes[3] = byte(length)
-
-	if _, err := c.AppClient.Write(lengthBytes); err != nil {
-		// 写入失败，可能是连接断开，尝试重连一次
-		log.Printf("write length header failed: %v, attempting to reconnect...", err)
-		if reconnectErr := c.ensureTCPConnection(); reconnectErr != nil {
-			return fmt.Errorf("reconnect failed: %w", reconnectErr)
-		}
-		// 重新尝试发送长度头
-		if _, retryErr := c.AppClient.Write(lengthBytes); retryErr != nil {
-			return fmt.Errorf("write length header error after reconnect: %w", retryErr)
-		}
-	}
-
-	// 发送消息内容
-	if _, err := c.AppClient.Write(messageBytes); err != nil {
-		return fmt.Errorf("write message content error: %w", err)
-	}
-
-	return nil
 }

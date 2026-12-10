@@ -1,48 +1,40 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"star-fire/internal/models"
 	"star-fire/pkg/public"
-	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 	"github.com/sashabaranov/go-openai"
 )
 
 // HandleEmbeddingRequest 处理embedding请求
 func HandleEmbeddingRequest(c *gin.Context, server *models.Server) {
 	var request openai.EmbeddingRequest
-	fingerPrint := uuid.NewString()
 
-	err := c.ShouldBindJSON(&request)
-	if err != nil {
+	if err := c.ShouldBindJSON(&request); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
 		return
 	}
 
-	// 使用专门的embedding负载均衡器
-	userID, _ := c.Get("user_id")
-	userIDStr, _ := userID.(string)
-	client := server.LoadBalanceEmbedding(string(request.Model), userIDStr)
+	userID := c.GetString("user_id")
+	model := string(request.Model)
+	client := server.LoadBalanceEmbedding(model, userID, nil)
 	if client == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "No available client for embedding model"})
 		return
 	}
 
-	// 检查客户端是否支持embedding
-	if !isEmbeddingModelSupported(client, request.Model) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Model does not support embedding"})
-		return
-	}
-
 	// Balance pre-check: reject if balance insufficient (OpenAI-compatible error)
-	balance, _, _ := server.UserDB.GetBalance(userIDStr)
+	balance, _, _ := server.UserDB.GetBalance(userID)
 	if balance <= 0 {
 		c.JSON(http.StatusPaymentRequired, gin.H{
 			"error": gin.H{
@@ -55,107 +47,67 @@ func HandleEmbeddingRequest(c *gin.Context, server *models.Server) {
 		return
 	}
 
-	// 获取embedding模型的定价 (只有输入tokens，没有输出tokens)
-	ippm := 0.1 // 默认embedding输入tokens价格
-	for _, m := range client.Models {
-		if m.Name == string(request.Model) {
-			ippm = m.IPPM
-			break
+	ctx := c.Request.Context()
+	exclude := map[string]bool{}
+	for client != nil && ctx.Err() == nil {
+		if reserved := server.ReserveEmbeddingClient(client, model); reserved != nil {
+			node := &nodeAttempt{server: server, client: client, model: reserved}
+			defer node.close()
+			handleEmbeddingResponse(c, node, request)
+			return
 		}
+		exclude[client.ID] = true
+		client = server.LoadBalanceEmbedding(model, userID, exclude)
 	}
-
-	log.Println("Client ID:", client.ID, "Embedding Model:", request.Model, "IPPM:", ippm)
-
-	// 保存fingerprint和客户端关系
-	if err := server.ClientFingerprintDB.SaveFingerprint(fingerPrint, client.ID, "preparing"); err != nil {
-		log.Printf("save fingerprint and client relation failed: %v", err)
+	if ctx.Err() == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "No available client for embedding model"})
 	}
+}
 
-	// 发送 embedding 请求到客户端（ControlConn 单 writer 串行写入）。
-	err = client.SendControl(public.WSMessage{
-		Type:        public.EMBEDDING_REQUEST,
-		Content:     request,
-		FingerPrint: fingerPrint,
-	})
+func handleEmbeddingResponse(c *gin.Context, node *nodeAttempt, request openai.EmbeddingRequest) {
+	ctx := c.Request.Context()
+	conn, err := node.open(ctx, public.WSMessage{Type: public.EMBEDDING_REQUEST, Content: request}, time.Time{})
+	var response nodeResponseFrame
+	if err == nil {
+		response, err = conn.readFrame()
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error while writing json to client:" + err.Error()})
+		log.Printf("embedding response from client %s: %v", node.client.ID, err)
+		var netErr net.Error
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			c.JSON(http.StatusGatewayTimeout, gin.H{"error": "Embedding node timed out"})
+		} else {
+			c.JSON(http.StatusBadGateway, gin.H{"error": "Failed to receive embedding response"})
+		}
 		return
 	}
 
-	waitStart := time.Now()
-	handleEmbeddingResponse(c, server, fingerPrint, waitStart, client.ID, ippm)
-}
-
-// handleEmbeddingResponse 处理embedding响应
-func handleEmbeddingResponse(c *gin.Context, server *models.Server, fingerPrint string, waitStart time.Time, clientID string, ippm float64) {
-	for {
-		if server.RespClients[fingerPrint] == nil {
-			time.Sleep(1 * time.Millisecond)
-			continue
-		}
-
-		// 更新fingerprint状态
-		if err := server.ClientFingerprintDB.UpdateFingerprint(fingerPrint, clientID, "transmitting"); err != nil {
-			log.Printf("update fingerprint failed: %v", err)
-			_ = server.RespClients[fingerPrint].Close()
-			server.RemoveRespClient(fingerPrint)
-			return
-		}
-
-		// 进入 transmitting 后，增加该 client 的内存连接计数（会员连接数限制用）
-		if c := server.GetClientByID(clientID); c != nil {
-			c.IncrActiveConnections()
-		}
-
-		var response public.WSMessage
-		err := server.RespClients[fingerPrint].ReadJSON(&response)
-		if err != nil {
-			log.Println("Error while reading json from client:", err)
-			cleanupEmbeddingRequest(server, fingerPrint, clientID)
-			return
-		}
-
-		switch response.Type {
-		case public.EMBEDDING_RESPONSE:
-			handleStandardEmbeddingResponse(c, server, fingerPrint, response, clientID, ippm)
-			return
-
-		case public.MODEL_ERROR:
-			log.Printf("Embedding model error: %v", response.Content)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": response.Content})
-			cleanupEmbeddingRequest(server, fingerPrint, clientID)
-			return
-
-		case public.CLOSE:
-			log.Printf("Embedding request closed by client")
-			cleanupEmbeddingRequest(server, fingerPrint, clientID)
-			return
-
-		default:
-			log.Printf("Unknown response type for embedding: %s", response.Type)
-			cleanupEmbeddingRequest(server, fingerPrint, clientID)
-			return
-		}
+	switch response.Type {
+	case public.EMBEDDING_RESPONSE:
+		node.finished = true
+		handleStandardEmbeddingResponse(c, node, response)
+	case public.MODEL_ERROR:
+		node.finished = true
+		log.Printf("Embedding model error: %s", response.errorMessage())
+		c.JSON(http.StatusInternalServerError, gin.H{"error": response.Content})
+	default:
+		node.finished = response.Type == public.CLOSE
+		log.Printf("Unexpected embedding response from client %s: %s", node.client.ID, response.Type)
+		c.JSON(http.StatusBadGateway, gin.H{"error": "Invalid embedding response from node"})
 	}
 }
 
 // handleStandardEmbeddingResponse 处理标准embedding响应
-func handleStandardEmbeddingResponse(c *gin.Context, server *models.Server, fingerPrint string, response public.WSMessage, clientID string, ippm float64) {
+func handleStandardEmbeddingResponse(c *gin.Context, node *nodeAttempt, response nodeResponseFrame) {
+	server, fingerPrint, clientID, ippm := node.server, node.fingerprint, node.client.ID, node.model.IPPM
 	// 将响应内容转换为OpenAI embedding响应格式
-	responseBytes, err := json.Marshal(response.Content)
-	if err != nil {
-		log.Printf("Error marshaling embedding response: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error processing response"})
-		cleanupEmbeddingRequest(server, fingerPrint, clientID)
-		return
-	}
-
 	var embeddingResp openai.EmbeddingResponse
-	err = json.Unmarshal(responseBytes, &embeddingResp)
-	if err != nil {
+	if err := json.Unmarshal(response.Content, &embeddingResp); err != nil {
 		log.Printf("Error unmarshaling embedding response: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error processing response"})
-		cleanupEmbeddingRequest(server, fingerPrint, clientID)
 		return
 	}
 
@@ -164,8 +116,7 @@ func handleStandardEmbeddingResponse(c *gin.Context, server *models.Server, fing
 	revenue := float64(inputTokens) * ippm / 1000000 // embedding只有输入tokens
 
 	// 获取用户信息和API Key信息（从中间件中获取）
-	userID, _ := c.Get("user_id")
-	apiKey, _ := c.Get("api_key")
+	userID := c.GetString("user_id")
 
 	// 生成请求ID
 	requestID := fmt.Sprintf("emb_%s_%d", fingerPrint, time.Now().Unix())
@@ -177,16 +128,15 @@ func handleStandardEmbeddingResponse(c *gin.Context, server *models.Server, fing
 	}
 
 	// Deduct balance
-	userIDStr := userID.(string)
-	if err := server.UserDB.DeductBalance(userIDStr, cost); err != nil {
-		log.Printf("余额扣费失败(embedding): user=%s, cost=%.6f, error=%v", userIDStr, cost, err)
+	if err := server.UserDB.DeductBalance(userID, cost); err != nil {
+		log.Printf("余额扣费失败(embedding): user=%s, cost=%.6f, error=%v", userID, cost, err)
 		// Continue recording usage even if deduction fails
 	}
 
 	tokenUsage := models.TokenUsage{
 		RequestID:    requestID,
-		UserID:       userIDStr,
-		APIKey:       apiKey.(string),
+		UserID:       userID,
+		APIKey:       c.GetString("api_key"),
 		ClientID:     clientID,
 		ClientIP:     c.ClientIP(),
 		Model:        string(embeddingResp.Model),
@@ -203,8 +153,7 @@ func handleStandardEmbeddingResponse(c *gin.Context, server *models.Server, fing
 		CreatedAt:    time.Now(),
 	}
 
-	err = server.TokenUsageDB.RecordTokenUsage(tokenUsage)
-	if err != nil {
+	if err := server.TokenUsageDB.RecordTokenUsage(tokenUsage); err != nil {
 		log.Printf("Error recording embedding token usage: %v", err)
 		// 即使记录失败，也继续返回响应
 	} else {
@@ -217,7 +166,6 @@ func handleStandardEmbeddingResponse(c *gin.Context, server *models.Server, fing
 
 	// 返回embedding响应
 	c.JSON(http.StatusOK, embeddingResp)
-	cleanupEmbeddingRequest(server, fingerPrint, clientID)
 }
 
 // calculateEmbeddingTokens 计算embedding请求的token数量
@@ -242,143 +190,4 @@ func calculateEmbeddingTokens(response openai.EmbeddingResponse) int {
 	}
 
 	return totalTokens
-}
-
-// isEmbeddingModelSupported 检查模型是否支持embedding
-func isEmbeddingModelSupported(client *models.Client, modelName openai.EmbeddingModel) bool {
-	// 检查客户端是否有这个模型
-	for _, model := range client.Models {
-		if model.Name == string(modelName) {
-			// 检查是否为embedding模型
-			return isEmbeddingModel(string(modelName))
-		}
-	}
-	return false
-}
-
-// isEmbeddingModel 判断模型名称是否为embedding模型
-func isEmbeddingModel(modelName string) bool {
-	embeddingModels := []string{
-		// OpenAI embedding models
-		"text-embedding-ada-002",
-		"text-embedding-3-small",
-		"text-embedding-3-large",
-		"text-similarity-davinci-001",
-		"text-similarity-curie-001",
-		"text-similarity-babbage-001",
-		"text-similarity-ada-001",
-		"text-search-ada-doc-001",
-		"text-search-ada-query-001",
-		"text-search-babbage-doc-001",
-		"text-search-babbage-query-001",
-		"text-search-curie-doc-001",
-		"text-search-curie-query-001",
-		"text-search-davinci-doc-001",
-		"text-search-davinci-query-001",
-		"code-search-ada-code-001",
-		"code-search-ada-text-001",
-		"code-search-babbage-code-001",
-		"code-search-babbage-text-001",
-
-		// BGE (BAAI General Embedding) models
-		"bge-large-en",
-		"bge-base-en",
-		"bge-small-en",
-		"bge-large-zh",
-		"bge-base-zh",
-		"bge-small-zh",
-		"bge-large-en-v1.5",
-		"bge-base-en-v1.5",
-		"bge-small-en-v1.5",
-		"bge-large-zh-v1.5",
-		"bge-base-zh-v1.5",
-		"bge-small-zh-v1.5",
-		"bge-m3",
-		"bge-multilingual-gemma2",
-		"bge-reranker-large",
-		"bge-reranker-base",
-		"bge-reranker-v2-m3",
-		"bge-reranker-v2-gemma",
-
-		// BGE model variations with different naming patterns
-		"BAAI/bge-large-en",
-		"BAAI/bge-base-en",
-		"BAAI/bge-small-en",
-		"BAAI/bge-large-zh",
-		"BAAI/bge-base-zh",
-		"BAAI/bge-small-zh",
-		"BAAI/bge-large-en-v1.5",
-		"BAAI/bge-base-en-v1.5",
-		"BAAI/bge-small-en-v1.5",
-		"BAAI/bge-large-zh-v1.5",
-		"BAAI/bge-base-zh-v1.5",
-		"BAAI/bge-small-zh-v1.5",
-		"BAAI/bge-m3",
-		"BAAI/bge-multilingual-gemma2",
-		"BAAI/bge-reranker-large",
-		"BAAI/bge-reranker-base",
-		"BAAI/bge-reranker-v2-m3",
-		"BAAI/bge-reranker-v2-gemma",
-	}
-
-	for _, embeddingModel := range embeddingModels {
-		if modelName == embeddingModel {
-			return true
-		}
-	}
-
-	// 检查模型名称中是否包含embedding相关关键词（包括BGE）
-	embeddingKeywords := []string{"embed", "embedding", "similarity", "search", "bge", "reranker"}
-	modelLower := strings.ToLower(modelName)
-	for _, keyword := range embeddingKeywords {
-		if contains(modelName, keyword) {
-			return true
-		}
-	}
-
-	// BGE模型的特殊模式匹配
-	if strings.Contains(modelLower, "bge-") ||
-		strings.Contains(modelLower, "baai/bge") ||
-		strings.Contains(modelLower, "bge_") {
-		return true
-	}
-
-	return false
-}
-
-// contains 检查字符串是否包含子字符串（忽略大小写）
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && (s == substr ||
-		(len(s) > len(substr) && s[:len(substr)] == substr) ||
-		(len(s) > len(substr) && s[len(s)-len(substr):] == substr) ||
-		(len(s) > len(substr) && findSubstring(s, substr)))
-}
-
-func findSubstring(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
-}
-
-// cleanupEmbeddingRequest 清理embedding请求资源
-func cleanupEmbeddingRequest(server *models.Server, fingerPrint, clientID string) {
-	if server.RespClients[fingerPrint] != nil {
-		_ = server.RespClients[fingerPrint].Close()
-		server.RemoveRespClient(fingerPrint)
-	}
-
-	// 更新fingerprint状态为完成
-	if err := server.ClientFingerprintDB.UpdateFingerprint(fingerPrint, "", "completed"); err != nil {
-		log.Printf("update fingerprint to completed failed: %v", err)
-	}
-
-	// 递减该 client 的内存连接计数（与 transmitting 时的 +1 对应）
-	if clientID != "" {
-		if c := server.GetClientByID(clientID); c != nil {
-			c.DecrActiveConnections()
-		}
-	}
 }

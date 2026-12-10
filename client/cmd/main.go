@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -129,20 +130,10 @@ func isChild() bool {
 }
 
 func runClient(cfg *configs.Config) {
-	// 创建退出信号通道
-	quit := make(chan struct{})
-	defer close(quit)
-
-	// 监听系统信号
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-
-	go func() {
-		<-sigCh
-		log.Println("收到退出信号，正在关闭服务...")
-		close(quit)
-	}()
-
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	quit := ctx.Done()
+	pool := client.NewRuntime(cfg.MaxConnections, cfg.OllamaCapacity)
 	backoff := newReconnectBackoff()
 
 retryClient:
@@ -152,7 +143,7 @@ retryClient:
 			log.Println("程序正常退出")
 			return
 		default:
-			c, err := client.NewClient(cfg)
+			c, err := client.NewClient(cfg, pool)
 			if err != nil {
 				delay := backoff.Next()
 				log.Printf("创建客户端失败: %v，%v后重试", err, delay)

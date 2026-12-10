@@ -314,8 +314,10 @@ func TestScoreRefresherRefreshOnce(t *testing.T) {
 
 	c1 := &Client{ID: "c1", Models: []*public.Model{{Name: "model-a"}}}
 	c2 := &Client{ID: "c2", Models: []*public.Model{{Name: "model-a"}}}
-	server.RegisterModel(&public.Model{Name: "model-a"}, c1)
-	server.RegisterModel(&public.Model{Name: "model-a"}, c2)
+	for _, client := range []*Client{c1, c2} {
+		server.TrackClient(client)
+		server.PublishClient(client, client.Models, 0, nil)
+	}
 
 	server.refreshScoresOnce()
 
@@ -335,7 +337,7 @@ func TestScoreRefresherRefreshOnce(t *testing.T) {
 }
 
 // TestCooldownFilteredInLoadBalance 验证：冷却中的 client 在 LoadBalanceExcluding 中被过滤，
-// 且不被 RemoveClient 删除；冷却到期后可再次被选。
+// 且保留在注册表中；冷却到期后可再次被选。
 func TestCooldownFilteredInLoadBalance(t *testing.T) {
 	origEnabled := configs.Config.LBCooldownEnabled
 	origBase := configs.Config.LBCooldownBaseMs
@@ -348,12 +350,13 @@ func TestCooldownFilteredInLoadBalance(t *testing.T) {
 
 	server := newTestSmartServer(t)
 	server.LoadBalanceAlgorithm = "smart"
-	model := &public.Model{Name: "model-a"}
 	dummyConn := &websocket.Conn{}
 	healthy := &Client{ID: "healthy", Status: "online", ControlConn: dummyConn, Models: []*public.Model{{Name: "model-a", IPPM: 1, OPPM: 1}}}
 	cooldown := &Client{ID: "cooldown", Status: "online", ControlConn: dummyConn, Models: []*public.Model{{Name: "model-a", IPPM: 1, OPPM: 1}}}
-	server.RegisterModel(model, healthy)
-	server.RegisterModel(model, cooldown)
+	for _, client := range []*Client{healthy, cooldown} {
+		server.TrackClient(client)
+		server.PublishClient(client, client.Models, 0, nil)
+	}
 
 	// 触发冷却
 	cooldown.IncrFailures()

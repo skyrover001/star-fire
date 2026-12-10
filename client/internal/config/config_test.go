@@ -135,8 +135,39 @@ func TestValidateConfigAcceptsProxyBackendKey(t *testing.T) {
 			{Name: "a", BaseURL: "https://a.test/v1", APIKey: "key-a", Enabled: true},
 		},
 	}
+
 	if err := ValidateConfig(cfg); err != nil {
 		t.Fatalf("proxy backend key should satisfy OpenAI requirement: %v", err)
+	}
+}
+
+func TestDesktopProxyListIsAuthoritative(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("OPENAI_API_BASE", "")
+	for _, tc := range []struct {
+		name, fields string
+		valid, list  bool
+	}{
+		{"legacy", ``, true, false},
+		{"empty", `,"proxy_backends":[]`, false, true},
+		{"disabled", `,"proxy_backends":[{"base_url":"https://disabled.test","api_key":"fixture","enabled":false}]`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{StarFireHost: "https://server.test", JoinToken: "fixture", LocalInferenceType: "openai",
+				ConfigFile: writeTestConfig(t, `{"proxy_base_url":"https://legacy.test","proxy_api_key":"legacy"`+tc.fields+`}`)}
+			loadConfigFile(cfg, nil)
+			if err := ValidateConfig(cfg); (err == nil) != tc.valid || (cfg.ProxyBackends != nil) != tc.list {
+				t.Fatalf("proxy-only validation = %v, explicit list = %t", err, cfg.ProxyBackends != nil)
+			}
+		})
+	}
+	cfg := &Config{StarFireHost: "https://server.test", JoinToken: "fixture", LocalInferenceType: "all", ProxyBackends: []ProxyBackend{}}
+	if err := ValidateConfig(cfg); err != nil {
+		t.Fatalf("mixed mode with only external Ollama: %v", err)
+	}
+	cfg.OpenAIOnly = true
+	if err := ValidateConfig(cfg); err == nil {
+		t.Fatal("proxy-only registration accepted an empty list")
 	}
 }
 

@@ -2,292 +2,200 @@ package service
 
 import (
 	"encoding/json"
-	"fmt"
+	"errors"
 	"log"
-	"star-fire/internal/models"
-	"star-fire/pkg/public"
-	"star-fire/pkg/utils"
 	"strconv"
+	"strings"
 	"time"
 
-	"github.com/ollama/ollama/api"
+	"star-fire/internal/models"
+	"star-fire/pkg/public"
 )
 
 func HandleClientConnection(client *models.Client, server *models.Server) {
-	// if client is registered then keep the connection alive
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Printf("keep alive goroutine recovered from panic: %v", r)
-				client.Status = "offline"
-			}
-		}()
-		keepAliveClient(client, server)
-	}()
-	handleClientMessages(client, server)
-	client.ControlConnMutex.Lock()
-	client.ControlConn = nil
-	client.ControlConnMutex.Unlock()
-	client.StopControlWriter()
-
-	// 连接断开，主动清理该 client 注册的所有模型
-	for _, m := range client.Models {
-		server.RemoveClientInstance(m.Name, client)
+	conn := client.ControlSocket()
+	if conn == nil {
+		return
 	}
+	var onlineAt, lastTrend time.Time
+	defer func() {
+		client.CloseControl()
+		client.StopControlWriter()
+		if onlineAt.IsZero() {
+			return
+		}
+		if err := server.SaveCurrentClient(client); err != nil {
+			log.Printf("persist offline client %s: %v", client.ID, err)
+		}
+		server.UntrackClient(client)
+		if server.ClientStatsDB != nil {
+			if err := server.ClientStatsDB.RecordOffline(client.ID, time.Since(onlineAt)); err != nil {
+				log.Printf("record client %s offline: %v", client.ID, err)
+			}
+		}
+	}()
 
-	// 记录 client 掉线（smart 负载均衡：在线稳定性统计）
-	if server.ClientStatsDB != nil && client.ID != "" {
-		if err := server.ClientStatsDB.RecordOffline(client.ID); err != nil {
-			log.Printf("record client offline failed: %v", err)
+	_ = conn.SetReadDeadline(time.Now().Add(public.MAXLATENCE * time.Millisecond))
+	for {
+		var message struct {
+			Type    string          `json:"type"`
+			Content json.RawMessage `json:"content"`
+		}
+		if err := conn.ReadJSON(&message); err != nil {
+			log.Printf("read client %s control message: %v", client.ID, err)
+			return
+		}
+		switch message.Type {
+		case public.REGISTER:
+			var registration public.ClientRegistration
+			if err := decodeNodeUpdate(message.Content, &registration); err != nil {
+				log.Printf("invalid registration from client %s: %v", client.ID, err)
+				continue
+			}
+			if onlineAt.IsZero() {
+				server.TrackClient(client)
+				onlineAt = time.Now()
+				_ = conn.SetReadDeadline(time.Time{})
+				go keepAliveClient(client)
+				if server.ClientStatsDB != nil {
+					if err := server.ClientStatsDB.RecordOnline(client.ID); err != nil {
+						log.Printf("record client %s online: %v", client.ID, err)
+					}
+				}
+			}
+			if !server.PublishClient(client, registration.Models, registration.BandwidthMbps, registration.MaxConnections) {
+				return
+			}
+			if err := server.SaveCurrentClient(client); err != nil {
+				log.Printf("persist registered client %s: %v", client.ID, err)
+			}
+			saveModelTrends(server, client, "register model", "贡献了模型")
+			lastTrend = time.Now()
+		case public.KEEPALIVE:
+			if onlineAt.IsZero() {
+				continue
+			}
+			var pong public.PPMessage
+			if err := decodeNodeUpdate(message.Content, &pong); err != nil || pong.Type != public.PONG {
+				log.Printf("invalid inventory update from client %s: %v", client.ID, err)
+				continue
+			}
+			if latency, matched := heartbeatLatency(client, &pong); matched {
+				if latency >= int64(models.ClientLatencyLimitMillis()) {
+					log.Printf("client %s timed out replying to ping (%d ms)", client.ID, latency)
+					return
+				}
+				client.SetLatency(int(latency))
+			}
+			if !server.PublishClient(client, pong.AvailableModels, pong.BandwidthMbps, pong.MaxConnections) {
+				return
+			}
+			if time.Since(lastTrend) >= time.Minute {
+				saveModelTrends(server, client, "keep alive model", "保持模型在线")
+				lastTrend = time.Now()
+			}
+		case public.CLOSE:
+			return
+		default:
+			log.Printf("unexpected message type %q from client %s", message.Type, client.ID)
 		}
 	}
 }
 
-func keepAliveClient(client *models.Client, server *models.Server) {
+func decodeNodeUpdate(content json.RawMessage, dest interface{}) error {
+	if len(content) == 0 || content[0] != '{' {
+		return errors.New("node update must be a JSON object")
+	}
+	// A pointer distinguishes omission from zero, but JSON null also decodes to nil.
+	var raw struct {
+		MaxConnections json.RawMessage `json:"max_connections"`
+	}
+	if err := json.Unmarshal(content, &raw); err != nil {
+		return err
+	}
+	if string(raw.MaxConnections) == "null" {
+		return errors.New("max_connections must be a non-negative integer")
+	}
+	if err := json.Unmarshal(content, dest); err != nil {
+		return err
+	}
+	var inventory []*public.Model
+	var limit *int
+	var bandwidth float64
+	switch update := dest.(type) {
+	case *public.ClientRegistration:
+		inventory, limit, bandwidth = update.Models, update.MaxConnections, update.BandwidthMbps
+	case *public.PPMessage:
+		inventory, limit, bandwidth = update.AvailableModels, update.MaxConnections, update.BandwidthMbps
+	}
+	if limit != nil && *limit < 0 {
+		return errors.New("max_connections must be a non-negative integer")
+	}
+	if bandwidth < 0 {
+		return errors.New("bandwidth_mbps must be non-negative")
+	}
+	for _, m := range inventory {
+		if m == nil || strings.TrimSpace(m.Name) == "" {
+			return errors.New("each model must have a name")
+		}
+	}
+	return nil
+}
+
+func keepAliveClient(client *models.Client) {
 	ticker := time.NewTicker(public.KEEPALIVE_TIME * time.Second)
 	defer ticker.Stop()
-
-	lastTrendSave := time.Now()
-
+	ctx := client.ControlContext()
 	for {
 		select {
+		case <-ctx.Done():
+			return
 		case <-ticker.C:
-			pingTime := time.Now().UnixMilli()
-			client.LastPingTime = pingTime
-			err := client.SendControl(public.WSMessage{
-				Type: public.KEEPALIVE,
-				Content: public.PPMessage{
-					Type:      public.PING,
-					Timestamp: strconv.Itoa(int(pingTime)),
-				},
-			})
-			if err != nil {
-				log.Println("Error while writing ping message:", err)
-				client.Status = "offline"
+			now := time.Now().UnixMilli()
+			if client.PingExpired(now, int64(models.ClientLatencyLimitMillis())) {
+				log.Printf("client %s heartbeat timed out", client.ID)
+				client.CloseControl()
 				return
 			}
-
-		case pong := <-client.PongChan:
-			fmt.Println("<UNK>:", pong)
-			if pong == nil {
-				log.Println("Client pong message is nil")
-				client.Status = "offline"
+			if !client.StartPing(now) {
+				continue
+			}
+			if err := client.SendControl(public.WSMessage{Type: public.KEEPALIVE, Content: public.PPMessage{
+				Type: public.PING, Timestamp: strconv.FormatInt(now, 10),
+			}}); err != nil {
+				log.Printf("send ping to client %s: %v", client.ID, err)
+				client.CloseControl()
 				return
 			}
-
-			latency, isHeartbeatResponse := heartbeatLatency(client, pong)
-			if isHeartbeatResponse {
-				client.SetLatency(int(latency))
-				fmt.Println("Client latency (ms):", client.GetLatency())
-			}
-
-			// 更新客户端上报的上行带宽（用于 smart 负载均衡带宽维度）
-			if pong.BandwidthMbps > 0 {
-				client.BandwidthMbps = pong.BandwidthMbps
-			}
-
-			// 更新客户端自定义连接数上限（Python 滑块配置，0~会员上限）
-			if pong.MaxConnections > 0 {
-				client.MaxConnectionsOverride = pong.MaxConnections
-			}
-
-			if isHeartbeatResponse && latency > public.MAXLATENCE {
-				log.Println("Client latency is too high, closing connection")
-				client.ControlConnMutex.Lock()
-				if client.ControlConn != nil {
-					client.ControlConn.Close()
-				}
-				client.ControlConnMutex.Unlock()
-				client.Status = "offline"
-				return
-			}
-
-			client.Models = pong.AvailableModels
-			var trends []*models.Trend
-			for _, m := range client.Models {
-				if m.OPPM > server.Conf.AllModelOutPutMaxPrice {
-					log.Printf("warning: model %s OPPM %.6f exceeds platform limit %.6f", m.Name, m.OPPM, server.Conf.AllModelOutPutMaxPrice)
-				}
-				if m.IPPM > server.Conf.AllModelInputMaxPrice {
-					log.Printf("warning: model %s IPPM %.6f exceeds platform limit %.6f", m.Name, m.IPPM, server.Conf.AllModelInputMaxPrice)
-				}
-				// 心跳场景下重复注册静默返回，避免每次心跳刷屏日志
-				server.RegisterModel(m, client)
-				// add trend for client keep alive
-				trends = append(trends, &models.Trend{
-					Name:        fmt.Sprintf("%s_%s", client.User.Username, "keep alive model: "+m.Name),
-					Description: "用户 " + client.User.Username + " 保持模型: " + m.Name + " 在线",
-					CreatedAt:   time.Now().Format("2006-01-02 15:04:05"),
-					UpdatedAt:   "",
-					DeletedAt:   "",
-					Active:      true,
-					User:        client.User,
-				})
-			}
-			// batch save all trends in a single transaction (throttled: every 60s)
-			if time.Since(lastTrendSave) >= 60*time.Second && len(trends) > 0 {
-				if err := server.TrendDB.SaveTrends(trends); err != nil {
-					log.Println("Error saving trends:", err)
-				} else {
-					log.Printf("Trends saved successfully: %d records", len(trends))
-				}
-				lastTrendSave = time.Now()
-			}
-			client.Status = "online"
 		}
 	}
 }
 
 func heartbeatLatency(client *models.Client, pong *public.PPMessage) (int64, bool) {
-	if client.LastPingTime <= 0 || pong.Timestamp != strconv.FormatInt(client.LastPingTime, 10) {
+	ts, err := strconv.ParseInt(pong.Timestamp, 10, 64)
+	if err != nil || !client.AcknowledgePing(ts) {
 		return 0, false
 	}
-	return time.Now().UnixMilli() - client.LastPingTime, true
+	return max(0, time.Now().UnixMilli()-ts), true
 }
 
-// handle client messages
-func handleClientMessages(client *models.Client, server *models.Server) {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("handleClientMessages recovered from panic: %v", r)
-			client.Status = "offline"
-		}
-	}()
-	for {
-		var message public.WSMessage
-		err := client.ControlConn.ReadJSON(&message)
-		if err != nil {
-			log.Println("Error while reading message:", err)
-			client.ControlConnMutex.Lock()
-			client.ControlConn = nil
-			client.ControlConnMutex.Unlock()
-			client.StopControlWriter()
-			client.Status = "offline"
-			return
-		}
-
-		switch message.Type {
-		case public.KEEPALIVE:
-			handleKeepAliveMessage(client, message)
-
-		case public.REGISTER:
-			handleRegisterMessage(client, server, message)
-
-		case public.MESSAGE:
-			handleChatMessage(client, message)
-
-		case public.MODEL_ERROR:
-			if content, ok := message.Content.(string); ok {
-				client.ErrChan <- fmt.Errorf("model error: %s", content)
-			}
-
-		case public.CLOSE:
-			log.Println("Client closed connection")
-			client.Status = "offline"
-			return
-
-		default:
-			log.Println("Unknown message type:", message.Type)
-		}
+func saveModelTrends(server *models.Server, client *models.Client, name, description string) {
+	if server.TrendDB == nil || client.User == nil {
+		return
 	}
-}
-
-// keep alive message and update client info
-func handleKeepAliveMessage(client *models.Client, message public.WSMessage) {
-	if content, ok := message.Content.(map[string]interface{}); ok {
-		var pong public.PPMessage
-		if err := utils.ParseJSON(content, &pong); err != nil {
-			log.Println("Error mapping content to PPMessage struct:", err)
-			return
+	now := time.Now().Format("2006-01-02 15:04:05")
+	var trends []*models.Trend
+	for _, m := range client.ModelsSnapshot() {
+		if server.Conf != nil && (m.IPPM > server.Conf.AllModelInputMaxPrice || m.OPPM > server.Conf.AllModelOutPutMaxPrice) {
+			log.Printf("model %s prices from client %s exceed platform limit (in=%f, out=%f)", m.Name, client.ID, m.IPPM, m.OPPM)
 		}
-		client.PongChan <- &pong
+		trends = append(trends, &models.Trend{
+			Name:        client.User.Username + "_" + name + ": " + m.Name,
+			Description: "用户 " + client.User.Username + " " + description + ": " + m.Name,
+			CreatedAt:   now, Active: true,
+		})
 	}
-}
-
-// handle client register message
-func handleRegisterMessage(client *models.Client, server *models.Server, message public.WSMessage) {
-	fmt.Println("Registering client:", message)
-	if content, ok := message.Content.(map[string]interface{}); ok {
-		var registerInfo models.Client
-		if err := utils.ParseJSON(content, &registerInfo); err != nil {
-			log.Println("Error mapping content to Client struct:", err)
-			return
-		}
-
-		client.ID = registerInfo.ID
-		client.IP = registerInfo.IP
-		client.Token = registerInfo.Token
-		client.Models = registerInfo.Models
-		client.Status = "online"
-		client.RegisterTime = time.Now()
-
-		var trends []*models.Trend
-		for _, m := range client.Models {
-			fmt.Println("Registering model:", m.Name, "Type:", m.Type, "IPPM:", m.IPPM, "OPPM:", m.OPPM, server.Conf.AllModelOutPutMaxPrice, server.Conf.AllModelInputMaxPrice)
-			if m.OPPM > server.Conf.AllModelOutPutMaxPrice {
-				log.Printf("warning: model %s OPPM %.6f exceeds platform limit %.6f", m.Name, m.OPPM, server.Conf.AllModelOutPutMaxPrice)
-			}
-			if m.IPPM > server.Conf.AllModelInputMaxPrice {
-				log.Printf("warning: model %s IPPM %.6f exceeds platform limit %.6f", m.Name, m.IPPM, server.Conf.AllModelInputMaxPrice)
-			}
-			model := public.Model{
-				Name:  m.Name,
-				Type:  m.Type,
-				Size:  m.Size,
-				Arch:  m.Arch,
-				IPPM:  m.IPPM,  // 确保传递IPPM价格
-				OPPM:  m.OPPM,  // 确保传递OPPM价格
-				CIPPM: m.CIPPM, // 确保传递CIPPM价格
-			}
-			fmt.Println("model is", model, m.OPPM, m.IPPM)
-			server.RegisterModel(&model, client)
-
-			// 为embedding模型添加特殊的trend记录
-			var description string
-			if m.Type == "embedding" || server.IsEmbeddingModel(m.Name) {
-				description = fmt.Sprintf("用户 %s 贡献了embedding模型: %s", client.User.Username, m.Name)
-			} else {
-				description = fmt.Sprintf("用户 %s 贡献了模型: %s", client.User.Username, m.Name)
-			}
-
-			trends = append(trends, &models.Trend{
-				Name:        fmt.Sprintf("%s_%s", client.User.Username, "register model: "+m.Name),
-				Description: description,
-				CreatedAt:   time.Now().Format("2006-01-02 15:04:05"),
-				UpdatedAt:   "",
-				DeletedAt:   "",
-				Active:      true,
-				User:        client.User,
-				Client:      client,
-			})
-		}
-		// batch save all registration trends in a single transaction
-		if err := server.TrendDB.SaveTrends(trends); err != nil {
-			log.Println("Error saving trends:", err)
-		} else {
-			log.Printf("Trends saved successfully: %d records", len(trends))
-		}
-	}
-}
-
-// handle client chat message
-func handleChatMessage(client *models.Client, message public.WSMessage) {
-	if content, ok := message.Content.(map[string]interface{}); ok {
-		// Marshal the map back to JSON
-		jsonData, err := json.Marshal(content)
-		if err != nil {
-			log.Println("Error marshaling content:", err)
-			return
-		}
-
-		// Unmarshal JSON into the api.ChatResponse struct
-		var chatResponse api.ChatResponse
-		err = json.Unmarshal(jsonData, &chatResponse)
-		if err != nil {
-			log.Println("Error unmarshaling content into ChatResponse struct:", err)
-			return
-		}
-
-		client.MessageChan <- &chatResponse
+	if err := server.TrendDB.SaveTrends(trends); err != nil {
+		log.Printf("save model trends for client %s: %v", client.ID, err)
 	}
 }

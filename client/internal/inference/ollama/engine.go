@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"star-fire/client/internal/config"
 	"star-fire/pkg/public"
 	"strings"
@@ -16,23 +17,26 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/types/model"
 	"github.com/sashabaranov/go-openai"
 )
 
+type discoveredModel struct {
+	digest    string
+	kind      string
+	available bool
+}
+
 type Engine struct {
 	client    *api.Client
-	models    map[string]api.ProcessModelResponse
+	models    map[string]discoveredModel
 	modelsMu  sync.RWMutex
 	ollamaURL string
-
-	thinkingStarted map[string]bool // fingerprint -> 是否已经开始思考
 }
 
 func NewEngine(ctx context.Context, ollamaURL string, conf *config.Config) (*Engine, error) {
 	engine := &Engine{
-		models:          make(map[string]api.ProcessModelResponse),
-		ollamaURL:       ollamaURL,
-		thinkingStarted: make(map[string]bool),
+		ollamaURL: ollamaURL,
 	}
 
 	if err := engine.Initialize(ctx, conf); err != nil {
@@ -59,6 +63,9 @@ func (e *Engine) Initialize(ctx context.Context, conf *config.Config) error {
 		return fmt.Errorf("invalid Ollama URL: %w", err)
 	}
 	e.client = api.NewClient(ollamaURL, httpClient)
+	if conf != nil && conf.DesktopInventory {
+		return nil // Live discovery probes availability and retries on subsequent refreshes.
+	}
 
 	timeoutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -73,158 +80,76 @@ func (e *Engine) Initialize(ctx context.Context, conf *config.Config) error {
 	return nil
 }
 
-func (e *Engine) ListModels(ctx context.Context, conf *config.Config) ([]*public.Model, error) {
-	var allModels []*public.Model
-	modelsSnapshot := make(map[string]api.ProcessModelResponse)
-
-	// 1. 首先获取所有已下载的模型（用于发现embedding模型）
-	allDownloadedResp, err := e.client.List(ctx)
+func (e *Engine) ListModels(ctx context.Context, _ *config.Config) ([]*public.Model, error) {
+	downloaded, err := e.client.List(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("get ollama downloaded models error: %w", err)
 	}
-
-	// 2. 获取正在运行的模型（用于普通模型）
+	running := make(map[string]bool)
 	runningResp, err := e.client.ListRunning(ctx)
 	if err != nil {
 		log.Printf("get ollama running models error: %v", err)
-		// 如果获取运行中的模型失败，继续处理已下载的模型
-	}
-
-	// 创建运行中模型的映射，用于快速查找
-	runningModels := make(map[string]api.ProcessModelResponse)
-	if runningResp != nil {
-		for _, model := range runningResp.Models {
-			runningModels[model.Name] = model
+	} else {
+		for _, m := range runningResp.Models {
+			running[m.Name] = true
 		}
 	}
 
-	// 3. 处理所有已下载的模型
-	for _, model := range allDownloadedResp.Models {
-		isEmbedding := isOllamaEmbeddingModel(model.Name)
-		isRunning := false
-
-		// 检查模型是否正在运行
-		if runningModel, exists := runningModels[model.Name]; exists {
-			isRunning = true
-			// 使用运行中模型的详细信息
-			processModel := runningModel
-			modelsSnapshot[model.Name] = processModel
-		} else {
-			// 对于非运行中的模型，创建基本信息
-			processModel := api.ProcessModelResponse{
-				Name:   model.Name,
-				Size:   model.Size,
-				Digest: model.Digest,
+	// Capabilities follow the manifest digest. Residency is sampled on every refresh.
+	e.modelsMu.RLock()
+	previous := e.models
+	e.modelsMu.RUnlock()
+	next := make(map[string]discoveredModel, len(downloaded.Models))
+	inventory := make([]*public.Model, 0, len(downloaded.Models))
+	for _, m := range downloaded.Models {
+		entry := previous[m.Name]
+		if m.Digest == "" || entry.digest != m.Digest {
+			kind, err := e.modelKind(ctx, m.Name)
+			if err != nil {
+				log.Printf("skipping Ollama model %q: %v", m.Name, err)
+				continue
 			}
-			modelsSnapshot[model.Name] = processModel
+			entry = discoveredModel{digest: m.Digest, kind: kind}
 		}
-
-		// 4. 只注册当前正在运行的模型
-		modelType := "LLM"
-
-		if isEmbedding {
-			modelType = "embedding"
-		}
-		if isRunning {
-			log.Printf("Found running Ollama model: %s", model.Name)
-		} else {
-			log.Printf("Skipping non-running model: %s", model.Name)
-		}
-
-		// 5. embedding/reranker 模型无需启动；其他模型必须正在运行
-		if shouldRegisterOllamaModel(model.Name, isRunning) {
-			publicModel := &public.Model{
-				Name:   model.Name,
-				Type:   modelType,
-				Size:   fmt.Sprintf("%d", model.Size),
-				Engine: "ollama",
-				Arch:   model.Details.QuantizationLevel,
-			}
-			allModels = append(allModels, publicModel)
+		entry.available = entry.kind == "embedding" || running[m.Name]
+		next[m.Name] = entry
+		if entry.available {
+			inventory = append(inventory, &public.Model{
+				Name: m.Name, Type: entry.kind, Size: fmt.Sprint(m.Size), Engine: e.Name(), Arch: m.Details.QuantizationLevel,
+			})
 		}
 	}
-
 	e.modelsMu.Lock()
-	e.models = modelsSnapshot
+	e.models = next
 	e.modelsMu.Unlock()
-
-	log.Printf("Ollama registered %d models (%d embedding models)",
-		len(allModels), countEmbeddingModels(allModels))
-	return allModels, nil
+	return inventory, nil
 }
 
-func shouldRegisterOllamaModel(modelName string, isRunning bool) bool {
-	return isRunning || isOllamaEmbeddingModel(modelName)
-}
-
-// countEmbeddingModels 统计embedding模型数量
-func countEmbeddingModels(models []*public.Model) int {
-	count := 0
-	for _, model := range models {
-		if model.Type == "embedding" {
-			count++
+func (e *Engine) modelKind(ctx context.Context, name string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	info, err := e.client.Show(ctx, &api.ShowRequest{Model: name, Name: name})
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case slices.Contains(info.Capabilities, model.CapabilityCompletion):
+		return "LLM", nil
+	case slices.Contains(info.Capabilities, model.CapabilityEmbedding):
+		return "embedding", nil
+	case len(info.Capabilities) != 0:
+		return "", fmt.Errorf("unsupported Ollama capabilities %v", info.Capabilities)
+	}
+	// Older Ollama versions omit capabilities. Keep this fallback aligned with the desktop.
+	lower := strings.ToLower(name)
+	for _, key := range []string{"bge-large", "bge-base", "bge-small", "bge-m3", "all-minilm", "all-mpnet",
+		"paraphrase-multilingual", "multilingual-e5", "e5-large", "e5-base", "e5-small",
+		"embed", "sentence", "semantic", "similarity", "retrieval", "rerank", "vector", "encode"} {
+		if strings.Contains(lower, key) {
+			return "embedding", nil
 		}
 	}
-	return count
-}
-
-// isOllamaEmbeddingModel 检查Ollama模型是否为embedding模型
-func isOllamaEmbeddingModel(modelName string) bool {
-	// Ollama中常见的embedding模型
-	embeddingModels := []string{
-		// BGE模型系列
-		"bge-large",
-		"bge-base",
-		"bge-small",
-		"bge-large-en",
-		"bge-base-en",
-		"bge-small-en",
-		"bge-large-zh",
-		"bge-base-zh",
-		"bge-small-zh",
-		"bge-m3",
-		"bge-reranker",
-
-		// 其他embedding模型
-		"all-minilm",
-		"all-mpnet",
-		"nomic-embed",
-		"snowflake-arctic-embed",
-		"mxbai-embed",
-		"paraphrase-multilingual",
-		"sentence-transformers",
-
-		// 多语言embedding模型
-		"multilingual-e5",
-		"e5-large",
-		"e5-base",
-		"e5-small",
-	}
-
-	modelLower := strings.ToLower(modelName)
-
-	// 精确匹配或包含匹配
-	for _, embeddingModel := range embeddingModels {
-		if strings.Contains(modelLower, embeddingModel) {
-			return true
-		}
-	}
-
-	// 关键词匹配
-	embeddingKeywords := []string{
-		"embed", "embedding", "embeddings",
-		"sentence", "semantic", "similarity",
-		"retrieval", "rerank", "reranker",
-		"vector", "encode", "encoder",
-	}
-
-	for _, keyword := range embeddingKeywords {
-		if strings.Contains(modelLower, keyword) {
-			return true
-		}
-	}
-
-	return false
+	return "LLM", nil
 }
 
 // 添加转换函数
@@ -394,11 +319,10 @@ func (e *Engine) HandleChat(ctx context.Context, fingerprint string,
 		ollamaReq.Tools = append(ollamaReq.Tools, ollamaTool)
 	}
 
+	var thinkingStarted bool
 	respFunc := func(resp api.ChatResponse) error {
-		//fmt.Println("ollama request is:", *ollamaReq)
 		if request.Stream {
-			openAIStreamResp := e.convertToOpenAIStreamResponse(&resp, fingerprint)
-			//fmt.Println("stream resp message.role is:", resp.Message.Role, "c=", resp.Message.Content, "len(content)=", len(resp.Message.Content))
+			openAIStreamResp := convertToOpenAIStreamResponse(&resp, fingerprint, &thinkingStarted)
 			err := responseConn.WriteJSON(public.WSMessage{
 				Type:        public.MESSAGE_STREAM,
 				Content:     openAIStreamResp,
@@ -406,11 +330,6 @@ func (e *Engine) HandleChat(ctx context.Context, fingerprint string,
 			})
 			if err != nil {
 				log.Printf("send message with websocket error: %v", err)
-				err = responseConn.WriteJSON(public.WSMessage{
-					Type:        public.CLOSE,
-					Content:     nil,
-					FingerPrint: fingerprint,
-				})
 				return err
 			}
 		} else if resp.Done {
@@ -531,7 +450,7 @@ func convertToOllamaMessages(messages []openai.ChatCompletionMessage) []api.Mess
 	return ollamaMessages
 }
 
-func (e *Engine) convertToOpenAIStreamResponse(resp *api.ChatResponse, fingerprint string) openai.ChatCompletionStreamResponse {
+func convertToOpenAIStreamResponse(resp *api.ChatResponse, fingerprint string, thinkingStarted *bool) openai.ChatCompletionStreamResponse {
 	var finishReason openai.FinishReason
 	if resp.Done {
 		if len(resp.Message.ToolCalls) > 0 {
@@ -543,18 +462,18 @@ func (e *Engine) convertToOpenAIStreamResponse(resp *api.ChatResponse, fingerpri
 	content := ""
 	// 🔥 关键：只在第一次有 thinking 时添加开始标签
 	if resp.Message.Thinking != "" {
-		if !e.thinkingStarted[fingerprint] {
+		if !*thinkingStarted {
 			content = "<think>\n"
-			e.thinkingStarted[fingerprint] = true
+			*thinkingStarted = true
 		}
 		content += resp.Message.Thinking
 	}
 
 	// 如果 thinking 结束，content 开始
-	if resp.Message.Content != "" && e.thinkingStarted[fingerprint] && resp.Message.Thinking == "" {
+	if resp.Message.Content != "" && *thinkingStarted && resp.Message.Thinking == "" {
 		// thinking 刚结束，添加结束标签
 		content = "\n</think>\n\n" + resp.Message.Content
-		e.thinkingStarted[fingerprint] = false // 标记 thinking 已结束
+		*thinkingStarted = false
 	} else if resp.Message.Content != "" {
 		content += resp.Message.Content
 	}
@@ -779,40 +698,15 @@ func (e *Engine) HandleEmbedding(ctx context.Context, fingerprint string,
 }
 
 func (e *Engine) SupportsEmbedding(modelName string) bool {
-	// 检查是否为embedding模型且在可用模型列表中
-	if !isOllamaEmbeddingModel(modelName) {
-		return false
-	}
-
-	// 检查模型是否已下载
-	return e.hasModel(modelName)
-}
-
-func (e *Engine) SupportsModel(modelName string, conf *config.Config) bool {
-	// 检查模型是否在已下载的模型列表中
-	if e.hasModel(modelName) {
-		return true
-	}
-
-	// 如果模型不在缓存中，尝试重新获取模型列表
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	// 更新模型列表
-	if _, err := e.ListModels(ctx, conf); err != nil {
-		log.Printf("failed to refresh models: %v", err)
-		return false
-	}
-
-	// 再次检查模型是否存在
-	return e.hasModel(modelName)
-}
-
-func (e *Engine) hasModel(modelName string) bool {
 	e.modelsMu.RLock()
 	defer e.modelsMu.RUnlock()
-	_, exists := e.models[modelName]
-	return exists
+	return e.models[modelName].kind == "embedding"
+}
+
+func (e *Engine) SupportsModel(modelName string, _ *config.Config) bool {
+	e.modelsMu.RLock()
+	defer e.modelsMu.RUnlock()
+	return e.models[modelName].available
 }
 
 // calculateInputTokens 估算输入文本的token数量

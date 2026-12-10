@@ -84,7 +84,7 @@ func (e *Engine) ListModels(ctx context.Context, conf *config.Config) ([]*public
 	}
 
 	// 兜底：若上游未发现模型，用 registered_models 配置补齐。
-	if len(models) == 0 && conf != nil {
+	if len(models) == 0 && conf != nil && !conf.DesktopInventory {
 		for _, name := range conf.RegisteredModels {
 			models = append(models, &public.Model{
 				Name:           name,
@@ -116,7 +116,7 @@ func (e *Engine) HandleChat(ctx context.Context, fingerprint string,
 	}
 	_ = json.Unmarshal(rawBody, &probe)
 
-	url := e.baseURL + "/v1/responses"
+	url := e.baseURL + "/responses"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))
 	if err != nil {
 		return fmt.Errorf("create responses request error: %w", err)

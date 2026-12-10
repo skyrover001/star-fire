@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -30,6 +31,10 @@ type ProxyBackend struct {
 	APIKey  string `json:"api_key"`
 	Format  string `json:"format"` // openai | anthropic | responses，默认 openai
 	Enabled bool   `json:"enabled"`
+}
+
+func (backend ProxyBackend) Usable() bool {
+	return backend.Enabled && backend.BaseURL != "" && backend.APIKey != ""
 }
 
 func (backend *ProxyBackend) UnmarshalJSON(data []byte) error {
@@ -110,10 +115,13 @@ type Config struct {
 	OpenAIOnly                      bool // 仅使用 OpenAI 引擎，不包含本地引擎模型
 	ModelPrices                     map[string]ModelPrice
 	RegisteredModels                []string
+	DesktopInventory                bool // The desktop owns live engine selection for this process.
 	ConfigFile                      string
 	ProxyBackends                   []ProxyBackend
+	ProxyBackendPinned              bool    `json:"-"` // A CLI or environment URL/key takes precedence over desktop backend lists.
 	BandwidthMbps                   float64 // 本机到 server 的上行带宽（Mbps），上报给 server 用于负载均衡
-	MaxConnections                  int     // 自定义连接数上限（0 = 使用会员默认），Python 滑块配置
+	MaxConnections                  int     // 0 = 使用会员默认（托管模式跟随 Ollama 容量）
+	OllamaCapacity                  int     // 托管 Ollama 的本地请求上限，0 = 不启用本地限制
 	Debug                           bool    // 是否输出高频 [TRACE] 链路日志（请求/响应体等），默认关闭
 }
 
@@ -136,6 +144,8 @@ func LoadConfig() *Config {
 	flag.StringVar(&cfg.JoinToken, "token", "", "StarFire 连接令牌 (必填)")
 	flag.StringVar(&cfg.LocalInferenceType, "engine", "ollama", "本地推理引擎类型 (ollama, openai, all)")
 	flag.StringVar(&cfg.OllamaHost, "ollama-host", cfg.OllamaHost, "Ollama API 服务器地址")
+	flag.IntVar(&cfg.OllamaCapacity, "ollama-capacity", 0, "托管 Ollama 的本地请求上限（不修改 Ollama 服务配置）")
+	flag.IntVar(&cfg.MaxConnections, "max-connections", 0, "节点连接池大小（0 = 使用会员默认；托管时跟随 Ollama 容量）")
 	flag.StringVar(&cfg.OpenAIKey, "openai-key", "", "OpenAI API 密钥")
 	flag.StringVar(&cfg.OpenAIBaseURL, "openai-url", cfg.OpenAIBaseURL, "OpenAI API 基础URL")
 	flag.Float64Var(&cfg.InputTokenPricePerMillion, "ippm", IPPM_MAX, "每输入百万tokens初始定价 (默认: 3.99)")
@@ -253,11 +263,16 @@ func ValidateConfig(cfg *Config) error {
 	if !validEngines[cfg.LocalInferenceType] {
 		return fmt.Errorf("无效的引擎类型: %s，支持的类型: ollama, openai, all", cfg.LocalInferenceType)
 	}
+	if cfg.MaxConnections < 0 || cfg.OllamaCapacity < 0 {
+		return fmt.Errorf("-max-connections 和 -ollama-capacity 不能为负数")
+	}
+	if cfg.OllamaCapacity > 0 && (cfg.LocalInferenceType == "openai" || cfg.OpenAIOnly) {
+		return fmt.Errorf("-ollama-capacity 需要启用 Ollama 引擎")
+	}
 
-	// 如果使用 OpenAI 引擎，检查是否提供了 API 密钥。
-	// 密钥可来自：-openai-key 参数、OPENAI_API_KEY 环境变量、配置文件中的 proxy_api_key 或 proxy_backends。
-	if (cfg.LocalInferenceType == "openai" || cfg.LocalInferenceType == "all") && !hasProxyCredentials(cfg) {
-		return fmt.Errorf("使用 OpenAI 引擎时必须提供 API 密钥：请使用 -openai-key 参数、设置 OPENAI_API_KEY 环境变量，或在配置文件（-config）中填写 proxy_api_key / proxy_backends")
+	requiresProxy := cfg.LocalInferenceType == "openai" || (cfg.LocalInferenceType == "all" && cfg.OpenAIOnly)
+	if requiresProxy && !slices.ContainsFunc(cfg.ConfiguredProxyBackends(), ProxyBackend.Usable) {
+		return fmt.Errorf("请配置至少一个已启用且包含地址和 API 密钥的代理后端，或使用 -openai-key / OPENAI_API_KEY")
 	}
 
 	// 验证价格参数
@@ -271,23 +286,25 @@ func ValidateConfig(cfg *Config) error {
 	return nil
 }
 
-// hasProxyCredentials 判断是否已配置 OpenAI 兼容引擎所需的 API 密钥。
-// 密钥可来自顶层 OpenAIKey，或任一启用且带密钥的代理后端。
-func hasProxyCredentials(cfg *Config) bool {
-	if cfg.OpenAIKey != "" {
-		return true
+// An explicit desktop list (including []) replaces the legacy single backend.
+func (cfg *Config) ConfiguredProxyBackends() []ProxyBackend {
+	if cfg.ProxyBackends != nil || cfg.OpenAIKey == "" {
+		return cfg.ProxyBackends
 	}
-	for _, backend := range cfg.ProxyBackends {
-		if backend.Enabled && backend.APIKey != "" {
-			return true
-		}
+	baseURL := cfg.OpenAIBaseURL
+	if baseURL == "" {
+		baseURL = "https://api.openai.com/v1"
 	}
-	return false
+	return []ProxyBackend{{Name: "default", BaseURL: baseURL, APIKey: cfg.OpenAIKey, Enabled: true}}
 }
 
 // loadConfigFile 从配置文件读取设置（静默忽略缺失/格式错误）。
 // 显式命令行参数和环境变量始终优先于文件。
 func loadConfigFile(cfg *Config, explicitFlags map[string]bool) {
+	canUseFile := func(flagName, envName string) bool {
+		return !explicitFlags[flagName] && (envName == "" || os.Getenv(envName) == "")
+	}
+	cfg.ProxyBackendPinned = !canUseFile("openai-url", "OPENAI_API_BASE") || !canUseFile("openai-key", "OPENAI_API_KEY")
 	data, err := os.ReadFile(cfg.ConfigFile)
 	if err != nil {
 		return // 文件不存在，静默忽略
@@ -309,6 +326,7 @@ func loadConfigFile(cfg *Config, explicitFlags map[string]bool) {
 		CIPPM            interface{}           `json:"cippm"`
 		ModelPrices      map[string]ModelPrice `json:"model_prices"`
 		RegisteredModels []string              `json:"registered_models"`
+		DesktopInventory bool                  `json:"desktop_inventory"`
 		BandwidthMbps    float64               `json:"bandwidth_mbps"`
 		Debug            bool                  `json:"debug"`
 	}
@@ -316,9 +334,6 @@ func loadConfigFile(cfg *Config, explicitFlags map[string]bool) {
 		return // 格式错误，静默忽略
 	}
 
-	canUseFile := func(flagName, envName string) bool {
-		return !explicitFlags[flagName] && (envName == "" || os.Getenv(envName) == "")
-	}
 	if fileCfg.Host != "" && canUseFile("host", "STARFIRE_HOST") {
 		cfg.StarFireHost = fileCfg.Host
 	}
@@ -343,7 +358,7 @@ func loadConfigFile(cfg *Config, explicitFlags map[string]bool) {
 	if fileCfg.ProxyAPIKey != "" && canUseFile("openai-key", "OPENAI_API_KEY") {
 		cfg.OpenAIKey = fileCfg.ProxyAPIKey
 	}
-	if len(fileCfg.ProxyBackends) > 0 && !explicitFlags["openai-url"] && !explicitFlags["openai-key"] && os.Getenv("OPENAI_API_BASE") == "" && os.Getenv("OPENAI_API_KEY") == "" {
+	if !cfg.ProxyBackendPinned {
 		cfg.ProxyBackends = fileCfg.ProxyBackends
 		for index := range cfg.ProxyBackends {
 			if cfg.ProxyBackends[index].BaseURL != "" {
@@ -364,6 +379,7 @@ func loadConfigFile(cfg *Config, explicitFlags map[string]bool) {
 		cfg.Debug = true
 	}
 	cfg.RegisteredModels = append([]string(nil), fileCfg.RegisteredModels...)
+	cfg.DesktopInventory = fileCfg.DesktopInventory
 
 	// 顶层默认价格（仅当命令行和环境变量未显式指定时使用）
 	if fileCfg.IPPM != nil && canUseFile("ippm", "STAR_FIRE_INPUT_TOKEN_PRICE_PER_M") {

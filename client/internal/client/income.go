@@ -25,7 +25,7 @@ func (c *Client) handleIncomeSimple(income float64, usage map[string]interface{}
 	}
 
 	// 发送到 TCP 服务器
-	if err := c.sendToTCPServer(string(jsonBytes)); err != nil {
+	if err := c.sendToTCPServer(jsonBytes); err != nil {
 		return fmt.Errorf("send income to TCP server failed: %w", err)
 	}
 

@@ -87,7 +87,7 @@ func (e *Engine) ListModels(ctx context.Context, conf *config.Config) ([]*public
 	}
 
 	// 兜底：若上游未发现模型，用 registered_models 配置补齐（保证模型能注册到 server）。
-	if len(models) == 0 && conf != nil {
+	if len(models) == 0 && conf != nil && !conf.DesktopInventory {
 		for _, name := range conf.RegisteredModels {
 			models = append(models, &public.Model{
 				Name:           name,
@@ -133,7 +133,7 @@ func (e *Engine) handleRaw(ctx context.Context, fingerprint string, request *pub
 	}
 	_ = json.Unmarshal(rawBody, &probe)
 
-	url := e.baseURL + "/v1/messages"
+	url := e.baseURL + "/messages"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))
 	if err != nil {
 		return fmt.Errorf("create anthropic request error: %w", err)

@@ -52,12 +52,12 @@ const fetchTrendData = async (startDate?: string, endDate?: string) => {
 };
 
 // 日期范围变更
-const onDateChange = (dates: [Dayjs, Dayjs] | null) => {
-  if (dates && dates.length === 2) {
-    const start = dates[0].format('YYYY-MM-DD');
-    const end = dates[1].format('YYYY-MM-DD');
-    dateRange.value = [dates[0], dates[1]];
-    fetchTrendData(start, end);
+const onDateChange = (dates: [Dayjs, Dayjs] | [string, string] | null) => {
+  if (dates) {
+    const start = dayjs(dates[0]);
+    const end = dayjs(dates[1]);
+    dateRange.value = [start, end];
+    fetchTrendData(start.format('YYYY-MM-DD'), end.format('YYYY-MM-DD'));
   }
 };
 

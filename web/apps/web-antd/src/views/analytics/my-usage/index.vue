@@ -25,24 +25,6 @@ import MyUsageModels from './components/my-usage-models.vue';
 // @ts-ignore
 import UsageDetailTable from './components/usage-detail-table.vue';
 
-interface TokenUsageRecord {
-  ID: number;
-  RequestID: string;
-  UserID: string;
-  APIKey: string;
-  ClientID: string;
-  ClientIP: string;
-  Model: string;
-  IPPM: number;
-  OPPM: number;
-  CIPPM: number;
-  InputTokens: number;
-  OutputTokens: number;
-  CachedTokens: number;
-  TotalTokens: number;
-  Timestamp: string;
-}
-
 interface UsageTotalStats {
   total_calls: number;
   input_tokens: number;
@@ -88,7 +70,6 @@ const statsData = ref<UsageTotalStats>({
 // 下发给子组件的聚合数据（替代原 usageRecords 全量下发）
 provide('usageTotalStats', totalStatsData);
 provide('usageStats', statsData);
-provide('usageLoading', loading);
 
 // 今日使用量（来自 /usage/stats 按天接口）
 const todayUsageData = ref(0);

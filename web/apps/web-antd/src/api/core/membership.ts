@@ -1,8 +1,12 @@
 import { requestClient } from '#/api/request';
 
+export type PaidMembershipLevel = 'vip' | 'svip';
+export type MembershipLevel = 'normal' | PaidMembershipLevel;
+export type MembershipType = 'consumer' | 'contributor';
+
 export interface MembershipInfo {
   // 消费者会员
-  membership: string;
+  membership: MembershipLevel;
   expire_at: string;
   vip_upgrade_price: number;
   svip_upgrade_price: number;
@@ -10,7 +14,7 @@ export interface MembershipInfo {
   rate_limit_rpm: number;
   rate_limit_tpm: number;
   // 贡献者会员
-  contributor_membership: string;
+  contributor_membership: MembershipLevel;
   contributor_expire_at: string;
   contributor_vip_upgrade_price: number;
   contributor_svip_upgrade_price: number;
@@ -29,6 +33,6 @@ export async function getMembershipApi() {
 }
 
 // 购买会员（type: consumer 消费者 / contributor 贡献者）
-export async function buyMembershipApi(level: string, type: 'consumer' | 'contributor' = 'consumer') {
+export async function buyMembershipApi(level: PaidMembershipLevel, type: MembershipType = 'consumer') {
   return requestClient.post('/user/membership/buy', { level, type });
 }
