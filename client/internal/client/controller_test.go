@@ -691,11 +691,13 @@ func TestDesktopReplayPreservesExplicitProxyCredentials(t *testing.T) {
 			t.Cleanup(func() { flag.CommandLine, os.Args = oldFlags, oldArgs })
 			flag.CommandLine = flag.NewFlagSet(t.Name(), flag.ContinueOnError)
 			path := filepath.Join(t.TempDir(), "config.json")
+			fileConfig := `{}`
 			if tc.flag == "openai-url" || tc.env == "OPENAI_API_BASE" {
 				// Only the URL is explicit. The matching key comes from a legacy file.
-				if err := os.WriteFile(path, []byte(`{"proxy_api_key":"fixture","proxy_backends":[]}`), 0600); err != nil {
-					t.Fatal(err)
-				}
+				fileConfig = `{"proxy_api_key":"fixture","proxy_backends":[]}`
+			}
+			if err := os.WriteFile(path, []byte(fileConfig), 0600); err != nil {
+				t.Fatal(err)
 			}
 			os.Args = []string{"starfire", "-engine", "openai", "-config", path}
 			if tc.flag != "" {
@@ -703,7 +705,10 @@ func TestDesktopReplayPreservesExplicitProxyCredentials(t *testing.T) {
 			} else {
 				t.Setenv(tc.env, tc.value)
 			}
-			cfg := config.LoadConfig()
+			cfg, err := config.LoadConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
 			before := cfg.ConfiguredProxyBackends()
 			if len(before) != 1 || before[0].APIKey != "fixture" || (tc.value != "fixture" && before[0].BaseURL != tc.value) {
 				t.Fatal("explicit credentials were not selected at startup")
@@ -718,5 +723,82 @@ func TestDesktopReplayPreservesExplicitProxyCredentials(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestStandaloneProxyConfigRegistersWithoutOllama(t *testing.T) {
+	for _, name := range []string{"STARFIRE_HOST", "STARFIRE_TOKEN", "STARFIRE_ENGINE", "OLLAMA_HOST", "OPENAI_API_KEY", "OPENAI_API_BASE"} {
+		t.Setenv(name, "")
+	}
+	mux := http.NewServeMux()
+	for _, name := range []string{"a", "b"} {
+		mux.HandleFunc("GET /"+name+"/v1/models", func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer key-"+name {
+				http.Error(w, "wrong backend key", http.StatusUnauthorized)
+				return
+			}
+			fmt.Fprintf(w, `{"data":[{"id":%q},{"id":"unselected"}]}`, name)
+		})
+	}
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected probe in proxy-only mode: %s %s", r.Method, r.URL.Path)
+		http.NotFound(w, r)
+	})
+	gateway := &models.Server{}
+	upgrader := websocket.Upgrader{}
+	done := make(chan struct{})
+	mux.HandleFunc("GET /register/{id}", func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		if r.Header.Get("X-Registration-Token") != "node-token" {
+			http.Error(w, "wrong registration token", http.StatusUnauthorized)
+			return
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		service.HandleClientConnection(models.NewClient(r.PathValue("id"), "127.0.0.1", conn), gateway)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	path := filepath.Join(t.TempDir(), "config.json")
+	fileConfig := fmt.Sprintf(`{
+		"host":"%[1]s", "token":"node-token", "model_mode":"proxy", "ollama_host":"%[1]s",
+		"proxy_backends":[
+			{"name":"a","base_url":"%[1]s/a/v1/","api_key":"key-a","enabled":true},
+			{"name":"b","base_url":"%[1]s/b/v1/","api_key":"key-b","enabled":true}
+		],
+		"registered_models":["a","b"], "model_prices":{"a":{"engine":"openai","oppm":"3.2"}}
+	}`, server.URL)
+	if err := os.WriteFile(path, []byte(fileConfig), 0600); err != nil {
+		t.Fatal(err)
+	}
+	oldFlags, oldArgs := flag.CommandLine, os.Args
+	defer func() { flag.CommandLine, os.Args = oldFlags, oldArgs }()
+	flag.CommandLine = flag.NewFlagSet(t.Name(), flag.ContinueOnError)
+	os.Args = []string{"starfire", "-config", path, "-port", "0"}
+	cfg, err := config.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := config.ValidateConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	node, err := NewClient(cfg, NewRuntime(0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := RegisterClient(node, cfg.StarFireHost, cfg.JoinToken); err != nil {
+		_ = node.Close()
+		t.Fatal(err)
+	}
+	defer func() { _ = node.Close(); <-done }()
+	waitForInventory(t, "both standalone proxy models", func() bool {
+		return gateway.GetClientByModel("a", node.ID) != nil && gateway.GetClientByModel("b", node.ID) != nil
+	})
+	if gateway.GetClientByModel("unselected", node.ID) != nil {
+		t.Fatal("registered a model outside registered_models")
 	}
 }

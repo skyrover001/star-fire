@@ -120,11 +120,13 @@ make install 进行编译安装，完成后，可在build目录下找到server�
 
    ```json
    {
-     "host": "http://your-server.com",
+     "host": "https://starfire.example.com",
      "token": "your-registration-token",
-     "engine": "openai",
-     "proxy_base_url": "https://api.openai.com/v1",
-     "proxy_api_key": "sk-your-api-key",
+     "model_mode": "proxy",
+     "proxy_backends": [
+       { "name": "upstream", "base_url": "https://proxy.example.com/v1", "api_key": "your-proxy-key", "enabled": true }
+     ],
+     "registered_models": ["DeepSeek-V4", "GLM-5.2"],
      "ippm": "3.8",
      "oppm": "8.3",
      "model_prices": {
@@ -133,6 +135,10 @@ make install 进行编译安装，完成后，可在build目录下找到server�
      }
    }
    ```
+
+   Linux 纯 Go 节点可用 `./starfire -config ./config.json -port 0` 启动，`-port 0` 关闭桌面连接。`model_mode: "proxy"` 默认只连接启用的代理。要同时使用 Ollama，可设置 `"openai_only": false`。`registered_models` 填写代理 `/v1/models` 返回的模型 ID。
+
+   `-openai-key`、`-openai-url`、`OPENAI_API_KEY` 或 `OPENAI_API_BASE` 会让节点改用单一后端。要使用文件中的 `proxy_backends`，请省略这两个参数，并在启动节点的环境中取消这两个环境变量。
 
    价格优先级（从高到低）：命令行参数 > 环境变量 > 配置文件。未在 `model_prices` 中配置的模型使用顶层 `ippm/oppm` 或默认价格。
 

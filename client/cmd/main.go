@@ -72,16 +72,13 @@ func main() {
 		}
 	}
 
-	cfg := configs.LoadConfig()
-
-	if isChild() {
-		log.Println("配置加载完成")
+	cfg, err := configs.LoadConfig()
+	if err == nil {
+		err = configs.ValidateConfig(cfg)
 	}
-
-	// 验证配置参数
-	if err := configs.ValidateConfig(cfg); err != nil {
+	if err != nil {
 		if isChild() {
-			log.Printf("配置验证失败: %v", err)
+			log.Printf("配置错误: %v", err)
 		}
 		_, _ = fmt.Fprintf(os.Stderr, "配置错误: %v\n\n", err)
 		_, _ = fmt.Fprintf(os.Stderr, "使用 -h 或 --help 查看帮助信息\n")

@@ -101,11 +101,13 @@ The client reads `starfire_config.json` from the current directory by default, o
 
 ```json
 {
-  "host": "http://your-server.com",
+  "host": "https://starfire.example.com",
   "token": "your-registration-token",
-  "engine": "openai",
-  "proxy_base_url": "https://api.openai.com/v1",
-  "proxy_api_key": "sk-your-api-key",
+  "model_mode": "proxy",
+  "proxy_backends": [
+    { "name": "upstream", "base_url": "https://proxy.example.com/v1", "api_key": "your-proxy-key", "enabled": true }
+  ],
+  "registered_models": ["DeepSeek-V4", "GLM-5.2"],
   "ippm": "3.8",
   "oppm": "8.3",
   "model_prices": {
@@ -114,6 +116,10 @@ The client reads `starfire_config.json` from the current directory by default, o
   }
 }
 ```
+
+On Linux, run the standalone Go node with `./starfire -config ./config.json -port 0`. Port 0 disables the desktop connection. Proxy mode uses only enabled proxy backends by default. Set `"openai_only": false` to include Ollama. Use model IDs returned by the proxy's `/v1/models` endpoint in `registered_models`.
+
+`-openai-key`, `-openai-url`, `OPENAI_API_KEY`, or `OPENAI_API_BASE` selects a single backend. To use `proxy_backends` from the file, omit those flags and unset both environment variables for the node process.
 
 Price priority (highest to lowest): command-line flags > environment variables > config file. Models not listed in `model_prices` use the top-level `ippm/oppm` or the default price.
 

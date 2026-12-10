@@ -46,11 +46,13 @@ MaaS层个人算力服务平台
 
    ```json
    {
-     "host": "http://your-server.com",
+     "host": "https://starfire.example.com",
      "token": "your-registration-token",
-     "engine": "openai",
-     "proxy_base_url": "https://api.openai.com/v1",
-     "proxy_api_key": "sk-your-api-key",
+     "model_mode": "proxy",
+     "proxy_backends": [
+       { "name": "upstream", "base_url": "https://proxy.example.com/v1", "api_key": "your-proxy-key", "enabled": true }
+     ],
+     "registered_models": ["DeepSeek-V4", "GLM-5.2"],
      "ippm": "3.8",
      "oppm": "8.3",
      "model_prices": {
@@ -59,6 +61,8 @@ MaaS层个人算力服务平台
      }
    }
    ```
+
+   Linux 下可运行 `./starfire -config ./config.json -port 0`。`-port 0` 关闭桌面连接。代理模式默认只连接启用的后端，设置 `"openai_only": false` 可同时使用 Ollama。`registered_models` 填写代理 `/v1/models` 返回的模型 ID。使用文件里的后端列表时，请省略 `-openai-key`、`-openai-url`，并在节点进程的环境中取消 `OPENAI_API_KEY` 和 `OPENAI_API_BASE`，以免切换为单一后端。
 
    价格优先级（从高到低）：命令行参数 > 环境变量 > 配置文件。未在 `model_prices` 中配置的模型使用顶层 `ippm/oppm` 或默认价格。
 

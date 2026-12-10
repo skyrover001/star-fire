@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"os"
 	"path/filepath"
@@ -58,7 +59,10 @@ func TestLoadConfigExplicitFlagsBeatEnvironmentAndFile(t *testing.T) {
 		"-engine", "ollama", "-config", configPath,
 	}
 
-	cfg := LoadConfig()
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if cfg.StarFireHost != "https://flag.test" || cfg.JoinToken != "flag-token" {
 		t.Fatalf("explicit flags lost precedence: host=%q token=%q", cfg.StarFireHost, cfg.JoinToken)
 	}
@@ -81,9 +85,11 @@ func TestLoadConfigFileSupportsDesktopSchema(t *testing.T) {
 		"registered_models":["shared","local-running"]
 	}`)}
 
-	loadConfigFile(cfg, map[string]bool{})
+	if err := loadConfigFile(cfg, nil); err != nil {
+		t.Fatal(err)
+	}
 
-	if cfg.StarFireHost != "https://server.test" || cfg.JoinToken != "file-token" || cfg.LocalInferenceType != "all" {
+	if cfg.StarFireHost != "https://server.test" || cfg.JoinToken != "file-token" || cfg.LocalInferenceType != "openai" || !cfg.OpenAIOnly {
 		t.Fatalf("desktop fields not loaded: %+v", cfg)
 	}
 	if cfg.APPPort != 29527 || cfg.InputTokenPricePerMillion != 3.8 || cfg.OutputTokenPricePerMillion != 8.3 || cfg.CachedInputTokenPricePerMillion != 1.0 {
@@ -110,7 +116,9 @@ func TestLoadConfigFileDoesNotOverrideEnvironmentOrExplicitFlags(t *testing.T) {
 		InputTokenPricePerMillion: 6.5,
 	}
 
-	loadConfigFile(cfg, map[string]bool{"token": true})
+	if err := loadConfigFile(cfg, map[string]bool{"token": true}); err != nil {
+		t.Fatal(err)
+	}
 
 	if cfg.StarFireHost != "https://env.test" {
 		t.Fatalf("file overrode environment host: %q", cfg.StarFireHost)
@@ -123,6 +131,46 @@ func TestLoadConfigFileDoesNotOverrideEnvironmentOrExplicitFlags(t *testing.T) {
 	}
 	if cfg.OutputTokenPricePerMillion != 8.3 {
 		t.Fatalf("file fallback was not applied: %v", cfg.OutputTokenPricePerMillion)
+	}
+}
+
+func TestProxyModeRespectsExplicitEngineChoices(t *testing.T) {
+	for _, tc := range []struct {
+		name, extraFields, envEngine string
+		flags                        map[string]bool
+		initialEngine, wantEngine    string
+	}{
+		{"mixed in file", `,"openai_only":false`, "", nil, "ollama", "all"},
+		{"mixed on command line", `,"openai_only":true`, "", map[string]bool{"openai-only": true}, "ollama", "all"},
+		{"engine in file", `,"engine":"all"`, "", nil, "ollama", "all"},
+		{"engine in environment", ``, "ollama", nil, "ollama", "ollama"},
+		{"engine on command line", ``, "", map[string]bool{"engine": true}, "all", "all"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("STARFIRE_ENGINE", tc.envEngine)
+			cfg := &Config{LocalInferenceType: tc.initialEngine, ConfigFile: writeTestConfig(t, `{"model_mode":"proxy"`+tc.extraFields+`}`)}
+			if err := loadConfigFile(cfg, tc.flags); err != nil {
+				t.Fatal(err)
+			}
+			if cfg.OpenAIOnly || cfg.LocalInferenceType != tc.wantEngine {
+				t.Fatalf("engine=%q openai_only=%t, want %q and false", cfg.LocalInferenceType, cfg.OpenAIOnly, tc.wantEngine)
+			}
+		})
+	}
+}
+
+func TestLoadConfigFileReportsMissingOrInvalidConfig(t *testing.T) {
+	cfg := &Config{ConfigFile: filepath.Join(t.TempDir(), "absent.json")}
+	if err := loadConfigFile(cfg, nil); err != nil {
+		t.Fatalf("implicit config should be optional: %v", err)
+	}
+	if err := loadConfigFile(cfg, map[string]bool{"config": true}); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing explicit config: %v", err)
+	}
+	cfg.ConfigFile = writeTestConfig(t, `{"proxy_backends":[`)
+	var syntaxErr *json.SyntaxError
+	if err := loadConfigFile(cfg, nil); !errors.As(err, &syntaxErr) {
+		t.Fatalf("invalid JSON: %v", err)
 	}
 }
 
@@ -155,7 +203,9 @@ func TestDesktopProxyListIsAuthoritative(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &Config{StarFireHost: "https://server.test", JoinToken: "fixture", LocalInferenceType: "openai",
 				ConfigFile: writeTestConfig(t, `{"proxy_base_url":"https://legacy.test","proxy_api_key":"legacy"`+tc.fields+`}`)}
-			loadConfigFile(cfg, nil)
+			if err := loadConfigFile(cfg, nil); err != nil {
+				t.Fatal(err)
+			}
 			if err := ValidateConfig(cfg); (err == nil) != tc.valid || (cfg.ProxyBackends != nil) != tc.list {
 				t.Fatalf("proxy-only validation = %v, explicit list = %t", err, cfg.ProxyBackends != nil)
 			}
@@ -208,7 +258,10 @@ func TestLoadConfigOnlyFileSatisfiesRequiredParams(t *testing.T) {
 	}`)
 	os.Args = []string{"starfire", "-config", configPath}
 
-	cfg := LoadConfig()
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := ValidateConfig(cfg); err != nil {
 		t.Fatalf("config-file-only invocation should satisfy all required params: %v", err)
 	}
