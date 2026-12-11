@@ -393,7 +393,6 @@ func handleChatWithRetry(c *gin.Context, server *models.Server, extendedRequest 
 			}
 			response, err := respConn.readFrame()
 			if err != nil {
-				log.Printf("attempt %d: read first msg from client %s failed: %v", attempt, client.ID, err)
 				return false
 			}
 			if ctx.Err() != nil {
@@ -597,11 +596,11 @@ func handleChatResponseWithFirst(c *gin.Context, node *nodeAttempt, response nod
 				return false
 			}
 			if err := writeSSEFrame(c, "data: "+string(data)+"\n\n"); err != nil {
-				log.Printf("write chat stream: %v", err)
+				log.Printf("ts_ms=%d side=gateway fp=%s event=user_sse_write_error err=%q", time.Now().UnixMilli(), conn.fingerprint, err)
 				return false
 			}
 			if err := flushUserSSE(c); err != nil {
-				log.Printf("flush chat stream: %v", err)
+				log.Printf("ts_ms=%d side=gateway fp=%s event=user_sse_flush_error err=%q", time.Now().UnixMilli(), conn.fingerprint, err)
 				return false
 			}
 			if chunk.Usage != nil && (chunk.Usage.TotalTokens > 0 ||
@@ -623,7 +622,6 @@ func handleChatResponseWithFirst(c *gin.Context, node *nodeAttempt, response nod
 		var err error
 		response, err = conn.readFrame()
 		if err != nil {
-			log.Printf("read chat stream from %s: %v", node.client.ID, err)
 			return false
 		}
 	}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"star-fire/client/internal/config"
@@ -236,8 +237,9 @@ func (c *Client) handleModelPriceUpdate(message public.WSMessage) {
 }
 
 func (c *Client) handleAbort(fingerprint string) {
-	log.Printf("recieve abort message for fingerprint: %v", fingerprint)
-	if cancel, ok := c.requestCancels.Load(fingerprint); ok {
+	cancel, ok := c.requestCancels.Load(fingerprint)
+	log.Printf("ts_ms=%d side=node fp=%s event=abort_received matched=%t", time.Now().UnixMilli(), fingerprint, ok)
+	if ok {
 		cancel.(context.CancelFunc)()
 	}
 }
@@ -320,12 +322,21 @@ func inferenceContext(parent context.Context, streaming bool) (context.Context, 
 
 func (c *Client) handleInference(fingerprint string, route modelRoute, streaming bool, infer func(context.Context, inference.Engine, *websocket.Conn) error) {
 	ctx, cancel := inferenceContext(c.ctx, streaming)
+	var cancelOnce sync.Once
+	cancelInference := func(reason string) {
+		cancelOnce.Do(func() {
+			if reason != "worker_exit" && ctx.Err() == nil {
+				log.Printf("ts_ms=%d side=node fp=%s event=inference_cancel reason=%s", time.Now().UnixMilli(), fingerprint, reason)
+			}
+			cancel()
+		})
+	}
 	// Register before returning to the control loop so an immediate ABORT can find the request.
-	c.requestCancels.Store(fingerprint, cancel)
+	c.requestCancels.Store(fingerprint, context.CancelFunc(func() { cancelInference("abort_received") }))
 	reserved := c.runtime.tryReserve()
 	go func() {
 		defer c.requestCancels.Delete(fingerprint)
-		defer cancel()
+		defer cancelInference("worker_exit")
 		if reserved {
 			defer c.runtime.release()
 		}
@@ -334,18 +345,28 @@ func (c *Client) handleInference(fingerprint string, route modelRoute, streaming
 			log.Printf("open response connection for %s: %v", fingerprint, err)
 			return
 		}
-		defer conn.Close()
+		var closeOnce sync.Once
+		closeResponse := func(reason string) {
+			closeOnce.Do(func() {
+				log.Printf("ts_ms=%d side=node fp=%s event=response_ws_close reason=%s ctx_err=%v parent_ctx=%v",
+					time.Now().UnixMilli(), fingerprint, reason, ctx.Err(), c.ctx.Err())
+				_ = conn.Close()
+			})
+		}
+		defer closeResponse("worker_exit")
 		if !reserved {
 			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			_ = conn.WriteJSON(public.WSMessage{Type: public.CLOSE, Content: "node pool is full", FingerPrint: fingerprint})
 			return
 		}
 		// Closing the response connection cancels inference even if the ABORT frame is lost.
-		stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+		stop := context.AfterFunc(ctx, func() { closeResponse("inference_ctx_done") })
 		defer stop()
 		go func() {
-			_, _, _ = conn.ReadMessage()
-			cancel()
+			msgType, _, err := conn.ReadMessage()
+			log.Printf("ts_ms=%d side=node fp=%s event=response_ws_read_return msg_type=%d read_err=%q ctx_err=%v",
+				time.Now().UnixMilli(), fingerprint, msgType, fmt.Sprint(err), ctx.Err())
+			cancelInference("response_ws_read_return")
 		}()
 		engine, err := c.findEngine(route)
 		if err != nil {
@@ -360,7 +381,8 @@ func (c *Client) handleInference(fingerprint string, route modelRoute, streaming
 			}
 			log.Printf("node dispatch: %s %s", engine.Name(), kind)
 			if err := infer(ctx, engine, conn); err != nil {
-				log.Printf("handle inference %s error: %v", fingerprint, err)
+				// The desktop log viewer recognizes the "handle inference " prefix.
+				log.Printf("handle inference error: ts_ms=%d side=node fp=%s event=inference_error err=%q", time.Now().UnixMilli(), fingerprint, err)
 			}
 		}
 	}()

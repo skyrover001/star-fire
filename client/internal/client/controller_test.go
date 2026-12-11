@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -372,6 +373,10 @@ func TestChatInferenceLifetime(t *testing.T) {
 		{"stream-abort", true, false}, {"stream-socket-close", true, true}, {"non-stream-abort", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var trace strings.Builder
+			previous := log.Writer()
+			log.SetOutput(&trace)
+			defer log.SetOutput(previous)
 			accepted := make(chan *websocket.Conn, 1)
 			upgrader := websocket.Upgrader{}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -427,6 +432,19 @@ func TestChatInferenceLifetime(t *testing.T) {
 				t.Fatal("cancelled inference still holds the slot")
 			}
 			client.runtime.release()
+			log.SetOutput(previous)
+			text := trace.String()
+			cause := "abort_received"
+			if tc.closeSocket {
+				cause = "response_ws_read_return"
+			}
+			prefix := "side=node fp=" + tc.name + " event="
+			observed := strings.Index(text, prefix+cause+" ")
+			cancelled := strings.Index(text, prefix+"inference_cancel reason="+cause)
+			closed := strings.Index(text, prefix+"response_ws_close ")
+			if observed < 0 || cancelled < observed || closed < cancelled {
+				t.Fatalf("unexpected cancellation order:\n%s", text)
+			}
 		})
 	}
 }

@@ -520,7 +520,13 @@ func (c *Client) SendControl(message public.WSMessage) error {
 	}
 }
 
-func (c *Client) writeControl(message public.WSMessage) error {
+func (c *Client) writeControl(message public.WSMessage) (err error) {
+	if message.Type == public.CLOSE && message.Content == public.ABORT {
+		// SendControl may only enqueue the message. Record the socket writer's result.
+		defer func() {
+			log.Printf("ts_ms=%d side=gateway fp=%s event=abort_write node=%s write_err=%v", time.Now().UnixMilli(), message.FingerPrint, c.ID, err)
+		}()
+	}
 	c.directWriterMu.Lock()
 	defer c.directWriterMu.Unlock()
 	conn := c.ControlSocket()

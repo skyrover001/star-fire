@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"star-fire/internal/models"
@@ -28,12 +29,17 @@ func nodeStreamDeadline(start time.Time, streaming bool) time.Time {
 }
 
 type nodeResponseReader struct {
-	conn          *websocket.Conn
-	fingerprint   string
-	window        time.Duration
-	totalDeadline time.Time
-	deadline      time.Time
-	timeoutReason string
+	conn           *websocket.Conn
+	fingerprint    string
+	clientID       string
+	requestCtx     context.Context
+	controlCtx     context.Context
+	progressFrames int
+	lastProgress   time.Time
+	window         time.Duration
+	totalDeadline  time.Time
+	deadline       time.Time
+	timeoutReason  string
 }
 
 func (r *nodeResponseReader) setWindow(start time.Time, reason string) {
@@ -62,6 +68,20 @@ func isNodeHeartbeat(kind string) bool {
 }
 
 func (r *nodeResponseReader) readFrame() (nodeResponseFrame, error) {
+	frame, err := r.nextFrame()
+	if err != nil && r.requestCtx != nil {
+		now := time.Now()
+		idleMS := int64(-1)
+		if !r.lastProgress.IsZero() {
+			idleMS = now.Sub(r.lastProgress).Milliseconds()
+		}
+		log.Printf("ts_ms=%d side=gateway fp=%s event=response_ws_read_error node=%s progress_frames=%d idle_ms=%d request_ctx=%v control_ctx=%v read_err=%q",
+			now.UnixMilli(), r.fingerprint, r.clientID, r.progressFrames, idleMS, r.requestCtx.Err(), r.controlCtx.Err(), err)
+	}
+	return frame, err
+}
+
+func (r *nodeResponseReader) nextFrame() (nodeResponseFrame, error) {
 	for {
 		var frame nodeResponseFrame
 		// Gorilla may already have a complete frame buffered when the deadline expires.
@@ -108,6 +128,8 @@ func (r *nodeResponseReader) readFrame() (nodeResponseFrame, error) {
 				chunk.Type == "message_start", chunk.Type == "message_delta", chunk.Type == "message_stop",
 				chunk.Type == "content_block_start", chunk.Type == "content_block_delta", chunk.Type == "content_block_stop",
 				strings.HasPrefix(chunk.Type, "response."):
+				r.progressFrames++
+				r.lastProgress = now
 				r.setWindow(now, "stream idle timeout")
 			default:
 				continue
@@ -125,6 +147,7 @@ type nodeAttempt struct {
 	sent        bool
 	attached    bool
 	finished    bool
+	noteClose   func(string)
 	stopRequest func() bool
 	stopControl func() bool
 }
@@ -159,7 +182,8 @@ func (a *nodeAttempt) open(ctx context.Context, message public.WSMessage, stream
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	reader := &nodeResponseReader{fingerprint: a.fingerprint, window: public.CHAT_MAX_TIME * time.Second, totalDeadline: streamDeadline}
+	reader := &nodeResponseReader{fingerprint: a.fingerprint, clientID: a.client.ID, requestCtx: ctx, controlCtx: control,
+		window: public.CHAT_MAX_TIME * time.Second, totalDeadline: streamDeadline}
 	reader.setWindow(time.Now(), "first frame timeout")
 	if time.Until(reader.deadline) <= 0 {
 		return nil, reader.timeoutError(context.DeadlineExceeded)
@@ -179,8 +203,19 @@ func (a *nodeAttempt) open(ctx context.Context, message public.WSMessage, stream
 		return nil, reader.timeoutError(context.DeadlineExceeded)
 	case conn := <-ready:
 		reader.conn = conn
-		a.stopRequest = context.AfterFunc(ctx, func() { _ = conn.Close() })
-		a.stopControl = context.AfterFunc(control, func() { _ = conn.Close() })
+		var firstClose sync.Once
+		a.noteClose = func(reason string) {
+			firstClose.Do(func() {
+				log.Printf("ts_ms=%d side=gateway fp=%s event=response_ws_close reason=%s request_ctx=%v control_ctx=%v",
+					time.Now().UnixMilli(), a.fingerprint, reason, ctx.Err(), control.Err())
+			})
+		}
+		closeResponse := func(reason string) {
+			a.noteClose(reason)
+			_ = conn.Close()
+		}
+		a.stopRequest = context.AfterFunc(ctx, func() { closeResponse("request_ctx_done") })
+		a.stopControl = context.AfterFunc(control, func() { closeResponse("control_ctx_done") })
 		a.attached = true
 		if db := a.server.ClientFingerprintDB; db != nil {
 			if err := db.UpdateFingerprint(a.fingerprint, a.client.ID, "transmitting"); err != nil {
@@ -198,13 +233,23 @@ func (a *nodeAttempt) close() {
 		a.stopControl()
 	}
 	if a.fingerprint != "" {
+		if a.noteClose != nil {
+			if a.finished {
+				a.noteClose("attempt_finished")
+			} else {
+				a.noteClose("attempt_cleanup")
+			}
+		} else {
+			log.Printf("ts_ms=%d side=gateway fp=%s event=response_waiter_discard", time.Now().UnixMilli(), a.fingerprint)
+		}
 		a.server.DiscardResponse(a.fingerprint)
 	}
-	if a.sent && !a.finished && a.client.ControlContext().Err() == nil {
-		if err := a.client.SendControl(public.WSMessage{
-			Type: public.CLOSE, Content: public.ABORT, FingerPrint: a.fingerprint,
-		}); err != nil {
-			log.Printf("send abort to client %s: %v", a.client.ID, err)
+	if a.sent && !a.finished {
+		if err := a.client.ControlContext().Err(); err != nil {
+			log.Printf("ts_ms=%d side=gateway fp=%s event=abort_skipped control_ctx=%v", time.Now().UnixMilli(), a.fingerprint, err)
+		} else {
+			err := a.client.SendControl(public.WSMessage{Type: public.CLOSE, Content: public.ABORT, FingerPrint: a.fingerprint})
+			log.Printf("ts_ms=%d side=gateway fp=%s event=abort_dispatch node=%s dispatch_err=%v", time.Now().UnixMilli(), a.fingerprint, a.client.ID, err)
 		}
 	}
 	a.client.ReleaseConnection()

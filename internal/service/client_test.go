@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net"
 	"strconv"
 	"strings"
@@ -145,8 +146,79 @@ func TestNodeStreamFirstFrameTimeoutIgnoresKeepalives(t *testing.T) {
 	original := r.deadline
 	frame, err := r.readFrame()
 	var timeout net.Error
-	if !errors.As(err, &timeout) || !timeout.Timeout() || !strings.Contains(err.Error(), "first frame timeout (fingerprint waiting)") || !r.deadline.Equal(original) {
+	if !errors.As(err, &timeout) || !timeout.Timeout() || !strings.Contains(err.Error(), "first frame timeout (fingerprint waiting)") || !r.deadline.Equal(original) || r.progressFrames != 0 || !r.lastProgress.IsZero() {
 		t.Fatalf("keepalives changed first-frame handling: frame=%s deadline=%v error=%v", frame.Type, r.deadline, err)
+	}
+}
+
+func TestNodeResponseDisconnectTrace(t *testing.T) {
+	for _, reason := range []string{"attempt_cleanup", "request_ctx_done", "control_ctx_done"} {
+		t.Run(reason, func(t *testing.T) {
+			var trace strings.Builder
+			previous := log.Writer()
+			log.SetOutput(&trace)
+			defer log.SetOutput(previous)
+
+			server := &models.Server{}
+			client, control := connectAttemptTestNode(t, server)
+			gateway, peer := streamSocketPair(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			attempt := reserveNodeAttempt(server, client, "chat")
+			go func() {
+				var dispatch public.WSMessage
+				if err := control.ReadJSON(&dispatch); err == nil {
+					server.AttachResponse(dispatch.FingerPrint, gateway)
+				}
+			}()
+			func() {
+				defer attempt.close()
+				deadline, _ := ctx.Deadline()
+				reader, err := attempt.open(ctx, public.WSMessage{Type: public.MESSAGE}, deadline)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, frame := range []public.WSMessage{
+					{Type: public.KEEPALIVE},
+					{Type: public.MESSAGE_STREAM, Content: json.RawMessage(`{"choices":[{"delta":{"content":"private-token"}}]}`)},
+				} {
+					if err := peer.WriteJSON(frame); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := reader.readFrame(); err != nil {
+					t.Fatal(err)
+				}
+				switch reason {
+				case "attempt_cleanup":
+					_ = peer.Close() // No WebSocket close frame.
+				case "request_ctx_done":
+					cancel()
+				case "control_ctx_done":
+					client.CloseControl()
+				}
+				if _, err := reader.readFrame(); err == nil {
+					t.Fatal("expected a read error after disconnect")
+				}
+			}()
+			log.SetOutput(previous)
+			text := trace.String()
+			prefix := "side=gateway fp=" + attempt.fingerprint + " event="
+			read := strings.Index(text, prefix+"response_ws_read_error")
+			closeAt := strings.Index(text, prefix+"response_ws_close reason="+reason)
+			abortEvent := "abort_write"
+			if reason == "control_ctx_done" {
+				abortEvent = "abort_skipped"
+			}
+			abort := strings.Index(text, prefix+abortEvent)
+			if read < 0 || closeAt < 0 || abort < read || abort < closeAt || (read < closeAt) != (reason == "attempt_cleanup") ||
+				!strings.Contains(text, "progress_frames=1 idle_ms=") || strings.Contains(text, "idle_ms=-1") || strings.Contains(text, "private-token") {
+				t.Fatalf("unexpected disconnect trace:\n%s", text)
+			}
+			if reason == "attempt_cleanup" && (!strings.Contains(text, "1006") || !strings.Contains(text, "request_ctx=<nil> control_ctx=<nil>")) {
+				t.Fatalf("missing peer-close evidence:\n%s", text)
+			}
+		})
 	}
 }
 

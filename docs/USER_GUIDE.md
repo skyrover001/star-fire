@@ -16,6 +16,13 @@ MaaS层个人算力服务平台
 1. 安装nginx，将starfire.conf放到nginx conf.d目录下，测试并生效配置
 2. 运行starfire
 
+#### 排查 Personal 节点流中断
+
+在网关和节点的原始日志中搜索同一个 `fp=<fingerprint>`。先看每一端的事件顺序。`ts_ms` 是 Unix 毫秒时间戳，跨机器对照时需要考虑时钟偏差。
+
+- 网关的 `response_ws_read_error` 记录读错误、HTTP 请求和控制连接的 context 状态。`progress_frames` 只计刷新流空闲窗口的有效帧。`idle_ms` 是距最后一个有效帧的毫秒数，尚未收到有效帧时为 `-1`。
+- 网关的 `response_ws_close` 记录首次主动关连接的原因。`request_ctx_done` 表示 HTTP 请求已取消，`control_ctx_done` 表示节点控制连接已断。如果网关先读到 `1006`，随后记录 `reason=attempt_cleanup` 和 `abort_write`，说明它在读失败后才清理请求。`abort_dispatch` 记录提交给控制通道的结果，`abort_write` 记录实际写入结果，节点的 `abort_received` 确认收到。
+- 节点的 `inference_cancel reason=abort_received` 表示由 `ABORT` 触发取消。`reason=response_ws_read_return` 表示响应连接的监听协程先触发取消，具体读错误在对应的 `response_ws_read_return` 事件中。若两端都先观察到读失败，可按 `/response/<fingerprint>` 查反向代理的超时或连接重置记录。
 
 ### user端
 
