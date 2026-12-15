@@ -36,9 +36,10 @@ type Client struct {
 	controlConn     *websocket.Conn
 	starFireHost    string
 	joinToken       string
-	Models          []*public.Model               `json:"models"`
-	modelsMu        sync.RWMutex                  // Models, modelEngines and cfg.ModelPrices
-	modelEngines    map[string][]inference.Engine // published together with Models
+	Models          []*public.Model                                  `json:"models"`
+	modelsMu        sync.RWMutex                                     // Models, modelEngines and cfg.ModelPrices
+	modelEngines    map[string][]inference.Engine                    // published together with Models
+	modelRoutes     map[string]map[inference.Engine]public.ChatRoute // only unambiguous, pinnable chat engines
 	ctx             context.Context
 	cancel          context.CancelFunc
 	cfg             *config.Config
@@ -205,14 +206,28 @@ func (c *Client) newProxyEngine(cfg *config.Config, backend config.ProxyBackend)
 	if !strings.HasSuffix(baseURL, "/v1") {
 		baseURL += "/v1"
 	}
+	var engine inference.Engine
+	var err error
 	switch backend.Format {
 	case "anthropic":
-		return anthropic.NewEngine(c.ctx, backend.APIKey, baseURL, cfg)
+		engine, err = anthropic.NewEngine(c.ctx, backend.APIKey, baseURL, cfg)
 	case "responses":
-		return responses.NewEngine(c.ctx, backend.APIKey, baseURL, cfg)
+		engine, err = responses.NewEngine(c.ctx, backend.APIKey, baseURL, cfg)
 	default:
-		return openai.NewEngine(c.ctx, backend.APIKey, baseURL, cfg)
+		engine, err = openai.NewEngine(c.ctx, backend.APIKey, baseURL, cfg)
 	}
+	if err != nil {
+		return nil, err
+	}
+	if id := backend.PublicRouteID(); id != "" {
+		return &namedProxy{Engine: engine, id: id}, nil
+	}
+	return engine, nil
+}
+
+type namedProxy struct {
+	inference.Engine
+	id string
 }
 
 func (c *Client) refreshModels() error {
@@ -277,7 +292,10 @@ func (c *Client) refreshModelsLocked(ctx context.Context, preserveOnFailure bool
 			if len(modelEngines[model.Name]) > 1 {
 				continue
 			}
-			// 标记embedding支持
+			// Inventory and route metadata are node-owned snapshots.
+			copy := *model
+			model = &copy
+			model.Routes = nil
 			if engine.SupportsEmbedding(model.Name) {
 				model.Type = "embedding"
 			}
@@ -292,6 +310,7 @@ func (c *Client) refreshModelsLocked(ctx context.Context, preserveOnFailure bool
 
 	c.modelsMu.Lock()
 	newModels = mergeModelPrices(c.Models, newModels, c.cfg)
+	c.publishRoutesLocked(newModels, modelEngines)
 	changed := !reflect.DeepEqual(c.Models, newModels)
 	c.Models = newModels
 	c.modelEngines = modelEngines
@@ -301,6 +320,58 @@ func (c *Client) refreshModelsLocked(ctx context.Context, preserveOnFailure bool
 	log.Printf("Advertising %d selected models", modelCount)
 
 	return changed, nil
+}
+
+func (c *Client) publishRoutesLocked(models []*public.Model, engines map[string][]inference.Engine) {
+	aliases := make(map[string]int)
+	for _, backend := range c.cfg.ConfiguredProxyBackends() {
+		if backend.Usable() {
+			aliases[backend.PublicRouteID()]++
+		}
+	}
+	previous := make(map[string]*public.Model, len(c.Models))
+	for _, model := range c.Models {
+		previous[model.Name] = model
+	}
+	next := make(map[string]map[inference.Engine]public.ChatRoute)
+	for _, model := range models {
+		if model.Type == "embedding" {
+			continue
+		}
+		for _, engine := range engines[model.Name] {
+			proxy, ok := engine.(*namedProxy)
+			if !ok || aliases[proxy.id] != 1 || engine.SupportsEmbedding(model.Name) {
+				continue
+			}
+			if next[model.Name] == nil {
+				next[model.Name] = make(map[inference.Engine]public.ChatRoute)
+			} else if _, duplicate := next[model.Name][engine]; duplicate {
+				continue
+			}
+			route := c.modelRoutes[model.Name][engine]
+			old := previous[model.Name]
+			if route.ID == "" || old == nil || old.IPPM != model.IPPM || old.OPPM != model.OPPM || old.CIPPM != model.CIPPM {
+				route = public.ChatRoute{ID: proxy.id, Generation: uuid.NewString(), Format: engine.Format()}
+			}
+			model.Routes = append(model.Routes, route)
+			next[model.Name][engine] = route
+		}
+	}
+	c.modelRoutes = next
+}
+
+// Direct price updates bypass discovery. Rotate all pins sharing the changed model quote.
+func (c *Client) rotateRoutesLocked(model *public.Model) {
+	for i, route := range model.Routes {
+		for engine, current := range c.modelRoutes[model.Name] {
+			if current == route {
+				route.Generation = uuid.NewString()
+				model.Routes[i] = route
+				c.modelRoutes[model.Name][engine] = route
+				break
+			}
+		}
+	}
 }
 
 func mergeModelPrices(existing, discovered []*public.Model, cfg *config.Config) []*public.Model {
@@ -334,20 +405,36 @@ func (c *Client) modelsSnapshot() []*public.Model {
 	models := make([]*public.Model, 0, len(c.Models))
 	for _, model := range c.Models {
 		copy := *model
+		copy.Routes = slices.Clone(model.Routes)
 		models = append(models, &copy)
 	}
 	return models
 }
 
 type modelRoute struct {
-	model, format string
-	embedding     bool
+	model, format  string
+	embedding      bool
+	id, generation string
 }
 
 func (c *Client) findEngine(route modelRoute) (inference.Engine, error) {
+	engine, _, err := c.selectEngine(route)
+	return engine, err
+}
+
+func (c *Client) selectEngine(route modelRoute) (inference.Engine, public.ChatRoute, error) {
 	c.modelsMu.RLock()
+	defer c.modelsMu.RUnlock()
 	engines := c.modelEngines[route.model]
-	c.modelsMu.RUnlock()
+	routes := c.modelRoutes[route.model]
+	if route.id != "" || route.generation != "" {
+		for engine, target := range routes {
+			if !route.embedding && target.ID == route.id && target.Generation == route.generation && target.Format == route.format {
+				return engine, target, nil
+			}
+		}
+		return nil, public.ChatRoute{}, fmt.Errorf("target route unavailable")
+	}
 
 	var candidates, preferred []inference.Engine
 	for _, engine := range engines {
@@ -363,14 +450,15 @@ func (c *Client) findEngine(route modelRoute) (inference.Engine, error) {
 		candidates = preferred
 	}
 	if len(candidates) == 0 {
-		return nil, fmt.Errorf("no eligible engine for model %s", route.model)
+		return nil, public.ChatRoute{}, fmt.Errorf("no eligible engine for model")
 	}
 
 	c.routingMu.Lock()
 	index := c.routingRR[route] % len(candidates)
 	c.routingRR[route] = (index + 1) % len(candidates)
 	c.routingMu.Unlock()
-	return candidates[index], nil
+	engine := candidates[index]
+	return engine, routes[engine], nil
 }
 
 func (c *Client) applyProxyBackends(backends []config.ProxyBackend) error {
@@ -379,10 +467,6 @@ func (c *Client) applyProxyBackends(backends []config.ProxyBackend) error {
 
 	if backends == nil {
 		return fmt.Errorf("proxy_backends update requires an array")
-	}
-	if c.cfg.ProxyBackendPinned {
-		log.Println("skipping desktop proxy update: CLI or environment proxy configuration takes precedence")
-		return nil
 	}
 	if c.cfg.ProxyBackends != nil && slices.Equal(c.cfg.ProxyBackends, backends) {
 		log.Printf("proxy backend configuration unchanged; skipping rebuild")
@@ -457,6 +541,7 @@ func (c *Client) SetModelPrice(engine string, inputTokenPrice float64, outputTok
 	modelFound := false
 	for i := range c.Models {
 		if c.Models[i].Name == modelName && c.Models[i].Engine == engine {
+			old := *c.Models[i]
 			modelFound = true
 			log.Printf("🎯 Found model to update: %s/%s (current: ippm=%.6f, oppm=%.6f, cippm=%.6f)",
 				engine, modelName, c.Models[i].IPPM, c.Models[i].OPPM, c.Models[i].CIPPM)
@@ -494,6 +579,9 @@ func (c *Client) SetModelPrice(engine string, inputTokenPrice float64, outputTok
 
 			if tip.Msg == "" {
 				tip.Msg = "设置成功"
+			}
+			if old.IPPM != c.Models[i].IPPM || old.OPPM != c.Models[i].OPPM || old.CIPPM != c.Models[i].CIPPM {
+				c.rotateRoutesLocked(c.Models[i])
 			}
 
 			log.Printf("✅ Model price updated: %s/%s (new: ippm=%.6f, oppm=%.6f, cippm=%.6f)",
@@ -571,9 +659,12 @@ func (c *Client) sendInventory(timestamp string) {
 		Content: pong,
 	}
 
+	// A failed inventory write can leave the gateway dispatching retired pins.
+	_ = c.controlConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	err := c.controlConn.WriteJSON(response)
-
+	_ = c.controlConn.SetWriteDeadline(time.Time{})
 	if err != nil {
+		_ = c.controlConn.Close()
 		log.Printf("❌ Push model update error: %v", err)
 	} else {
 		log.Printf("✅ Pushed model price update to server (%d models)", len(models))

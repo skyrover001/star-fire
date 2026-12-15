@@ -219,12 +219,12 @@ func (c *Client) handleModelPriceUpdate(message public.WSMessage) {
 	}
 
 	c.modelsMu.Lock()
-	defer c.modelsMu.Unlock()
 	for _, model := range c.Models {
-		if model.Name == update.Model {
+		if model.Name == update.Model && (model.IPPM != update.IPPM || model.OPPM != update.OPPM || model.CIPPM != update.CIPPM) {
 			model.IPPM = update.IPPM
 			model.OPPM = update.OPPM
 			model.CIPPM = update.CIPPM
+			c.rotateRoutesLocked(model)
 		}
 	}
 	if c.cfg.ModelPrices == nil {
@@ -233,6 +233,11 @@ func (c *Client) handleModelPriceUpdate(message public.WSMessage) {
 	price := c.cfg.ModelPrices[update.Model]
 	price.InputPrice, price.OutputPrice, price.CachedInputPrice = update.IPPM, update.OPPM, update.CIPPM
 	c.cfg.ModelPrices[update.Model] = price
+	c.modelsMu.Unlock()
+
+	// Re-advertise even on a replay: the gateway may have missed the rotation.
+	// A zero timestamp cannot acknowledge an outstanding heartbeat.
+	c.sendInventory("0")
 	log.Printf("model price updated by server: %s %.6f/%.6f/%.6f", update.Model, update.IPPM, update.OPPM, update.CIPPM)
 }
 
@@ -257,12 +262,8 @@ func containsVideoPart(body []byte) bool {
 func (c *Client) handleChatMessage(message public.WSMessage) {
 	log.Printf("recieve chat message request: %v", message.FingerPrint)
 
-	tmp, _ := json.Marshal(message.Content)
+	tmp, err := json.Marshal(message.Content)
 	var openaiReq public.ExtendedChatRequest
-	if err := json.Unmarshal(tmp, &openaiReq); err != nil {
-		log.Printf("parse message error: %v", err)
-		return
-	}
 
 	// 多格式：server 发送的 Content 是上游格式的原始 JSON（anthropic/responses）。
 	// 通过 WSMessage.Format 判断，并把原始 JSON 放入 Thinking 字段，供对应引擎读取。
@@ -271,7 +272,16 @@ func (c *Client) handleChatMessage(message public.WSMessage) {
 		format = "openai"
 	}
 	if format != "openai" {
+		// Native content blocks and tool calls need not decode as OpenAI messages.
+		var probe struct {
+			Model  string `json:"model"`
+			Stream bool   `json:"stream"`
+		}
+		err = json.Unmarshal(tmp, &probe)
+		openaiReq.Model, openaiReq.Stream = probe.Model, probe.Stream
 		openaiReq.Thinking = tmp
+	} else if err == nil {
+		err = json.Unmarshal(tmp, &openaiReq)
 	}
 
 	// 视频兜底：openai 上游格式下，若消息含 video part（video_url），说明 server
@@ -292,7 +302,12 @@ func (c *Client) handleChatMessage(message public.WSMessage) {
 		}
 	}
 
-	c.handleInference(message.FingerPrint, modelRoute{model: openaiReq.Model, format: format}, openaiReq.Stream, func(ctx context.Context, engine inference.Engine, conn *websocket.Conn) error {
+	route := modelRoute{model: openaiReq.Model, format: format, id: message.TargetRouteID, generation: message.TargetGeneration}
+	if err != nil || openaiReq.Model == "" {
+		c.handleInference(message.FingerPrint, route, false, nil)
+		return
+	}
+	c.handleInference(message.FingerPrint, route, openaiReq.Stream, func(ctx context.Context, engine inference.Engine, conn *websocket.Conn) error {
 		return engine.HandleChat(ctx, message.FingerPrint, &openaiReq, conn)
 	})
 }
@@ -302,12 +317,12 @@ func (c *Client) handleEmbeddingMessage(message public.WSMessage) {
 
 	tmp, _ := json.Marshal(message.Content)
 	var openaiReq openai.EmbeddingRequest
-	if err := json.Unmarshal(tmp, &openaiReq); err != nil {
-		log.Printf("parse embedding request error: %v", err)
+	if err := json.Unmarshal(tmp, &openaiReq); err != nil || openaiReq.Model == "" {
+		c.handleInference(message.FingerPrint, modelRoute{embedding: true}, false, nil)
 		return
 	}
 
-	c.handleInference(message.FingerPrint, modelRoute{model: string(openaiReq.Model), embedding: true}, false, func(ctx context.Context, engine inference.Engine, conn *websocket.Conn) error {
+	c.handleInference(message.FingerPrint, modelRoute{model: string(openaiReq.Model), embedding: true, id: message.TargetRouteID, generation: message.TargetGeneration}, false, func(ctx context.Context, engine inference.Engine, conn *websocket.Conn) error {
 		return engine.HandleEmbedding(ctx, message.FingerPrint, &openaiReq, conn)
 	})
 }
@@ -322,6 +337,7 @@ func inferenceContext(parent context.Context, streaming bool) (context.Context, 
 
 func (c *Client) handleInference(fingerprint string, route modelRoute, streaming bool, infer func(context.Context, inference.Engine, *websocket.Conn) error) {
 	ctx, cancel := inferenceContext(c.ctx, streaming)
+	ctx = inference.WithRoute(ctx, public.ChatRoute{ID: route.id, Generation: route.generation, Format: route.format})
 	var cancelOnce sync.Once
 	cancelInference := func(reason string) {
 		cancelOnce.Do(func() {
@@ -356,7 +372,11 @@ func (c *Client) handleInference(fingerprint string, route modelRoute, streaming
 		defer closeResponse("worker_exit")
 		if !reserved {
 			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			_ = conn.WriteJSON(public.WSMessage{Type: public.CLOSE, Content: "node pool is full", FingerPrint: fingerprint})
+			_ = inference.Failure(ctx, conn, fingerprint, public.OriginNode, "node_full", "node pool is full", nil)
+			return
+		}
+		if infer == nil {
+			_ = inference.Failure(ctx, conn, fingerprint, public.OriginNode, "invalid_request", "invalid inference request", nil)
 			return
 		}
 		// Closing the response connection cancels inference even if the ABORT frame is lost.
@@ -368,10 +388,10 @@ func (c *Client) handleInference(fingerprint string, route modelRoute, streaming
 				time.Now().UnixMilli(), fingerprint, msgType, fmt.Sprint(err), ctx.Err())
 			cancelInference("response_ws_read_return")
 		}()
-		engine, err := c.findEngine(route)
+		engine, actual, err := c.selectEngine(route)
 		if err != nil {
 			log.Printf("[%s] engine selection: %v", fingerprint, err)
-			_ = conn.WriteJSON(public.WSMessage{Type: public.MODEL_ERROR, Content: err.Error(), FingerPrint: fingerprint})
+			_ = inference.Failure(ctx, conn, fingerprint, public.OriginNode, "route_unavailable", err.Error(), err)
 			return
 		}
 		if ctx.Err() == nil {
@@ -380,7 +400,7 @@ func (c *Client) handleInference(fingerprint string, route modelRoute, streaming
 				kind = "embedding"
 			}
 			log.Printf("node dispatch: %s %s", engine.Name(), kind)
-			if err := infer(ctx, engine, conn); err != nil {
+			if err := infer(inference.WithRoute(ctx, actual), engine, conn); err != nil {
 				// The desktop log viewer recognizes the "handle inference " prefix.
 				log.Printf("handle inference error: ts_ms=%d side=node fp=%s event=inference_error err=%q", time.Now().UnixMilli(), fingerprint, err)
 			}

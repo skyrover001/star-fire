@@ -34,6 +34,18 @@ class I18nTests(unittest.TestCase):
         self.assertNotIn('token', saved)
         self.assertEqual(app._jwt_for(saved), 'session')
 
+    def test_legacy_proxy_requires_saved_endpoint(self):
+        app = object.__new__(star_fire.StarFireAPP)
+        with tempfile.TemporaryDirectory() as directory:
+            app.config_file = os.path.join(directory, 'config.json')
+            path = Path(app.config_file)
+            path.write_text(json.dumps({'proxy_api_key': 'fixture'}), encoding='utf-8')
+            app.load_config()
+            self.assertEqual(app.config['proxy_backends'], [])
+            path.write_text(json.dumps({'proxy_api_key': 'fixture', 'proxy_base_url': 'https://proxy.test/v1'}), encoding='utf-8')
+            app.load_config()
+            self.assertEqual(app.config['proxy_backends'][0]['base_url'], 'https://proxy.test/v1')
+
     def test_income_message_currency_is_normalized_to_rmb(self):
         self.assertEqual(
             star_fire.parse_income_message('income: 1.25 USD'),

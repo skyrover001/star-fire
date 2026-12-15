@@ -645,7 +645,7 @@ func TestDirectRawStreamOptions(t *testing.T) {
 				if strings.Contains(options, "vendor_option") && string(body.StreamOptions["vendor_option"]) != "1234567890123456789" {
 					t.Error("existing stream options must be preserved exactly")
 				}
-				fmt.Fprint(writer, "data: [DONE]\n\n")
+				fmt.Fprint(writer, chatSSE([]string{`{"choices":[{"delta":{},"finish_reason":"stop"}]}`}, true))
 			})
 			server := newDirectTestServer(t)
 			ctx, _ := newDirectGin()

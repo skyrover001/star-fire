@@ -27,12 +27,15 @@ type copyResult struct {
 	skipped bool  // 目标表非空而跳过（幂等，可断点重跑）
 }
 
-// allMigrateModels 迁移涉及的全部 12 张表（与 NewServer 初始化的各 *DB 一一对应）
+// allMigrateModels 迁移涉及的业务表。ChatSettlement 和 ChatIsolation
+// 是 failover 的幂等账务/隔离状态，必须随旧库一起创建和迁移；否则切换
+// 到 MySQL 后新路径会在运行时丢失这两项保护。
 func allMigrateModels() []interface{} {
 	return []interface{}{
 		&User{}, &APIKey{}, &Client{}, &ClientFingerprint{}, &ClientStats{},
 		&TokenUsage{}, &ModelPrice{}, &Trend{}, &RechargeRecord{},
 		&UserModelPriceCap{}, &SystemConfig{}, &Notification{},
+		&ChatSettlement{}, &ChatIsolation{},
 	}
 }
 
@@ -139,6 +142,12 @@ func MigrateSQLiteToMySQL(force bool, usersOnly bool) error {
 			copyTask{"notifications", func() (copyResult, error) {
 				return copyTable[Notification](source, target, "notifications", nil)
 			}},
+			copyTask{"chat_settlements", func() (copyResult, error) {
+				return copyTable[ChatSettlement](source, target, "chat_settlements", nil)
+			}},
+			copyTask{"chat_isolations", func() (copyResult, error) {
+				return copyTable[ChatIsolation](source, target, "chat_isolations", nil)
+			}},
 		)
 	}
 
@@ -186,6 +195,20 @@ func normalizeUserForMySQL(u *User) *User {
 // 迁移时应让 ModelsJSON 原样透传。
 func copyTable[T any](source, target *gorm.DB, name string, transform func(*T) *T) (copyResult, error) {
 	var res copyResult
+	// Only the two failover tables can legitimately be missing from old SQLite sources.
+	if name == "chat_settlements" || name == "chat_isolations" {
+		var exists bool
+		if err := source.Raw("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)", name).Scan(&exists).Error; err != nil {
+			return res, fmt.Errorf("检查源表 %s 失败: %w", name, err)
+		}
+		if !exists {
+			if err := target.Model(new(T)).Count(&res.dst).Error; err != nil {
+				return res, fmt.Errorf("统计目标表 %s 失败: %w", name, err)
+			}
+			res.skipped = res.dst > 0
+			return res, nil
+		}
+	}
 	if err := source.Model(new(T)).Count(&res.src).Error; err != nil {
 		return res, fmt.Errorf("统计源表 %s 失败: %w", name, err)
 	}

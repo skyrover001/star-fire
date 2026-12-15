@@ -138,7 +138,7 @@ make install 进行编译安装，完成后，可在build目录下找到server�
 
    Linux 纯 Go 节点可用 `./starfire -config ./config.json -port 0` 启动，`-port 0` 关闭桌面连接。`model_mode: "proxy"` 默认只连接启用的代理。要同时使用 Ollama，可设置 `"openai_only": false`。`registered_models` 填写代理 `/v1/models` 返回的模型 ID。
 
-   `-openai-key`、`-openai-url`、`OPENAI_API_KEY` 或 `OPENAI_API_BASE` 会让节点改用单一后端。要使用文件中的 `proxy_backends`，请省略这两个参数，并在启动节点的环境中取消这两个环境变量。
+   节点只使用配置文件中启用的代理后端。请在 `proxy_backends` 中为每个后端填写 `base_url` 和 `api_key`。节点忽略 `OPENAI_API_KEY` 和 `OPENAI_API_BASE`，不会自动连接 OpenAI 官方。旧启动命令中的 `-openai-key` 和 `-openai-url` 已移除，请将对应配置迁入文件。
 
    价格优先级（从高到低）：命令行参数 > 环境变量 > 配置文件。未在 `model_prices` 中配置的模型使用顶层 `ippm/oppm` 或默认价格。
 

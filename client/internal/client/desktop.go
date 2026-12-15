@@ -67,9 +67,7 @@ func (c *Client) applyRegistrationInventory(update registrationInventory) error 
 	c.modelsMu.Lock()
 	c.cfg.RegisteredModels, c.cfg.ModelPrices = names, prices
 	c.modelsMu.Unlock()
-	if !c.cfg.ProxyBackendPinned {
-		c.cfg.ProxyBackends = slices.Clone(update.ProxyBackends)
-	}
+	c.cfg.ProxyBackends = slices.Clone(update.ProxyBackends)
 	if _, err := c.refreshModelsLocked(c.ctx, false); err != nil {
 		return err
 	}

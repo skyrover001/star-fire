@@ -18,6 +18,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/sashabaranov/go-openai"
 
+	"star-fire/client/internal/inference"
 	"star-fire/pkg/public"
 )
 
@@ -67,8 +68,12 @@ func runNodeStream(t *testing.T, req public.ExtendedChatRequest, chat http.Handl
 	if err != nil {
 		t.Fatal(err)
 	}
+	return collectInferenceFrames(t, ctx, "node-test", engine, req)
+}
 
-	deadline, _ := ctx.Deadline()
+func collectInferenceFrames(t *testing.T, ctx context.Context, fp string, engine inference.Engine, req public.ExtendedChatRequest) ([]public.WSMessage, error) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
 	var frames []public.WSMessage
 	received := make(chan struct{})
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -89,7 +94,7 @@ func runNodeStream(t *testing.T, req public.ExtendedChatRequest, chat http.Handl
 				}
 				return
 			}
-			if frame.FingerPrint != "node-test" {
+			if frame.FingerPrint != fp {
 				t.Errorf("unexpected fingerprint %q", frame.FingerPrint)
 			}
 			frames = append(frames, frame)
@@ -102,7 +107,7 @@ func runNodeStream(t *testing.T, req public.ExtendedChatRequest, chat http.Handl
 	}
 	defer node.Close()
 	_ = node.SetWriteDeadline(deadline)
-	err = engine.HandleChat(ctx, "node-test", &req, node)
+	err = engine.HandleChat(ctx, fp, &req, node)
 	closeFrame := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")
 	if closeErr := node.WriteControl(websocket.CloseMessage, closeFrame, deadline); closeErr != nil {
 		t.Error(closeErr)

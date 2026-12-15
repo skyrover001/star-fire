@@ -11,11 +11,12 @@ import (
 // AffinityEntry 会话亲和条目。
 // ClientID 为众包 clientID 或 "direct:"+backendID；IsDirect 标记 Direct 后端。
 type AffinityEntry struct {
-	ClientID   string // 众包 clientID 或 "direct:"+backendID
-	IsDirect   bool
-	ExpireAt   int64 // unix ns，滑动 TTL
-	LeaseUntil int64 // unix ns，0=无租约；粘住的目标临时不可用时保留等待回迁
-	MissCount  int32 // 连续实测低命中次数
+	ClientID            string // 众包 clientID 或 "direct:"+backendID
+	RouteID, Generation string
+	IsDirect            bool
+	ExpireAt            int64 // unix ns，滑动 TTL
+	LeaseUntil          int64 // unix ns，0=无租约；粘住的目标临时不可用时保留等待回迁
+	MissCount           int32 // 连续实测低命中次数
 }
 
 // AffinityStats 亲和聚合计数快照（供每分钟聚合日志/监控）。
@@ -29,11 +30,15 @@ type AffinityStats struct {
 
 // AffinityStore 会话亲和存储接口。P4 换 Redis 实现时接口不变。
 type AffinityStore interface {
-	Get(key string) (AffinityEntry, bool)      // 过期即 miss（惰性删除）
-	Touch(key, clientID string, isDirect bool) // 写入/续期；换目标时 MissCount/Lease 清零
-	MarkLease(key string)                      // 目标临时不可用：设置 LeaseUntil=now+lease，不删
-	LeaseExpired(key string) bool              // 无记录或 LeaseUntil 过期 → true
-	RecordMiss(key string) int32               // MissCount++，返回新值（达到 K 由调用方 Delete）
+	Peek(key string) (AffinityEntry, bool)          // Shadow lookup without LRU, eviction or stats changes.
+	Get(key string) (AffinityEntry, bool)           // 过期即 miss（惰性删除）
+	Touch(key, clientID string, isDirect bool)      // 写入/续期；换目标时 MissCount/Lease 清零
+	MarkLease(key string)                           // 目标临时不可用：设置 LeaseUntil=now+lease，不删
+	MarkLeaseAt(key, clientID string, at time.Time) // 首次观察到此目标不可用时起算
+	ConfirmChatWinner(key, clientID string) bool    // 原子地确认完整成功、遵守租约，返回是否命中原目标
+	ConfirmChatRoute(key, clientID, routeID, generation string) bool
+	LeaseExpired(key string) bool // 无记录或 LeaseUntil 过期 → true
+	RecordMiss(key string) int32  // MissCount++，返回新值（达到 K 由调用方 Delete）
 	Delete(key string)
 	Len() int             // 监控/测试
 	Stats() AffinityStats // 读取并清零增量计数
@@ -59,6 +64,7 @@ type memoryAffinityStore struct {
 	lease       time.Duration
 	maxPerShard int
 	done        chan struct{}
+	now         func() time.Time
 
 	// 聚合计数（原子，Stats() 读取即清零）
 	hits        atomic.Int64
@@ -87,6 +93,7 @@ func NewMemoryAffinityStore(ttl, lease time.Duration, maxEntries int) AffinitySt
 		lease:       lease,
 		maxPerShard: perShard,
 		done:        make(chan struct{}),
+		now:         time.Now,
 	}
 	for i := 0; i < affinityShards; i++ {
 		s.shards[i] = &affinityShard{
@@ -120,8 +127,9 @@ func (s *memoryAffinityStore) janitor() {
 		case <-s.done:
 			return
 		case <-ticker.C:
-			now := time.Now().UnixNano()
-			for _, sh := range s.shards {
+			now := s.now().UnixNano()
+			for i := range s.shards {
+				sh := s.shards[i]
 				sh.mu.Lock()
 				for e := sh.lru.Back(); e != nil; {
 					prev := e.Prev()
@@ -139,6 +147,18 @@ func (s *memoryAffinityStore) janitor() {
 	}
 }
 
+func (s *memoryAffinityStore) Peek(key string) (AffinityEntry, bool) {
+	sh := s.shardFor(key)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if e := sh.m[key]; e != nil {
+		if entry := e.Value.(*affinityNode).entry; entry.ExpireAt > s.now().UnixNano() {
+			return entry, true
+		}
+	}
+	return AffinityEntry{}, false
+}
+
 func (s *memoryAffinityStore) Get(key string) (AffinityEntry, bool) {
 	sh := s.shardFor(key)
 	sh.mu.Lock()
@@ -148,7 +168,7 @@ func (s *memoryAffinityStore) Get(key string) (AffinityEntry, bool) {
 		return AffinityEntry{}, false
 	}
 	n := e.Value.(*affinityNode)
-	if n.entry.ExpireAt <= time.Now().UnixNano() {
+	if n.entry.ExpireAt <= s.now().UnixNano() {
 		delete(sh.m, key)
 		sh.lru.Remove(e)
 		s.evictions.Add(1)
@@ -163,11 +183,15 @@ func (s *memoryAffinityStore) Touch(key, clientID string, isDirect bool) {
 	sh := s.shardFor(key)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-	now := time.Now().UnixNano()
+	s.touchLocked(sh, key, clientID, isDirect, s.now().UnixNano())
+}
+
+func (s *memoryAffinityStore) touchLocked(sh *affinityShard, key, clientID string, isDirect bool, now int64) {
 	if e, ok := sh.m[key]; ok {
 		n := e.Value.(*affinityNode)
 		// 换目标时 MissCount/Lease 清零
-		if n.entry.ClientID != clientID {
+		if n.entry.ClientID != clientID || n.entry.IsDirect != isDirect {
+			n.entry.RouteID, n.entry.Generation = "", ""
 			n.entry.MissCount = 0
 			n.entry.LeaseUntil = 0
 			s.rebinds.Add(1)
@@ -206,10 +230,46 @@ func (s *memoryAffinityStore) MarkLease(key string) {
 	sh := s.shardFor(key)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
+	if e := sh.m[key]; e != nil {
+		e.Value.(*affinityNode).entry.LeaseUntil = s.now().Add(s.lease).UnixNano()
+	}
+}
+
+func (s *memoryAffinityStore) MarkLeaseAt(key, clientID string, at time.Time) {
+	sh := s.shardFor(key)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
 	if e, ok := sh.m[key]; ok {
 		n := e.Value.(*affinityNode)
-		n.entry.LeaseUntil = time.Now().UnixNano() + s.lease.Nanoseconds()
+		until := at.Add(s.lease).UnixNano()
+		if n.entry.ClientID == clientID && (n.entry.LeaseUntil == 0 || until < n.entry.LeaseUntil) {
+			n.entry.LeaseUntil = until
+		}
 	}
+}
+
+func (s *memoryAffinityStore) ConfirmChatWinner(key, clientID string) bool {
+	return s.ConfirmChatRoute(key, clientID, "", "")
+}
+
+func (s *memoryAffinityStore) ConfirmChatRoute(key, clientID, routeID, generation string) bool {
+	sh := s.shardFor(key)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	now := s.now().UnixNano()
+	hit := false
+	if e := sh.m[key]; e != nil {
+		entry := &e.Value.(*affinityNode).entry
+		hit = entry.ExpireAt > now && entry.ClientID == clientID
+		if !hit && entry.ExpireAt > now && entry.LeaseUntil > now {
+			return false
+		}
+		entry.LeaseUntil = 0
+	}
+	s.touchLocked(sh, key, clientID, false, now)
+	entry := &sh.m[key].Value.(*affinityNode).entry
+	entry.RouteID, entry.Generation = routeID, generation
+	return hit
 }
 
 func (s *memoryAffinityStore) LeaseExpired(key string) bool {
@@ -221,7 +281,7 @@ func (s *memoryAffinityStore) LeaseExpired(key string) bool {
 		return true
 	}
 	n := e.Value.(*affinityNode)
-	return n.entry.LeaseUntil <= time.Now().UnixNano()
+	return n.entry.LeaseUntil <= s.now().UnixNano()
 }
 
 func (s *memoryAffinityStore) RecordMiss(key string) int32 {
@@ -259,7 +319,8 @@ func (s *memoryAffinityStore) Stats() AffinityStats {
 
 func (s *memoryAffinityStore) Len() int {
 	total := 0
-	for _, sh := range s.shards {
+	for i := range s.shards {
+		sh := s.shards[i]
 		sh.mu.Lock()
 		total += len(sh.m)
 		sh.mu.Unlock()

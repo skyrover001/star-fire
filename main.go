@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -16,6 +17,7 @@ import (
 	"star-fire/routes"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -367,25 +369,95 @@ func main() {
 	r := gin.Default()
 	routes.SetupRoutes(r, server)
 
-	srv := &http.Server{
-		Addr:    configs.Config.ServerPort,
-		Handler: r,
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	ln, err := net.Listen("tcp", configs.Config.ServerPort)
+	if err != nil {
+		log.Fatal("Error while starting server: ", err)
+	}
+	log.Println("Starting server on", ln.Addr())
+	if err := serveUntilSignal(ctx, ln, r, 10*time.Second); err != nil {
+		log.Fatal("Server stopped with error: ", err)
+	}
+}
+
+// Personal attempts may still need a new callback connection. Keep the listener
+// open until admitted requests finish, without waiting on node control sockets.
+type drainHandler struct {
+	next    http.Handler
+	mu      sync.Mutex
+	active  int
+	drained chan struct{}
+}
+
+func (h *drainHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	prefix, id, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	socket := r.Method == http.MethodGet && id != "" && !strings.Contains(id, "/")
+	callback := socket && prefix == "response"
+	control := socket && prefix == "register"
+
+	h.mu.Lock()
+	if h.drained != nil && !(callback && h.active > 0) {
+		h.mu.Unlock()
+		w.Header().Set("Connection", "close")
+		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	if !callback && !control {
+		h.active++
+		defer h.finish()
+	}
+	h.mu.Unlock()
+	h.next.ServeHTTP(w, r)
+}
+
+func (h *drainHandler) finish() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.active--
+	if h.drained != nil && h.active == 0 {
+		close(h.drained)
+	}
+}
+
+func (h *drainHandler) drain() <-chan struct{} {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.drained = make(chan struct{})
+	if h.active == 0 {
+		close(h.drained)
+	}
+	return h.drained
+}
+
+func serveUntilSignal(stop context.Context, ln net.Listener, handler http.Handler, grace time.Duration) error {
+	h := &drainHandler{next: handler}
+	srv := &http.Server{Handler: h}
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ln) }()
+	select {
+	case err := <-served:
+		return err
+	case <-stop.Done():
 	}
 
-	go func() {
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-		<-sigCh
-		log.Println("Shutting down server...")
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(ctx); err != nil {
-			log.Printf("Server shutdown error: %v", err)
-		}
-	}()
-
-	log.Println("Starting server on", configs.Config.ServerPort)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatal("Error while starting server:", err)
+	ctx, cancel := context.WithTimeout(context.Background(), grace)
+	defer cancel()
+	log.Println("Shutting down server...")
+	select {
+	case <-h.drain():
+	case <-ctx.Done():
+		_ = srv.Close()
+		return ctx.Err()
 	}
+	// Shutdown also waits for net/http to flush final responses. Serve returns
+	// ErrServerClosed as soon as the listener closes, before that wait ends.
+	if err := srv.Shutdown(ctx); err != nil {
+		_ = srv.Close()
+		return err
+	}
+	if err := <-served; err != http.ErrServerClosed {
+		return err
+	}
+	return nil
 }

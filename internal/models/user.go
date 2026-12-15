@@ -274,15 +274,23 @@ func (udb *UserDB) SetMembership(userID, level string, expireAt time.Time) error
 // GetEffectiveContributorMembership 返回用户当前有效的贡献者会员等级。
 // 若贡献者会员已过期或未开通，返回普通会员（normal）。
 func (udb *UserDB) GetEffectiveContributorMembership(userID string) string {
+	return contributorMembership(udb.db, userID)
+}
+
+func contributorMembership(db *gorm.DB, userID string) string {
 	var user User
-	if err := udb.db.Where("id = ?", userID).First(&user).Error; err != nil {
+	if err := db.Select("id", "contributor_membership", "contributor_membership_expire_at").Where("id = ?", userID).First(&user).Error; err != nil {
 		return MembershipNormal
 	}
+	return user.effectiveContributorMembership(time.Now())
+}
+
+func (user *User) effectiveContributorMembership(now time.Time) string {
 	if user.ContributorMembership == "" {
 		return MembershipNormal
 	}
 	// 会员已过期则降为普通
-	if user.ContributorMembershipExpireAt != nil && time.Now().After(*user.ContributorMembershipExpireAt) {
+	if user.ContributorMembershipExpireAt != nil && now.After(*user.ContributorMembershipExpireAt) {
 		return MembershipNormal
 	}
 	return user.ContributorMembership

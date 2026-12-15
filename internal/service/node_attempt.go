@@ -19,6 +19,7 @@ import (
 )
 
 var errNodeDisconnected = errors.New("node control connection closed")
+var errChatLaunchExpired = errors.New("chat dispatch window expired")
 
 // A zero total deadline keeps the single fixed response window for non-streaming requests.
 func nodeStreamDeadline(start time.Time, streaming bool) time.Time {
@@ -35,6 +36,7 @@ type nodeResponseReader struct {
 	requestCtx     context.Context
 	controlCtx     context.Context
 	progressFrames int
+	pendingUsage   json.RawMessage
 	lastProgress   time.Time
 	window         time.Duration
 	totalDeadline  time.Time
@@ -55,8 +57,10 @@ func (r *nodeResponseReader) timeoutError(err error) error {
 
 // Keep the original JSON for chat conversion and SSE forwarding.
 type nodeResponseFrame struct {
-	Type    string          `json:"type"`
-	Content json.RawMessage `json:"content"`
+	Type        string                    `json:"type"`
+	Content     json.RawMessage           `json:"content"`
+	Fingerprint string                    `json:"fingerprint"`
+	ErrorInfo   *public.UpstreamErrorInfo `json:"error_info,omitempty"`
 }
 
 func isNodeHeartbeat(kind string) bool {
@@ -140,24 +144,40 @@ func (r *nodeResponseReader) nextFrame() (nodeResponseFrame, error) {
 }
 
 type nodeAttempt struct {
-	server      *models.Server
-	client      *models.Client
-	model       *public.Model
-	fingerprint string
-	sent        bool
-	attached    bool
-	finished    bool
-	noteClose   func(string)
-	stopRequest func() bool
-	stopControl func() bool
+	server          *models.Server
+	client          *models.Client
+	model           *public.Model
+	fingerprint     string
+	sent            bool
+	dispatchStarted bool
+	launchEnd       time.Time
+	attached        bool
+	finished        bool
+	noteClose       func(string)
+	stopRequest     func() bool
+	stopControl     func() bool
 }
 
-func reserveNodeAttempt(server *models.Server, client *models.Client, model string) *nodeAttempt {
-	m := server.ReserveClient(client, model)
+func reserveNodeAttempt(server *models.Server, client *models.Client, p models.ChatSelection) *nodeAttempt {
+	m := server.ReserveLegacyChat(p, client)
 	if m == nil {
 		return nil
 	}
 	return &nodeAttempt{server: server, client: client, model: m}
+}
+
+func reserveLegacyChatNode(ctx context.Context, s *models.Server, c *models.Client, p *models.ChatSelection) (*nodeAttempt, error) {
+	n := reserveNodeAttempt(s, c, *p)
+	if n == nil {
+		return nil, nil
+	}
+	m := n.model
+	ok, err := p.CheckReservedPrice(ctx, s, models.ChatPrice{IPPM: m.IPPM, OPPM: m.OPPM, CIPPM: m.CIPPM}, true)
+	if !ok {
+		n.close()
+		return nil, err
+	}
+	return n, nil
 }
 
 func (a *nodeAttempt) open(ctx context.Context, message public.WSMessage, streamDeadline time.Time) (*nodeResponseReader, error) {
@@ -168,7 +188,10 @@ func (a *nodeAttempt) open(ctx context.Context, message public.WSMessage, stream
 	if control.Err() != nil {
 		return nil, errNodeDisconnected
 	}
-	message.FingerPrint = uuid.NewString()
+	if a.fingerprint == "" {
+		a.fingerprint = uuid.NewString()
+	}
+	message.FingerPrint = a.fingerprint
 	ready := a.server.ExpectResponse(message.FingerPrint)
 	if ready == nil {
 		return nil, errors.New("duplicate response fingerprint")
@@ -190,6 +213,10 @@ func (a *nodeAttempt) open(ctx context.Context, message public.WSMessage, stream
 	}
 	timer := time.NewTimer(time.Until(reader.deadline))
 	defer timer.Stop()
+	if !a.launchEnd.IsZero() && !time.Now().Before(a.launchEnd) {
+		return nil, errChatLaunchExpired
+	}
+	a.dispatchStarted = true
 	if err := a.client.SendControl(message); err != nil {
 		return nil, err
 	}

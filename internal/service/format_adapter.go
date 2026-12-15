@@ -105,7 +105,11 @@ func HandleMultiFormatChatRequest(c *gin.Context, server *models.Server, userFor
 	userID, _ := c.Get("user_id")
 	userIDStr, _ := userID.(string)
 
-	balance, _, _ := server.UserDB.GetBalance(userIDStr)
+	balance, _, balanceErr := server.UserDB.GetBalance(userIDStr)
+	if balanceErr != nil {
+		writeAPIError(c, http.StatusServiceUnavailable, format.IsAnthropic(userConv), "api_error", "Account balance is temporarily unavailable.")
+		return
+	}
 	if balance <= 0 {
 		writeAPIError(c, http.StatusPaymentRequired, format.IsAnthropic(userConv), "insufficient_quota", "You exceeded your current quota, please check your plan and billing details.")
 		return
@@ -134,12 +138,16 @@ func HandleMultiFormatChatRequest(c *gin.Context, server *models.Server, userFor
 	}
 
 	// 4. 负载均衡选 client + 转发（含重试）
-	handleMultiFormatWithRetry(c, server, canonical, userConv, userIDStr)
+	selection, handled := routeChat(c, server, canonical.Model, userIDStr, chatPlan{raw: body, canonical: canonical, userConv: userConv, userFormat: userFormat})
+	if !handled {
+		handleMultiFormatWithRetry(c, server, canonical, userConv, selection)
+	}
 }
 
 // handleMultiFormatWithRetry 多格式请求的重试转发。
 // 与 handleChatWithRetry 结构一致，但基于 CanonicalRequest，且响应按用户格式回传。
-func handleMultiFormatWithRetry(c *gin.Context, server *models.Server, canonical *public.CanonicalRequest, userConv format.Converter, userIDStr string) {
+func handleMultiFormatWithRetry(c *gin.Context, server *models.Server, canonical *public.CanonicalRequest, userConv format.Converter, selection models.ChatSelection) {
+	userIDStr := selection.UserID
 	// 模型存在性校验：模型完全未知时直接 404，避免把「模型不存在」误报为 503。
 	if !server.HasModel(canonical.Model) {
 		writeAPIError(c, http.StatusNotFound, format.IsAnthropic(userConv), "not_found_error", fmt.Sprintf("The model `%s` does not exist or you do not have access to it.", canonical.Model))
@@ -152,7 +160,8 @@ func handleMultiFormatWithRetry(c *gin.Context, server *models.Server, canonical
 
 	// P1-M2: 多格式路径无 body 路由字段，从 header 解析路由偏好 + 容忍度。
 	routing := resolveRouting(c, "")
-	maxLatencyMs, minStability := resolveTolerance(c)
+	selection.Routing = routing
+	selection.MaxLatency, selection.MinStability = resolveTolerance(c)
 
 	// P2: 会话亲和 L0 短路（多格式）。优先用显式 prompt_cache_key/thread_id，否则回退内容指纹。
 	var affinityKey string
@@ -166,7 +175,7 @@ func handleMultiFormatWithRetry(c *gin.Context, server *models.Server, canonical
 			affinityKey = userIDStr + ":" + canonical.Model
 		}
 		if entry, ok := server.Affinity.Get(affinityKey); ok {
-			if ac := server.ResolveAffinity(entry, canonical.Model, userIDStr); ac != nil {
+			if ac := server.ResolveChatAffinity(entry, selection); ac != nil {
 				affinityClient = ac
 			} else {
 				server.Affinity.MarkLease(affinityKey)
@@ -175,7 +184,9 @@ func handleMultiFormatWithRetry(c *gin.Context, server *models.Server, canonical
 	}
 
 	ctx := c.Request.Context()
-	for attempt := 0; attempt < public.MAX_CHAT_RETRY; attempt++ {
+	attempts := 0
+	for scans := 0; scans < maxChatScans && attempts < public.MAX_CHAT_RETRY; scans++ {
+		attempt := attempts
 		if ctx.Err() != nil {
 			return
 		}
@@ -183,109 +194,45 @@ func handleMultiFormatWithRetry(c *gin.Context, server *models.Server, canonical
 			break
 		}
 
-		// 0. Direct 主力池优先（M1 stability 路由，仅支持 openai 后端）：
-		//    命中则把 canonical 转成 openai 上游请求体，经 RawBody 直连固定后端。
-		//    cost 路由：PickCheapest 已并入 Direct，此处不再单独优先。
-		if configs.Config.DirectBackendsEnabled && routing != RoutingCost {
-			if b := server.PickDirect(canonical.Model, userIDStr, failedClients); b != nil {
-				failedClients["direct:"+b.ID] = true
-				// M1 只支持 openai 后端（非 openai 在 LoadDirectBackends 时已跳过）
-				openaiConv, err := format.GetConverter(public.FormatOpenAI)
-				if err == nil {
-					if upstreamBody, berr := openaiConv.BuildUpstreamRequest(canonical); berr == nil {
-						directReq := public.ExtendedChatRequest{}
-						directReq.Model = canonical.Model
-						directReq.Stream = canonical.Stream
-						directReq.RawBody = json.RawMessage(upstreamBody)
-						if handleDirectChat(c, server, b, directReq, userIDStr, userConv) {
-							return
-						}
-						time.Sleep(backoff(attempt))
-						continue
-					} else {
-						log.Printf("direct %s: build upstream request failed (attempt=%d): %v", b.ID, attempt, berr)
-					}
-				} else {
-					log.Printf("direct %s: get OpenAI converter failed: %v", b.ID, err)
-				}
-				time.Sleep(backoff(attempt))
+		client, b := server.PickLegacyChat(selection, failedClients, affinityClient)
+		affinityHit := client != nil && client == affinityClient
+		affinityClient = nil
+		if b != nil {
+			failedClients["direct:"+b.ID] = true
+			openaiConv, err := format.GetConverter(public.FormatOpenAI)
+			if err != nil {
 				continue
 			}
-		}
-
-		// 1. 选 client（排除已失败的）。attempt 0 且亲和命中 → 直接用粘住 client。
-		var client *models.Client
-		affinityHit := attempt == 0 && affinityClient != nil
-		if affinityHit {
-			client = affinityClient
-		} else {
-			switch routing {
-			case RoutingCost:
-				cc, cb := server.PickCheapest(canonical.Model, userIDStr, failedClients)
-				if cb != nil {
-					failedClients["direct:"+cb.ID] = true
-					openaiConv, err := format.GetConverter(public.FormatOpenAI)
-					if err == nil {
-						if upstreamBody, berr := openaiConv.BuildUpstreamRequest(canonical); berr == nil {
-							directReq := public.ExtendedChatRequest{}
-							directReq.Model = canonical.Model
-							directReq.Stream = canonical.Stream
-							directReq.RawBody = json.RawMessage(upstreamBody)
-							if handleDirectChat(c, server, cb, directReq, userIDStr, userConv) {
-								return
-							}
-							time.Sleep(backoff(attempt))
-							continue
-						} else {
-							log.Printf("direct %s: build upstream request failed (attempt=%d): %v", cb.ID, attempt, berr)
-						}
-					} else {
-						log.Printf("direct %s: get OpenAI converter failed: %v", cb.ID, err)
-					}
-					time.Sleep(backoff(attempt))
-					continue
-				}
-				client = cc
-			case RoutingBalanced:
-				client = server.LoadBalanceBalanced(canonical.Model, userIDStr, failedClients, maxLatencyMs, minStability)
-				if client == nil && configs.Config.DirectBackendsEnabled {
-					if b := server.PickDirect(canonical.Model, userIDStr, failedClients); b != nil {
-						failedClients["direct:"+b.ID] = true
-						openaiConv, err := format.GetConverter(public.FormatOpenAI)
-						if err == nil {
-							if upstreamBody, berr := openaiConv.BuildUpstreamRequest(canonical); berr == nil {
-								directReq := public.ExtendedChatRequest{}
-								directReq.Model = canonical.Model
-								directReq.Stream = canonical.Stream
-								directReq.RawBody = json.RawMessage(upstreamBody)
-								if handleDirectChat(c, server, b, directReq, userIDStr, userConv) {
-									return
-								}
-								time.Sleep(backoff(attempt))
-								continue
-							} else {
-								log.Printf("direct %s: build upstream request failed (attempt=%d): %v", b.ID, attempt, berr)
-							}
-						} else {
-							log.Printf("direct %s: get OpenAI converter failed: %v", b.ID, err)
-						}
-						time.Sleep(backoff(attempt))
-						continue
-					}
-				}
-			default: // stability
-				client = server.LoadBalanceWithTolerance(canonical.Model, userIDStr, failedClients, maxLatencyMs, minStability)
+			body, err := openaiConv.BuildUpstreamRequest(canonical)
+			if err != nil {
+				log.Printf("direct %s: build upstream request failed: %v", b.ID, err)
+				continue
 			}
+			req := public.ExtendedChatRequest{RawBody: body}
+			req.Model, req.Stream = canonical.Model, canonical.Stream
+			done, dispatched := dispatchDirectChat(c, server, b, req, &selection, userConv)
+			if done {
+				return
+			}
+			if dispatched {
+				time.Sleep(backoff(attempt))
+				attempts++
+			}
+			continue
 		}
 		if client == nil {
 			break
 		}
 		failedClients[client.ID] = true
-
-		node := reserveNodeAttempt(server, client, canonical.Model)
+		node, err := reserveLegacyChatNode(ctx, server, client, &selection)
+		if err != nil {
+			chatUnavailable(c, format.IsAnthropic(userConv))
+			return
+		}
 		if node == nil {
 			continue
 		}
+		attempts++
 		dispatched := false
 		handled := func() bool {
 			defer node.close()
@@ -309,7 +256,7 @@ func handleMultiFormatWithRetry(c *gin.Context, server *models.Server, canonical
 				log.Printf("attempt %d: dispatch to client %s failed: %v", attempt, client.ID, err)
 				return false
 			}
-			response, err := respConn.readFrame()
+			response, err := respConn.readFirstChatFrame(canonical.Stream && upstreamFormat == public.FormatOpenAI)
 			if err != nil {
 				log.Printf("attempt %d: read first msg failed: %v", attempt, err)
 				return false
@@ -317,18 +264,17 @@ func handleMultiFormatWithRetry(c *gin.Context, server *models.Server, canonical
 			if ctx.Err() != nil {
 				return true
 			}
-			chatStream := canonical.Stream && upstreamFormat == public.FormatOpenAI
-			switch {
-			case response.Type == public.MESSAGE, response.Type == public.MESSAGE_STREAM, chatStream && response.isChatDoneClose():
+			switch response.Type {
+			case public.MESSAGE, public.MESSAGE_STREAM:
 				client.ResetFailures()
 				rememberNodeAffinity(c, server, affinityKey, client.ID, affinityHit)
 				m := node.model
 				node.finished = handleMultiFormatResponse(c, server, node.fingerprint, client.ID, m.IPPM, m.OPPM, m.CIPPM, m.Name, response, respConn, userConv, upstreamConv, upstreamFormat, m.Engine)
 				return true
-			case response.Type == public.CLOSE:
+			case public.CLOSE:
 				node.finished = true
 				log.Printf("attempt %d: client %s closed before first token", attempt, client.ID)
-			case response.Type == public.MODEL_ERROR:
+			case public.MODEL_ERROR:
 				node.finished = true
 				msg := response.errorMessage()
 				log.Printf("attempt %d: model error from client %s: %s", attempt, client.ID, msg)
@@ -615,6 +561,11 @@ func readMultiFormatStream(c *gin.Context, server *models.Server, respConn *node
 	var acc format.StreamAccumulator
 	if conv, ok := upstreamConv.(format.AccumulatingConverter); ok {
 		acc = conv.NewStreamAccumulator()
+		if respConn.pendingUsage != nil {
+			if _, err := acc.Feed(respConn.pendingUsage); err != nil {
+				return nil, err
+			}
+		}
 	}
 	for {
 		if err := c.Request.Context().Err(); err != nil {

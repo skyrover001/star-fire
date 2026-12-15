@@ -30,6 +30,8 @@ type TokenUsage struct {
 	Fingerprint  string    `gorm:"index"`                   // 请求指纹
 	Timestamp    time.Time `gorm:"index;not null"`
 	CreatedAt    time.Time `gorm:"autoCreateTime"`
+
+	QuoteRevision string `gorm:"-" json:"-"` // optional reservation revision, persisted on ChatSettlement
 }
 
 // 声明一个模型的unitprice表，包含模型名、输入token单价、输出token单价，用户折扣率，用户id
@@ -49,7 +51,7 @@ type TokenUsageDB struct {
 // NewTokenUsageDB
 func NewTokenUsageDB(db *gorm.DB) *TokenUsageDB {
 	// AutoMigrate will create the table if it doesn't exist
-	if err := db.AutoMigrate(&TokenUsage{}); err != nil {
+	if err := db.AutoMigrate(&TokenUsage{}, &ChatSettlement{}); err != nil {
 		return nil
 	}
 	// and ModelPrice{}
@@ -113,15 +115,21 @@ func (tdb *TokenUsageDB) GetIncomeTokenUsage(clientIDs []string, startTime, endT
 // GetTotalTokensByClientIDs 按 client 聚合 total_tokens（since 为零值 = 全部历史，对齐现 perfScore 语义）。
 // 命中索引 idx_token_usages_client_timestamp。
 func (tdb *TokenUsageDB) GetTotalTokensByClientIDs(clientIDs []string, since time.Time) (map[string]int64, error) {
+	return totalTokensByClientIDs(tdb.db, clientIDs, since, time.Time{})
+}
+
+func totalTokensByClientIDs(db *gorm.DB, clientIDs []string, since, incomeUntil time.Time) (map[string]int64, error) {
 	type row struct {
 		ClientID string
 		Total    int64
 	}
 	var rows []row
-	q := tdb.db.Model(&TokenUsage{}).
+	q := db.Model(&TokenUsage{}).
 		Select("client_id, SUM(total_tokens) AS total").
 		Where("client_id IN ?", clientIDs)
-	if !since.IsZero() {
+	if !incomeUntil.IsZero() {
+		q = q.Where("timestamp BETWEEN ? AND ?", since, incomeUntil).Where("client_id <> '' AND client_id NOT LIKE 'direct:%'")
+	} else if !since.IsZero() {
 		q = q.Where("timestamp >= ?", since)
 	}
 	if err := q.Group("client_id").Scan(&rows).Error; err != nil {

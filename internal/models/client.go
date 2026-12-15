@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"math"
+	"slices"
 	configs "star-fire/config"
 	"star-fire/pkg/public"
 	"sync"
@@ -55,8 +56,10 @@ type Client struct {
 	InferenceEngine  InferenceEngine       `json:"inference_engine" gorm:"-"`
 
 	// Pool reservations start before dispatch and span all models on this connection.
+	chatRouteTurns    sync.Map // model -> *atomic.Uint64, scoped to this connection
 	stateMu           sync.RWMutex
-	ActiveConnections int32 `json:"-" gorm:"-"`
+	inventoryChanged  chan struct{} // closed on the next inventory publication, guarded by stateMu
+	ActiveConnections int32         `json:"-" gorm:"-"`
 
 	// 内存原子计数：最近失败次数（用于 smart 负载均衡失败率维度）
 	RecentFailures int32 `json:"-" gorm:"-"`
@@ -83,11 +86,51 @@ type Client struct {
 	CacheHitEMA uint64 `json:"-" gorm:"-"`
 }
 
+// A pin identifies a single quote. If even one retained route still has its
+// old generation, keep that model's whole snapshot until rotation is complete.
+func priceSafeInventory(previous, next []*public.Model) []*public.Model {
+	pinned := make(map[string]*public.Model)
+	for _, m := range previous {
+		if len(m.Routes) != 0 {
+			pinned[m.Name] = m
+		}
+	}
+	var filtered []*public.Model
+	for i, m := range next {
+		old := pinned[m.Name]
+		if old == nil || len(m.Routes) == 0 || (old.IPPM == m.IPPM && old.OPPM == m.OPPM && old.CIPPM == m.CIPPM) {
+			continue
+		}
+		generations := make(map[string]string, len(old.Routes))
+		for _, r := range old.Routes {
+			generations[r.ID] = r.Generation
+		}
+		for _, r := range m.Routes {
+			if r.Generation != "" && r.Generation != generations[r.ID] {
+				continue
+			}
+			if filtered == nil {
+				filtered = slices.Clone(next)
+			}
+			filtered[i] = old
+			break
+		}
+	}
+	if filtered != nil {
+		return filtered
+	}
+	return next
+}
+
 func (c *Client) UpdateNodeInfo(models []*public.Model, bandwidth float64, limit *int) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	if models != nil {
-		c.Models = models
+		c.Models = priceSafeInventory(c.Models, models)
+		if c.inventoryChanged != nil {
+			close(c.inventoryChanged)
+			c.inventoryChanged = nil
+		}
 	}
 	if bandwidth > 0 {
 		c.BandwidthMbps = bandwidth
@@ -113,20 +156,74 @@ func (c *Client) ModelSnapshot(name string) *public.Model {
 	return nil
 }
 
-func (c *Client) updateModelPrice(name string, ippm, oppm, cippm float64) bool {
+// Only pre-pin nodes need the legacy optimistic update. For pinned models
+// the node owns the entire quote + generation snapshot, including in the DB.
+func (c *Client) prepareModelPrice(update public.ModelPriceUpdate) *public.Model {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	for i, model := range c.Models {
-		if model.Name == name {
+		if model.Name != update.Model {
+			continue
+		}
+		if len(model.Routes) == 0 {
 			updated := *model
-			updated.IPPM, updated.OPPM, updated.CIPPM = ippm, oppm, cippm
+			updated.IPPM, updated.OPPM, updated.CIPPM = update.IPPM, update.OPPM, update.CIPPM
 			models := append([]*public.Model(nil), c.Models...)
 			models[i] = &updated
 			c.Models = models
-			return true
+		}
+		return model
+	}
+	return nil
+}
+
+func (c *Client) nextInventory() <-chan struct{} {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.inventoryChanged == nil {
+		c.inventoryChanged = make(chan struct{})
+	}
+	return c.inventoryChanged
+}
+
+func (c *Client) pushModelPrice(update public.ModelPriceUpdate, before *public.Model) error {
+	var changed <-chan struct{}
+	if len(before.Routes) != 0 {
+		changed = c.nextInventory() // subscribe before sending, even for a same-price replay
+	}
+	err := c.SendControl(public.WSMessage{Type: public.MODEL_PRICE_UPDATE, Content: update})
+	if err != nil || changed == nil {
+		return err
+	}
+
+	// Early pin-capable nodes rotate but only advertise on PING. Ask once
+	// without touching the outstanding latency probe or waiting for its tick.
+	probe := time.NewTimer(250 * time.Millisecond)
+	defer probe.Stop()
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	ctx := c.ControlContext()
+	for {
+		select {
+		case <-changed:
+			changed = c.nextInventory()
+			m := c.ModelSnapshot(update.Model)
+			if m == nil || len(m.Routes) == 0 {
+				return errors.New("model routes withdrawn during price update")
+			}
+			if m.IPPM == update.IPPM && m.OPPM == update.OPPM && m.CIPPM == update.CIPPM {
+				return nil
+			}
+		case <-probe.C:
+			if err := c.SendControl(public.WSMessage{Type: public.KEEPALIVE, Content: public.PPMessage{Type: public.PING, Timestamp: "0"}}); err != nil {
+				return err
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return errors.New("timed out waiting for model price inventory")
 		}
 	}
-	return false
 }
 
 func (c *Client) getBandwidth() float64 {

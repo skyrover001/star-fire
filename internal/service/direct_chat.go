@@ -29,6 +29,26 @@ func chatMaxDuration() time.Duration {
 	return timeout
 }
 
+func dispatchDirectChat(c *gin.Context, s *models.Server, b *models.DirectBackend, req public.ExtendedChatRequest, p *models.ChatSelection, converters ...format.Converter) (done, dispatched bool) {
+	if !s.ReserveDirect(b, req.Model) {
+		return false, false
+	}
+	defer b.DecrActive()
+	i, o, ci, ok := b.PriceFor(req.Model)
+	if !ok {
+		return false, false
+	}
+	allowed, err := p.CheckReservedPrice(c.Request.Context(), s, models.ChatPrice{IPPM: i, OPPM: o, CIPPM: ci}, true)
+	if err != nil {
+		chatUnavailable(c, len(converters) > 0 && format.IsAnthropic(converters[0]))
+		return true, false
+	}
+	if !allowed {
+		return false, false
+	}
+	return handleDirectChat(c, s, b, req, p.UserID, converters...), true
+}
+
 // handleDirectChat 通过 HTTP 直连固定后端处理 chat completions。
 // 返回值语义：
 //
@@ -41,10 +61,6 @@ func handleDirectChat(c *gin.Context, server *models.Server, b *models.DirectBac
 	if len(userConverters) > 0 {
 		userConv = userConverters[0]
 	}
-
-	// 进入即计数，defer 递减
-	b.IncrActive()
-	defer b.DecrActive()
 
 	// 请求体：优先用 RawBody（视频等多模态透传），否则序列化扩展请求
 	var reqBody []byte
@@ -247,7 +263,8 @@ func handleDirectStream(c *gin.Context, server *models.Server, b *models.DirectB
 		}
 		return true
 	}
-	sawFinish, latencyObserved := false, false
+	sawFinish, sawChoice := false, false
+	var pendingUsage []byte
 	for {
 		data, err := public.ReadChatStreamData(reader)
 		if ctx.Err() != nil {
@@ -271,7 +288,7 @@ func handleDirectStream(c *gin.Context, server *models.Server, b *models.DirectB
 				if err != nil {
 					return upstreamFailure(err)
 				}
-			} else if !explicitDone && !sawFinish {
+			} else if !sawChoice || !explicitDone && !sawFinish {
 				return upstreamFailure(io.ErrUnexpectedEOF)
 			}
 			data = []byte(public.ChatStreamDone)
@@ -281,14 +298,21 @@ func handleDirectStream(c *gin.Context, server *models.Server, b *models.DirectB
 				return upstreamFailure(err)
 			}
 			if u := chunk.EffectiveUsage(); u != nil {
-				usage = u
+				usage, pendingUsage = u, nil
+				if userConv == nil && len(chunk.Choices) == 0 {
+					// Only the last standalone usage belongs to a completed stream.
+					pendingUsage = data
+					continue
+				}
 			}
 			if len(chunk.Choices) != 0 {
-				if !latencyObserved {
+				if !sawChoice {
 					b.ObserveRequestLatency(time.Since(startedAt).Seconds()*1000, true)
-					latencyObserved = true
+					sawChoice = true
 				}
 				sawFinish = sawFinish || chunk.Choices[0].FinishReason != ""
+			} else if userConv == nil && !sawChoice {
+				continue
 			}
 			if userConv != nil {
 				events, err = acc.FeedChunk(chunk)
@@ -298,7 +322,11 @@ func handleDirectStream(c *gin.Context, server *models.Server, b *models.DirectB
 			}
 		}
 		if userConv == nil {
-			if err := writeRawChatSSE(c, data); err != nil {
+			if terminal && pendingUsage != nil {
+				if err := writeUserStreamFrames(c, nil, [][]byte{pendingUsage}, true); err != nil {
+					return true
+				}
+			} else if err := writeRawChatSSE(c, data); err != nil {
 				return true
 			}
 		} else {

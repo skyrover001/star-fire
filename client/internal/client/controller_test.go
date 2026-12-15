@@ -697,57 +697,11 @@ func TestClearProxyBackendsWithdrawsInventory(t *testing.T) {
 	}
 }
 
-func TestDesktopReplayPreservesExplicitProxyCredentials(t *testing.T) {
-	for _, tc := range []struct{ flag, env, value string }{
-		{"openai-key", "", "fixture"}, {"", "OPENAI_API_KEY", "fixture"},
-		{"openai-url", "", "https://explicit.test/v1"}, {"", "OPENAI_API_BASE", "https://explicit.test/v1"},
-	} {
-		t.Run(tc.flag+tc.env, func(t *testing.T) {
-			t.Setenv("OPENAI_API_KEY", "")
-			t.Setenv("OPENAI_API_BASE", "")
-			oldFlags, oldArgs := flag.CommandLine, os.Args
-			t.Cleanup(func() { flag.CommandLine, os.Args = oldFlags, oldArgs })
-			flag.CommandLine = flag.NewFlagSet(t.Name(), flag.ContinueOnError)
-			path := filepath.Join(t.TempDir(), "config.json")
-			fileConfig := `{}`
-			if tc.flag == "openai-url" || tc.env == "OPENAI_API_BASE" {
-				// Only the URL is explicit. The matching key comes from a legacy file.
-				fileConfig = `{"proxy_api_key":"fixture","proxy_backends":[]}`
-			}
-			if err := os.WriteFile(path, []byte(fileConfig), 0600); err != nil {
-				t.Fatal(err)
-			}
-			os.Args = []string{"starfire", "-engine", "openai", "-config", path}
-			if tc.flag != "" {
-				os.Args = append(os.Args, "-"+tc.flag, tc.value)
-			} else {
-				t.Setenv(tc.env, tc.value)
-			}
-			cfg, err := config.LoadConfig()
-			if err != nil {
-				t.Fatal(err)
-			}
-			before := cfg.ConfiguredProxyBackends()
-			if len(before) != 1 || before[0].APIKey != "fixture" || (tc.value != "fixture" && before[0].BaseURL != tc.value) {
-				t.Fatal("explicit credentials were not selected at startup")
-			}
-			engine := &fakeEngine{name: "openai"}
-			c := &Client{ctx: t.Context(), cfg: cfg, engines: []inference.Engine{engine}}
-			for _, replay := range []string{`[]`, `[{"name":"desktop","enabled":false}]`} {
-				c.handleTCPMessage([]byte(`{"type":"proxy_backends","data":` + replay + `}`))
-				after := cfg.ConfiguredProxyBackends()
-				if len(c.engines) != 1 || c.engines[0] != engine || len(after) != 1 || after[0] != before[0] {
-					t.Fatal("desktop replay replaced the explicitly configured backend")
-				}
-			}
-		})
-	}
-}
-
 func TestStandaloneProxyConfigRegistersWithoutOllama(t *testing.T) {
-	for _, name := range []string{"STARFIRE_HOST", "STARFIRE_TOKEN", "STARFIRE_ENGINE", "OLLAMA_HOST", "OPENAI_API_KEY", "OPENAI_API_BASE"} {
+	for _, name := range []string{"STARFIRE_HOST", "STARFIRE_TOKEN", "STARFIRE_ENGINE", "OLLAMA_HOST"} {
 		t.Setenv(name, "")
 	}
+	t.Setenv("OPENAI_API_KEY", "unrelated-key")
 	mux := http.NewServeMux()
 	for _, name := range []string{"a", "b"} {
 		mux.HandleFunc("GET /"+name+"/v1/models", func(w http.ResponseWriter, r *http.Request) {
@@ -782,6 +736,7 @@ func TestStandaloneProxyConfigRegistersWithoutOllama(t *testing.T) {
 	server := httptest.NewServer(mux)
 	defer server.Close()
 	path := filepath.Join(t.TempDir(), "config.json")
+	t.Setenv("OPENAI_API_BASE", server.URL+"/unexpected/v1")
 	fileConfig := fmt.Sprintf(`{
 		"host":"%[1]s", "token":"node-token", "model_mode":"proxy", "ollama_host":"%[1]s",
 		"proxy_backends":[

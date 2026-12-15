@@ -6,13 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"sync"
 
 	"log"
 	"star-fire/client/internal/config"
+	"star-fire/client/internal/inference"
 	"star-fire/pkg/public"
 	"time"
 
@@ -51,10 +51,11 @@ func (e *Engine) Format() string {
 }
 
 func (e *Engine) Initialize(ctx context.Context, conf *config.Config) error {
-	clientConfig := openai.DefaultConfig(e.apiKey)
-	if e.baseURL != "" && e.baseURL != "https://api.openai.com/v1" {
-		clientConfig.BaseURL = e.baseURL
+	if strings.TrimSpace(e.baseURL) == "" {
+		return fmt.Errorf("proxy backend requires an explicit base_url")
 	}
+	clientConfig := openai.DefaultConfig(e.apiKey)
+	clientConfig.BaseURL = e.baseURL
 	e.clientConfig = clientConfig
 	e.client = openai.NewClientWithConfig(clientConfig)
 	log.Printf("openai client created for %s", clientConfig.BaseURL)
@@ -125,24 +126,20 @@ func (e *Engine) HandleChat(ctx context.Context, fingerprint string,
 		}
 	}
 
-	model := request.Model
 	if request.Stream {
-		model = strings.ToLower(model)
 		if request.StreamOptions == nil {
 			request.StreamOptions = &openai.StreamOptions{}
 		}
 		request.StreamOptions.IncludeUsage = true
 	}
 
-	if strings.Contains(model, "kimi") || strings.Contains(model, "moonshot") {
-		if request.ReasoningEffort == "none" {
-			request.ReasoningEffort = ""
-		}
-		if request.Stream {
-			return e.handleChatRaw(ctx, fingerprint, request, responseConn, true)
-		}
-	} else if len(request.RawBody) > 0 || len(request.ExtraFields()) > 0 {
-		return e.handleChatRaw(ctx, fingerprint, request, responseConn, false)
+	model := strings.ToLower(request.Model)
+	kimi := strings.Contains(model, "kimi") || strings.Contains(model, "moonshot")
+	if kimi && request.ReasoningEffort == "none" {
+		request.ReasoningEffort = ""
+	}
+	if (kimi && request.Stream) || len(request.RawBody) > 0 || len(request.ExtraFields()) > 0 {
+		return e.handleChatRaw(ctx, fingerprint, request, responseConn, kimi)
 	}
 	if request.Stream {
 		if strings.Contains(model, "qwen") {
@@ -156,26 +153,15 @@ func (e *Engine) HandleChat(ctx context.Context, fingerprint string,
 		return e.handleSDKChatStream(ctx, fingerprint, request.ChatCompletionRequest, responseConn)
 	}
 
-	resp, err := e.client.CreateChatCompletion(ctx, request.ChatCompletionRequest)
-	if err != nil {
-		return responseConn.WriteJSON(public.WSMessage{
-			Type: public.MODEL_ERROR, Content: fmt.Sprintf("create chat error: %v", err), FingerPrint: fingerprint,
-		})
-	}
-	if err := responseConn.WriteJSON(public.WSMessage{
-		Type: public.MESSAGE, Content: resp, FingerPrint: fingerprint,
-	}); err != nil {
-		return err
-	}
-	return responseConn.WriteJSON(public.WSMessage{Type: public.CLOSE, FingerPrint: fingerprint})
+	return e.handleSDKChat(ctx, fingerprint, request.ChatCompletionRequest, responseConn)
 }
 
-// rawChatBody 保留视频 part 和供应商的 stream_options，只覆盖节点需要的 include_usage。
+// rawChatBody 保留原始字段，仅移除 Kimi 不支持的 reasoning_effort=none，并为流式请求开启 include_usage。
 func rawChatBody(request *public.ExtendedChatRequest, kimi bool) ([]byte, error) {
 	if len(request.RawBody) == 0 {
 		return request.BuildRequestBody()
 	}
-	if !request.Stream {
+	if !request.Stream && !kimi {
 		return request.RawBody, nil
 	}
 	var fields map[string]json.RawMessage
@@ -185,23 +171,27 @@ func rawChatBody(request *public.ExtendedChatRequest, kimi bool) ([]byte, error)
 	if fields == nil {
 		return nil, errors.New("expected a chat request object")
 	}
-	var options map[string]json.RawMessage
-	if raw := fields["stream_options"]; raw != nil {
-		if err := json.Unmarshal(raw, &options); err != nil {
-			return nil, fmt.Errorf("invalid stream_options: %w", err)
-		}
-	}
-	if options == nil {
-		options = make(map[string]json.RawMessage)
-	}
-	options["include_usage"] = json.RawMessage("true")
-	rawOptions, err := json.Marshal(options)
-	if err != nil {
-		return nil, err
-	}
-	fields["stream_options"] = rawOptions
 	if kimi && string(fields["reasoning_effort"]) == `"none"` {
 		delete(fields, "reasoning_effort")
+	} else if !request.Stream {
+		return request.RawBody, nil
+	}
+	if request.Stream {
+		var options map[string]json.RawMessage
+		if raw := fields["stream_options"]; raw != nil {
+			if err := json.Unmarshal(raw, &options); err != nil {
+				return nil, fmt.Errorf("invalid stream_options: %w", err)
+			}
+		}
+		if options == nil {
+			options = make(map[string]json.RawMessage)
+		}
+		options["include_usage"] = json.RawMessage("true")
+		rawOptions, err := json.Marshal(options)
+		if err != nil {
+			return nil, err
+		}
+		fields["stream_options"] = rawOptions
 	}
 	return json.Marshal(fields)
 }
@@ -210,18 +200,14 @@ func (e *Engine) handleChatRaw(ctx context.Context, fingerprint string,
 	request *public.ExtendedChatRequest, responseConn *websocket.Conn, kimi bool) error {
 	reqBody, err := rawChatBody(request, kimi)
 	if err != nil {
-		return reportChatError(responseConn, fingerprint, fmt.Errorf("marshal request error: %w", err))
+		return inference.Failure(ctx, responseConn, fingerprint, public.OriginNode, "invalid_request", "invalid chat request", err)
 	}
 
-	baseURL := e.baseURL
-	if baseURL == "" {
-		baseURL = "https://api.openai.com/v1"
-	}
-	url := strings.TrimSuffix(baseURL, "/") + "/chat/completions"
+	url := strings.TrimSuffix(e.baseURL, "/") + "/chat/completions"
 
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(reqBody))
 	if err != nil {
-		return reportChatError(responseConn, fingerprint, fmt.Errorf("create http request error: %w", err))
+		return inference.Failure(ctx, responseConn, fingerprint, public.OriginNode, "invalid_endpoint", "invalid upstream endpoint", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+e.apiKey)
@@ -234,59 +220,33 @@ func (e *Engine) handleChatRaw(ctx context.Context, fingerprint string,
 		log.Printf("[TRACE] client send to backend (raw) [%s] baseURL=%s body=%s", fingerprint, e.baseURL, string(reqBody))
 	}
 
-	resp, err := http.DefaultClient.Do(httpReq)
+	resp, err := inference.HTTPClient.Do(httpReq)
 	if err != nil {
-		return reportChatError(responseConn, fingerprint, fmt.Errorf("create chat completion error: %w", err))
+		return inference.Failure(ctx, responseConn, fingerprint, public.OriginTransport, "connection_error", "upstream request failed", err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return reportChatError(responseConn, fingerprint, fmt.Errorf("API error: status=%d, body=%s", resp.StatusCode, body))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return inference.ReportHTTPError(ctx, responseConn, fingerprint, resp)
 	}
 
 	// 非流式：整体读取后原样转发
 	if !request.Stream {
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return fmt.Errorf("read response error: %w", err)
-		}
-		var content map[string]interface{}
-		if err := json.Unmarshal(body, &content); err != nil {
-			return fmt.Errorf("unmarshal response error: %w", err)
-		}
-		if err := responseConn.WriteJSON(public.WSMessage{
-			Type:        public.MESSAGE,
-			Content:     content,
-			FingerPrint: fingerprint,
-		}); err != nil {
-			return err
-		}
-		return responseConn.WriteJSON(public.WSMessage{
-			Type:        public.CLOSE,
-			Content:     nil,
-			FingerPrint: fingerprint,
-		})
+		return inference.ForwardJSON(ctx, responseConn, fingerprint, resp)
 	}
 
-	return forwardChatStream(resp.Body, responseConn, fingerprint, kimi)
+	return forwardChatStream(ctx, resp, responseConn, fingerprint, kimi)
 }
 
 func (e *Engine) HandleEmbedding(ctx context.Context, fingerprint string,
 	request *openai.EmbeddingRequest, responseConn *websocket.Conn) error {
-	log.Printf("handle embedding request [%s]: model=%s, input=%v, API BASE URL=%s",
-		fingerprint, request.Model, request.Input, e.baseURL)
+	log.Printf("handle embedding request [%s]: model=%s", fingerprint, request.Model)
 
-	resp, err := e.client.CreateEmbeddings(ctx, *request)
-	if err != nil {
-		errMsg := fmt.Sprintf("create embedding error: %v", err)
-		log.Printf("[%s] %s", fingerprint, errMsg)
-		err = responseConn.WriteJSON(public.WSMessage{
-			Type:        public.MODEL_ERROR,
-			Content:     errMsg,
-			FingerPrint: fingerprint,
-		})
-		return err
+	client, capture := e.captureSDK(false)
+	resp, err := client.CreateEmbeddings(ctx, *request)
+	err = capture.checkJSON(err)
+	if capture.info != nil || err != nil {
+		return capture.failure(ctx, responseConn, fingerprint, err)
 	}
 
 	log.Printf("[%s] receive embedding response", fingerprint)

@@ -10,6 +10,30 @@ import (
 	"testing"
 )
 
+func TestProxyBackendPublicAlias(t *testing.T) {
+	var backend ProxyBackend
+	if err := json.Unmarshal([]byte(`{"name":"desk-a","route_id":"public-a","base_url":"https://private.example/v1","api_key":"fixture-secret"}`), &backend); err != nil {
+		t.Fatal(err)
+	}
+	if backend.PublicRouteID() != "public-a" {
+		t.Fatal("explicit route alias lost")
+	}
+	for _, unsafe := range []string{backend.APIKey, "prefix-" + backend.APIKey, "sk-looks-like-a-key", backend.BaseURL, "private.example", "bad\nalias"} {
+		backend.RouteID = unsafe
+		if backend.PublicRouteID() != "" {
+			t.Error("unsafe alias was advertised")
+		}
+	}
+	backend.RouteID = ""
+	if backend.PublicRouteID() != "desk-a" {
+		t.Fatal("explicit backend name lost")
+	}
+	legacy := (&Config{OpenAIKey: "fixture-secret", OpenAIBaseURL: "https://legacy.test/v1"}).ConfiguredProxyBackends()
+	if len(legacy) != 1 || legacy[0].PublicRouteID() != "" {
+		t.Fatal("legacy credential acquired an invented alias")
+	}
+}
+
 func writeTestConfig(t *testing.T, content string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "starfire_config.json")
@@ -186,6 +210,33 @@ func TestValidateConfigAcceptsProxyBackendKey(t *testing.T) {
 
 	if err := ValidateConfig(cfg); err != nil {
 		t.Fatalf("proxy backend key should satisfy OpenAI requirement: %v", err)
+	}
+}
+
+func TestProxyModeRequiresBackendFromFile(t *testing.T) {
+	for _, tc := range []struct{ name, fields, envKey, envBase string }{
+		{"environment key only", ``, "unrelated", ""},
+		{"empty list", `,"proxy_backends":[]`, "unrelated", "https://env.test"},
+		{"legacy key only", `,"proxy_api_key":"fixture"`, "", ""},
+		{"missing address", `,"proxy_api_key":"fixture"`, "", "https://env.test"},
+		{"missing key", `,"proxy_base_url":"https://file.test"`, "unrelated", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OPENAI_API_KEY", tc.envKey)
+			t.Setenv("OPENAI_API_BASE", tc.envBase)
+			oldFlags, oldArgs := flag.CommandLine, os.Args
+			t.Cleanup(func() { flag.CommandLine, os.Args = oldFlags, oldArgs })
+			flag.CommandLine = flag.NewFlagSet(t.Name(), flag.ContinueOnError)
+			path := writeTestConfig(t, `{"host":"https://server.test","token":"fixture"`+tc.fields+`}`)
+			os.Args = []string{"starfire", "-engine", "openai", "-config", path}
+			cfg, err := LoadConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(cfg.ConfiguredProxyBackends()) != 0 || ValidateConfig(cfg) == nil {
+				t.Fatal("proxy mode accepted a backend without an explicit address and key in the file")
+			}
+		})
 	}
 }
 

@@ -14,6 +14,7 @@ func newTestAffinity(ttl, lease time.Duration, maxEntries int) *memoryAffinitySt
 		lease:       lease,
 		maxPerShard: maxEntries / affinityShards,
 		done:        make(chan struct{}),
+		now:         time.Now,
 	}
 	if s.maxPerShard < 1 {
 		s.maxPerShard = 1
@@ -30,6 +31,8 @@ func newTestAffinity(ttl, lease time.Duration, maxEntries int) *memoryAffinitySt
 func TestAffinityTouchGet(t *testing.T) {
 	s := newTestAffinity(50*time.Millisecond, time.Second, 1000)
 	defer s.Close()
+	now := time.Now()
+	s.now = func() time.Time { return now }
 
 	s.Touch("k1", "c1", false)
 	e, ok := s.Get("k1")
@@ -37,16 +40,47 @@ func TestAffinityTouchGet(t *testing.T) {
 		t.Fatalf("expected hit c1, got %+v ok=%v", e, ok)
 	}
 	// 滑动续期：touch 后 TTL 重置
-	time.Sleep(30 * time.Millisecond)
+	now = now.Add(30 * time.Millisecond)
 	s.Touch("k1", "c1", false)
-	time.Sleep(30 * time.Millisecond)
+	now = now.Add(30 * time.Millisecond)
 	if _, ok := s.Get("k1"); !ok {
 		t.Fatalf("expected sliding renewal to keep entry alive")
 	}
 	// 过期
-	time.Sleep(40 * time.Millisecond)
+	now = now.Add(40 * time.Millisecond)
 	if _, ok := s.Get("k1"); ok {
 		t.Fatalf("expected miss after TTL expiry")
+	}
+}
+
+func TestFailoverAffinityFirstFailure(t *testing.T) {
+	s := newTestAffinity(time.Hour, time.Minute, 1000)
+	defer s.Close()
+	start := time.Now()
+	now := start
+	s.now = func() time.Time { return now }
+	s.ConfirmChatRoute("session", "A", "a", "v1")
+	if entry, ok := s.Peek("session"); !ok || entry.RouteID != "a" || entry.Generation != "v1" {
+		t.Fatal("route not saved with the winner")
+	}
+	s.MarkLeaseAt("session", "A", start)
+	now = now.Add(45 * time.Second)
+	s.MarkLeaseAt("session", "A", now)
+	if s.ConfirmChatWinner("session", "B") {
+		t.Fatal("fallback reported a cache affinity hit")
+	}
+	if e, _ := s.Get("session"); e.ClientID != "A" || e.LeaseUntil != start.Add(time.Minute).UnixNano() {
+		t.Fatalf("first lease lost: %+v", e)
+	}
+	if !s.ConfirmChatWinner("session", "A") || !s.LeaseExpired("session") {
+		t.Fatal("recovered target did not clear its lease")
+	}
+	s.MarkLeaseAt("session", "A", now)
+	now = now.Add(time.Minute)
+	s.ConfirmChatWinner("session", "B")
+	s.MarkLeaseAt("session", "A", now)
+	if e, _ := s.Get("session"); e.ClientID != "B" || e.LeaseUntil != 0 {
+		t.Fatalf("stale failure leased the new winner: %+v", e)
 	}
 }
 

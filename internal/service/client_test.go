@@ -38,7 +38,7 @@ func TestNodeAttemptFailureReleasesPool(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			server := &models.Server{}
 			client, peer := connectAttemptTestNode(t, server)
-			node := reserveNodeAttempt(server, client, "chat")
+			node := reserveNodeAttempt(server, client, models.ChatSelection{Model: "chat"})
 			if node == nil {
 				t.Fatal("missing initial slot")
 			}
@@ -88,7 +88,7 @@ func TestNodeAttemptFailureReleasesPool(t *testing.T) {
 func TestNodeAttemptReplacementKeepsNewSlot(t *testing.T) {
 	server := &models.Server{}
 	old, peer := connectAttemptTestNode(t, server)
-	node := reserveNodeAttempt(server, old, "chat")
+	node := reserveNodeAttempt(server, old, models.ChatSelection{Model: "chat"})
 	if node == nil {
 		t.Fatal("missing initial slot")
 	}
@@ -111,7 +111,7 @@ func TestNodeAttemptReplacementKeepsNewSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	replacement, _ := connectAttemptTestNode(t, server)
-	replacementAttempt := reserveNodeAttempt(server, replacement, "chat")
+	replacementAttempt := reserveNodeAttempt(server, replacement, models.ChatSelection{Model: "chat"})
 	if replacementAttempt == nil {
 		t.Fatal("could not reserve replacement")
 	}
@@ -164,7 +164,7 @@ func TestNodeResponseDisconnectTrace(t *testing.T) {
 			gateway, peer := streamSocketPair(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			attempt := reserveNodeAttempt(server, client, "chat")
+			attempt := reserveNodeAttempt(server, client, models.ChatSelection{Model: "chat"})
 			go func() {
 				var dispatch public.WSMessage
 				if err := control.ReadJSON(&dispatch); err == nil {

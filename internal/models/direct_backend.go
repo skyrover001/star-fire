@@ -31,6 +31,7 @@ type DirectBackend struct {
 	// 运行态（内存，非 DB）
 	Models         []*public.Model `json:"models" gorm:"-"`
 	ActiveConns    int32           `json:"-" gorm:"-"` // atomic
+	activePool     *int32          // shared by every registry revision of this backend ID
 	RecentFailures int32           `json:"-" gorm:"-"` // atomic
 	CooldownUntil  int64           `json:"-" gorm:"-"` // atomic, unix ns
 	LatencyEMA     uint64          `json:"-" gorm:"-"` // atomic float64bits（健康检查 RTT ms）
@@ -181,15 +182,35 @@ func (b *DirectBackend) AfterFind(tx *gorm.DB) error {
 // ---- 原子方法（与 Client 同名同语义，独立实现） ----
 
 func (b *DirectBackend) IncrActive() {
-	atomic.AddInt32(&b.ActiveConns, 1)
+	atomic.AddInt32(b.activeCounter(), 1)
 }
 
 func (b *DirectBackend) DecrActive() {
-	atomic.AddInt32(&b.ActiveConns, -1)
+	atomic.AddInt32(b.activeCounter(), -1)
 }
 
 func (b *DirectBackend) GetActive() int32 {
-	return atomic.LoadInt32(&b.ActiveConns)
+	return atomic.LoadInt32(b.activeCounter())
+}
+
+func (b *DirectBackend) activeCounter() *int32 {
+	if b.activePool != nil {
+		return b.activePool
+	}
+	return &b.ActiveConns
+}
+
+func (b *DirectBackend) tryReserve() bool {
+	limit := max(1, b.MaxConns)
+	for {
+		n := b.GetActive()
+		if int(n) >= limit {
+			return false
+		}
+		if atomic.CompareAndSwapInt32(b.activeCounter(), n, n+1) {
+			return true
+		}
+	}
 }
 
 func (b *DirectBackend) IncrFailures() {

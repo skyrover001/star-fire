@@ -66,6 +66,7 @@ type ChatStreamAccumulator struct {
 	tools        map[int]*chatToolState
 	finishReason string
 	usage        *public.CanonicalUsage
+	sawChoice    bool
 	done         bool
 }
 
@@ -112,6 +113,8 @@ func (a *ChatStreamAccumulator) FeedChunk(chunk *public.ChatStreamChunk) ([]*pub
 	if a.done {
 		return nil, errors.New("openai: data after stream termination")
 	}
+	// An empty answer can have a choice without producing any text delta.
+	a.sawChoice = a.sawChoice || len(chunk.Choices) != 0
 	a.recordEnd(chunk)
 	events, calls := chatDeltas(chunk)
 	if len(calls) != 0 && a.tools == nil {
@@ -182,6 +185,9 @@ func (a *ChatStreamAccumulator) Flush() (*public.CanonicalStreamEvent, error) { 
 func (a *ChatStreamAccumulator) finish(explicitDone bool) (*public.CanonicalStreamEvent, error) {
 	if a.done {
 		return nil, nil
+	}
+	if !a.sawChoice {
+		return nil, errors.New("openai: stream ended without a choice")
 	}
 	for index, s := range a.tools {
 		if s.id == "" {

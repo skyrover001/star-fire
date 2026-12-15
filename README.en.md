@@ -119,7 +119,7 @@ The client reads `starfire_config.json` from the current directory by default, o
 
 On Linux, run the standalone Go node with `./starfire -config ./config.json -port 0`. Port 0 disables the desktop connection. Proxy mode uses only enabled proxy backends by default. Set `"openai_only": false` to include Ollama. Use model IDs returned by the proxy's `/v1/models` endpoint in `registered_models`.
 
-`-openai-key`, `-openai-url`, `OPENAI_API_KEY`, or `OPENAI_API_BASE` selects a single backend. To use `proxy_backends` from the file, omit those flags and unset both environment variables for the node process.
+The node uses only enabled proxy backends from the configuration file. Set both `base_url` and `api_key` for each entry in `proxy_backends`. The node ignores `OPENAI_API_KEY` and `OPENAI_API_BASE` and never defaults to the official OpenAI endpoint. Move any settings from the removed `-openai-key` and `-openai-url` flags into the file.
 
 Price priority (highest to lowest): command-line flags > environment variables > config file. Models not listed in `model_prices` use the top-level `ippm/oppm` or the default price.
 

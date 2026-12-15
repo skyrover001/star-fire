@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"slices"
 	"star-fire/client/internal/config"
+	"star-fire/client/internal/inference"
 	"star-fire/pkg/public"
 	"strings"
 	"sync"
@@ -55,7 +56,8 @@ func (e *Engine) Format() string {
 
 func (e *Engine) Initialize(ctx context.Context, conf *config.Config) error {
 	httpClient := &http.Client{
-		Timeout: 3600 * time.Second,
+		Timeout:       3600 * time.Second,
+		CheckRedirect: inference.StopRedirect,
 	}
 
 	ollamaURL, err := url.Parse(e.ollamaURL)
@@ -320,6 +322,7 @@ func (e *Engine) HandleChat(ctx context.Context, fingerprint string,
 	}
 
 	var thinkingStarted bool
+	var writeErr error
 	respFunc := func(resp api.ChatResponse) error {
 		if request.Stream {
 			openAIStreamResp := convertToOpenAIStreamResponse(&resp, fingerprint, &thinkingStarted)
@@ -329,6 +332,7 @@ func (e *Engine) HandleChat(ctx context.Context, fingerprint string,
 				FingerPrint: fingerprint,
 			})
 			if err != nil {
+				writeErr = err
 				log.Printf("send message with websocket error: %v", err)
 				return err
 			}
@@ -340,28 +344,27 @@ func (e *Engine) HandleChat(ctx context.Context, fingerprint string,
 				FingerPrint: fingerprint,
 			})
 			if err != nil {
+				writeErr = err
 				log.Printf("send message with websocket error: %v", err)
 				return err
 			}
-			return responseConn.WriteJSON(public.WSMessage{
+			writeErr = responseConn.WriteJSON(public.WSMessage{
 				Type:        public.CLOSE,
 				Content:     nil,
 				FingerPrint: fingerprint,
 			})
+			return writeErr
 		}
 
 		return nil
 	}
 
 	err := e.client.Chat(ctx, ollamaReq, respFunc)
+	if writeErr != nil {
+		return writeErr
+	}
 	if err != nil {
-		log.Printf("Ollama chat error: %v", err)
-		err = responseConn.WriteJSON(public.WSMessage{
-			Type:        public.MODEL_ERROR,
-			Content:     err.Error(),
-			FingerPrint: fingerprint,
-		})
-		return err
+		return inference.Failure(ctx, responseConn, fingerprint, public.OriginNode, "local_inference_error", "Ollama chat failed", err)
 	}
 
 	return nil
@@ -609,7 +612,7 @@ func convertToOpenAIResponse(resp *api.ChatResponse, fingerprint string) openai.
 
 func (e *Engine) HandleEmbedding(ctx context.Context, fingerprint string,
 	request *openai.EmbeddingRequest, responseConn *websocket.Conn) error {
-	log.Printf("handle embedding request [%s]: model=%s, input=%v", fingerprint, request.Model, request.Input)
+	log.Printf("handle embedding request [%s]: model=%s", fingerprint, request.Model)
 
 	// 使用Ollama的embedding API
 	var inputTexts []string
@@ -627,13 +630,7 @@ func (e *Engine) HandleEmbedding(ctx context.Context, fingerprint string,
 			}
 		}
 	default:
-		errMsg := "unsupported input type for embedding"
-		log.Printf("[%s] %s", fingerprint, errMsg)
-		return responseConn.WriteJSON(public.WSMessage{
-			Type:        public.MODEL_ERROR,
-			Content:     errMsg,
-			FingerPrint: fingerprint,
-		})
+		return inference.Failure(ctx, responseConn, fingerprint, public.OriginNode, "invalid_request", "unsupported input type for embedding", nil)
 	}
 
 	// 为每个输入文本生成embedding
@@ -647,13 +644,10 @@ func (e *Engine) HandleEmbedding(ctx context.Context, fingerprint string,
 
 		embedResp, err := e.client.Embed(ctx, embedReq)
 		if err != nil {
-			errMsg := fmt.Sprintf("create embedding error: %v", err)
-			log.Printf("[%s] %s", fingerprint, errMsg)
-			return responseConn.WriteJSON(public.WSMessage{
-				Type:        public.MODEL_ERROR,
-				Content:     errMsg,
-				FingerPrint: fingerprint,
-			})
+			return inference.Failure(ctx, responseConn, fingerprint, public.OriginNode, "local_inference_error", "Ollama embedding failed", err)
+		}
+		if len(embedResp.Embeddings) == 0 {
+			return inference.Failure(ctx, responseConn, fingerprint, public.OriginNode, "local_inference_error", "empty Ollama embedding response", nil)
 		}
 
 		embedding := openai.Embedding{

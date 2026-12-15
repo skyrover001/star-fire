@@ -126,7 +126,11 @@ func HandleChatRequest(c *gin.Context, server *models.Server) {
 	// }
 
 	// Balance pre-check: reject if balance insufficient (OpenAI-compatible error)
-	balance, _, _ := server.UserDB.GetBalance(userIDStr)
+	balance, _, balanceErr := server.UserDB.GetBalance(userIDStr)
+	if balanceErr != nil {
+		writeAPIError(c, http.StatusServiceUnavailable, false, "server_error", "Account balance is temporarily unavailable.")
+		return
+	}
 	if balance <= 0 {
 		c.JSON(http.StatusPaymentRequired, gin.H{
 			"error": gin.H{
@@ -174,13 +178,10 @@ func HandleChatRequest(c *gin.Context, server *models.Server) {
 		}
 	}
 
-	if request.Stream {
-		c.Writer.Header().Set("Content-Type", "text/event-stream")
-		c.Writer.Header().Set("Cache-Control", "no-cache")
-		c.Writer.Header().Set("Connection", "keep-alive")
+	selection, handled := routeChat(c, server, extendedRequest.Model, userIDStr, chatPlan{raw: rawBody, native: &extendedRequest, userFormat: public.FormatOpenAI})
+	if !handled {
+		handleChatWithRetry(c, server, extendedRequest, selection)
 	}
-
-	handleChatWithRetry(c, server, extendedRequest, userIDStr)
 }
 
 // normalizeChatToolIDs 修复 /chat/completions 历史中缺失的工具调用 ID。
@@ -286,7 +287,8 @@ func normalizeChatToolIDs(raw []byte) []byte {
 // 每次重试重新 LoadBalance（排除已失败的 client）、重新生成 fingerprint、
 // 重新建立响应通道。一旦读到第一条消息（MESSAGE/MESSAGE_STREAM），
 // 即进入正常处理流程，不再重试（此时用户可能已收到内容）。
-func handleChatWithRetry(c *gin.Context, server *models.Server, extendedRequest public.ExtendedChatRequest, userIDStr string) {
+func handleChatWithRetry(c *gin.Context, server *models.Server, extendedRequest public.ExtendedChatRequest, selection models.ChatSelection) {
+	userIDStr := selection.UserID
 	request := extendedRequest.ChatCompletionRequest
 	failedClients := map[string]bool{}
 	start := time.Now()
@@ -294,8 +296,8 @@ func handleChatWithRetry(c *gin.Context, server *models.Server, extendedRequest 
 
 	// P1-M2: 解析路由偏好 + 容忍度。
 	routing := resolveRouting(c, extendedRequest.Routing)
-	maxLatencyMs := extendedRequest.MaxLatencyMs
-	minStability := extendedRequest.MinStability
+	selection.Routing = routing
+	selection.MaxLatency, selection.MinStability = extendedRequest.MaxLatencyMs, extendedRequest.MinStability
 
 	// P2: 会话亲和 L0 短路——命中且目标可用则跳过 LoadBalance 直接用粘住 client。
 	var affinityKey string
@@ -306,7 +308,7 @@ func handleChatWithRetry(c *gin.Context, server *models.Server, extendedRequest 
 			affinityKey = userIDStr + ":" + request.Model
 		}
 		if entry, ok := server.Affinity.Get(affinityKey); ok {
-			if ac := server.ResolveAffinity(entry, request.Model, userIDStr); ac != nil {
+			if ac := server.ResolveChatAffinity(entry, selection); ac != nil {
 				affinityClient = ac
 			} else {
 				server.Affinity.MarkLease(affinityKey)
@@ -316,74 +318,44 @@ func handleChatWithRetry(c *gin.Context, server *models.Server, extendedRequest 
 
 	ctx := c.Request.Context()
 	attempts := 0
-	for attempt := 0; attempt < public.MAX_CHAT_RETRY; attempt++ {
+	for scans := 0; scans < maxChatScans && attempts < public.MAX_CHAT_RETRY; scans++ {
 		if ctx.Err() != nil {
 			return
 		}
-		attempts++
+		attempt := attempts
 		// 全局超时检查，避免极端情况下重试耗时过长
 		if time.Since(start) > public.CHAT_RETRY_TOTAL_TIMEOUT*time.Second || (!streamDeadline.IsZero() && time.Until(streamDeadline) <= 0) {
 			break
 		}
 
-		// 0. Direct 主力池优先（M1 stability 路由）：命中则直连固定后端，失败回退 crowdsource。
-		//    cost 路由：PickCheapest 已把 Direct 并入最低价层，此处不再单独优先。
-		if configs.Config.DirectBackendsEnabled && routing != RoutingCost {
-			if b := server.PickDirect(request.Model, userIDStr, failedClients); b != nil {
-				failedClients["direct:"+b.ID] = true
-				if handleDirectChat(c, server, b, extendedRequest, userIDStr) {
-					return
-				}
+		client, b := server.PickLegacyChat(selection, failedClients, affinityClient)
+		affinityHit := client != nil && client == affinityClient
+		affinityClient = nil
+		if b != nil {
+			failedClients["direct:"+b.ID] = true
+			done, dispatched := dispatchDirectChat(c, server, b, extendedRequest, &selection)
+			if done {
+				return
+			}
+			if dispatched {
 				time.Sleep(backoff(attempt))
-				continue
+				attempts++
 			}
-		}
-
-		// 1. 选 client（排除已失败的）。attempt 0 且亲和命中 → 直接用粘住 client。
-		var client *models.Client
-		affinityHit := attempt == 0 && affinityClient != nil
-		if affinityHit {
-			client = affinityClient
-		} else {
-			switch routing {
-			case RoutingCost:
-				// cost：合并两池按单价选最低价层；层内众包走 pickSmart、Direct 按负载率。
-				cc, cb := server.PickCheapest(request.Model, userIDStr, failedClients)
-				if cb != nil {
-					failedClients["direct:"+cb.ID] = true
-					if handleDirectChat(c, server, cb, extendedRequest, userIDStr) {
-						return
-					}
-					time.Sleep(backoff(attempt))
-					continue
-				}
-				client = cc
-			case RoutingBalanced:
-				// balanced：perfScore 下限过滤 + 容忍度；无候选溢出 Direct。
-				client = server.LoadBalanceBalanced(request.Model, userIDStr, failedClients, maxLatencyMs, minStability)
-				if client == nil && configs.Config.DirectBackendsEnabled {
-					if b := server.PickDirect(request.Model, userIDStr, failedClients); b != nil {
-						failedClients["direct:"+b.ID] = true
-						if handleDirectChat(c, server, b, extendedRequest, userIDStr) {
-							return
-						}
-						time.Sleep(backoff(attempt))
-						continue
-					}
-				}
-			default: // stability
-				client = server.LoadBalanceWithTolerance(request.Model, userIDStr, failedClients, maxLatencyMs, minStability)
-			}
+			continue
 		}
 		if client == nil {
 			break
 		}
 		failedClients[client.ID] = true
-
-		node := reserveNodeAttempt(server, client, request.Model)
+		node, err := reserveLegacyChatNode(ctx, server, client, &selection)
+		if err != nil {
+			chatUnavailable(c, false)
+			return
+		}
 		if node == nil {
 			continue
 		}
+		attempts++
 		handled := func() bool {
 			defer node.close()
 			respConn, err := node.open(ctx, public.WSMessage{Type: public.MESSAGE, Content: extendedRequest}, streamDeadline)
@@ -391,7 +363,8 @@ func handleChatWithRetry(c *gin.Context, server *models.Server, extendedRequest 
 				log.Printf("attempt %d: dispatch to client %s failed: %v", attempt, client.ID, err)
 				return false
 			}
-			response, err := respConn.readFrame()
+			chatStream := request.Stream && (node.model.UpstreamFormat == "" || node.model.UpstreamFormat == public.FormatOpenAI)
+			response, err := respConn.readFirstChatFrame(chatStream)
 			if err != nil {
 				return false
 			}
@@ -581,13 +554,53 @@ func handleChatResponseWithFirst(c *gin.Context, node *nodeAttempt, response nod
 		return true
 	}
 
+	var usage *openai.Usage
+	var pending json.RawMessage
+	if conn.pendingUsage != nil {
+		first, err := public.DecodeChatStreamChunk(conn.pendingUsage)
+		if err != nil {
+			return false
+		}
+		usage, pending = first.Usage, conn.pendingUsage
+	}
+	sawFinish := false
+	complete := func() bool {
+		var frames [][]byte
+		if pending != nil {
+			data, err := json.Marshal(pending)
+			if err != nil {
+				return false
+			}
+			frames = append(frames, data)
+		}
+		if err := writeUserStreamFrames(c, nil, frames, true); err != nil {
+			return false
+		}
+		if usage != nil && usage.TotalTokens > 0 {
+			recordNodeChatUsage(c, node, *usage)
+		}
+		return true
+	}
+	upstreamFailure := func(finished bool) bool {
+		if c.Writer.Written() && c.Request.Context().Err() == nil {
+			finishChatStream(c)
+		}
+		return finished
+	}
 	for c.Request.Context().Err() == nil {
 		switch response.Type {
 		case public.MESSAGE_STREAM:
-			var chunk openai.ChatCompletionStreamResponse
-			if err := decodeNodeChat(response.Content, &chunk); err != nil {
+			chunk, err := public.DecodeChatStreamChunk(response.Content)
+			if err != nil {
 				log.Printf("invalid streaming chat response from %s: %v", node.client.ID, err)
-				return false
+				return upstreamFailure(false)
+			}
+			if u := chunk.EffectiveUsage(); u != nil {
+				usage, pending = u, nil
+				if len(chunk.Choices) == 0 {
+					pending = response.Content
+					break
+				}
 			}
 			// Keep even a pretty-printed node payload on a single SSE data line.
 			data, err := json.Marshal(response.Content)
@@ -603,26 +616,29 @@ func handleChatResponseWithFirst(c *gin.Context, node *nodeAttempt, response nod
 				log.Printf("ts_ms=%d side=gateway fp=%s event=user_sse_flush_error err=%q", time.Now().UnixMilli(), conn.fingerprint, err)
 				return false
 			}
-			if chunk.Usage != nil && (chunk.Usage.TotalTokens > 0 ||
-				(len(chunk.Choices) > 0 && chunk.Choices[0].FinishReason != "")) {
-				recordNodeChatUsage(c, node, *chunk.Usage)
-				finishChatStream(c)
-				return true
+			if len(chunk.Choices) > 0 && chunk.Choices[0].FinishReason != "" {
+				sawFinish = true
+				// Legacy Ollama ends with a combined finish and usage frame, without CLOSE.
+				if node.model != nil && node.model.Engine == "ollama" && chunk.Usage != nil {
+					return complete()
+				}
 			}
 		case public.CLOSE:
-			finishChatStream(c)
-			return true
+			if response.isChatDoneClose() || sawFinish && (len(response.Content) == 0 || string(response.Content) == "null") {
+				return complete()
+			}
+			return upstreamFailure(true)
 		case public.MODEL_ERROR:
 			log.Printf("node %s chat stream error: %s", node.client.ID, response.errorMessage())
-			return true
+			return upstreamFailure(true)
 		default:
 			log.Printf("unexpected chat stream message %q", response.Type)
-			return false
+			return upstreamFailure(false)
 		}
 		var err error
 		response, err = conn.readFrame()
 		if err != nil {
-			return false
+			return upstreamFailure(false)
 		}
 	}
 	return false
@@ -720,12 +736,17 @@ func recordTokenUsage(c *gin.Context, server *models.Server, requestID string, m
 		log.Printf("client %s not found for model %s", clientID, model)
 		return
 	}
+	feedbackChatWinner(c, server, chatClient, usage)
+}
 
+func feedbackChatWinner(c *gin.Context, server *models.Server, chatClient *models.Client, usage *models.TokenUsage) {
+	clientID, model := usage.ClientID, usage.Model
+	inputTokens, outputTokens, totalTokens, cachedTokens := usage.InputTokens, usage.OutputTokens, usage.TotalTokens, usage.CachedTokens
 	// 异步通知 client 收益更新，避免全表扫描阻塞聊天响应
 	go func(clientID, model string, income float64, inputTokens, outputTokens, totalTokens, cachedTokens int) {
-		totalIncomeResult, totalErr := server.TokenUsageDB.GetTotalIncomeByUserID(chatClient.User.ID, server.ClientDB)
+		totalIncomeResult, totalErr := server.TokenUsageDB.GetTotalIncomeByUserID(chatClient.UserID, server.ClientDB)
 		if totalErr != nil {
-			log.Printf("获取用户 %s 总收入失败: %v", chatClient.User.ID, totalErr)
+			log.Printf("获取用户 %s 总收入失败: %v", chatClient.UserID, totalErr)
 			return
 		}
 		totalIncome, _ := totalIncomeResult.(float64)
@@ -746,8 +767,7 @@ func recordTokenUsage(c *gin.Context, server *models.Server, requestID string, m
 		}); err != nil {
 			log.Printf("push income update to client %s failed: %v", clientID, err)
 		}
-	}(clientID, model,
-		(ippm*float64(inputTokens-cachedTokens)+cippm*float64(cachedTokens)+oppm*float64(outputTokens))/1000000,
+	}(clientID, model, usage.Cost,
 		inputTokens, outputTokens, totalTokens, cachedTokens)
 
 	// P2: 实测命中反馈（纯内存，零 DB）。仅用于 tiebreak 与亲和失效校验，不进 perfScore。

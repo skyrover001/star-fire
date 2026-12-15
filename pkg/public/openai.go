@@ -53,4 +53,12 @@ type Model struct {
 	// UpstreamFormat 是该模型上游服务的协议格式（openai | anthropic | responses）。
 	// client 上报时从 Backend.Format 读取，server 据此决定把用户请求转成什么格式。
 	UpstreamFormat string `json:"upstream_format,omitempty"`
+	// Each advertised chat route serves this model at its single IPPM/OPPM/CIPPM quote.
+	Routes []ChatRoute `json:"routes,omitempty"`
+}
+
+type ChatRoute struct {
+	ID         string `json:"id"`
+	Generation string `json:"generation"`
+	Format     string `json:"format"`
 }

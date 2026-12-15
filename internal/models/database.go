@@ -10,7 +10,6 @@ import (
 	configs "star-fire/config"
 
 	"github.com/glebarez/sqlite"
-	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -76,7 +75,7 @@ func openMySQL() (*gorm.DB, error) {
 	var err error
 	deadline := time.Now().Add(60 * time.Second)
 	for {
-		gormDB, err = gorm.Open(mysql.Open(dsn), &gorm.Config{
+		gormDB, err = gorm.Open(mysqlDialect(dsn), &gorm.Config{
 			Logger: gormLogger(),
 		})
 		if err == nil {

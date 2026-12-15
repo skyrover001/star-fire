@@ -875,7 +875,8 @@ class StarFireAPP:
         except (OSError, ValueError) as error:
             print(f"读取配置失败: {error}")
 
-        if 'proxy_backends' not in saved_config and self.config.get('proxy_api_key'):
+        if ('proxy_backends' not in saved_config and saved_config.get('proxy_base_url')
+                and saved_config.get('proxy_api_key')):
             self.config['proxy_backends'] = [{
                 'name': 'default',
                 'base_url': self.config.get('proxy_base_url', ''),
