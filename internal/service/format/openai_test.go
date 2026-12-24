@@ -45,6 +45,7 @@ const goldenRequestOpenAI = `{
 const goldenResponseOpenAI = `{
   "id": "chatcmpl-123",
   "object": "chat.completion",
+  "model": "gpt-4o",
   "choices": [
     { "index": 0, "message": { "role": "assistant", "content": "北京今天晴，气温 25°C。" }, "finish_reason": "stop" }
   ],
@@ -134,6 +135,28 @@ func TestOpenAIConverter_ParseRequest(t *testing.T) {
 	}
 }
 
+func TestOpenAIConverterStopForms(t *testing.T) {
+	const prefix = `{"model":"M","messages":[{"role":"user","content":"hello"}],"stop":`
+	for _, tc := range []struct {
+		stop string
+		want []string
+	}{
+		{`"a\nb"`, []string{"a\nb"}},
+		{`["a","b"]`, []string{"a", "b"}},
+		{`null`, nil},
+	} {
+		got, err := (&OpenAIConverter{}).ParseRequest([]byte(prefix + tc.stop + `}`))
+		if err != nil || !reflect.DeepEqual(got.StopSequences, tc.want) {
+			t.Errorf("stop=%s: got %+v, %v", tc.stop, got, err)
+		}
+	}
+	for _, invalid := range []string{`7`, `["a",false]`, `{}`} {
+		if _, err := (&OpenAIConverter{}).ParseRequest([]byte(prefix + invalid + `}`)); err == nil {
+			t.Errorf("accepted invalid stop=%s", invalid)
+		}
+	}
+}
+
 // TestOpenAIConverter_RequestRoundTrip 验证 Parse → Build → Parse 后关键字段等价。
 func TestOpenAIConverter_RequestRoundTrip(t *testing.T) {
 	c := &OpenAIConverter{}
@@ -183,8 +206,8 @@ func TestOpenAIConverter_ParseUpstreamResponse(t *testing.T) {
 		t.Fatalf("ParseUpstreamResponse error: %v", err)
 	}
 
-	if got.ID != "chatcmpl-123" {
-		t.Errorf("ID = %q", got.ID)
+	if got.ID != "chatcmpl-123" || got.Model != "gpt-4o" {
+		t.Errorf("ID = %q, model = %q", got.ID, got.Model)
 	}
 	if got.FinishReason != "stop" {
 		t.Errorf("FinishReason = %q, want stop", got.FinishReason)
@@ -218,6 +241,33 @@ func TestOpenAIConverter_ResponseRoundTrip(t *testing.T) {
 
 	if !reflect.DeepEqual(first, second) {
 		t.Errorf("response round-trip mismatch:\n first=%+v\nsecond=%+v", first, second)
+	}
+}
+
+func TestOpenAIResponseContent(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		blocks  []public.CanonicalContent
+		content string
+	}{
+		{"text", []public.CanonicalContent{{Type: "thinking", Text: "reason"}, {Type: "text", Text: "one"}, {Type: "text", Text: "two"}}, `"onetwo"`},
+		{"mixed", []public.CanonicalContent{{Type: "text", Text: "one"}, {Type: "image", ImageURL: "image"}}, `[{"type":"text","text":"one"},{"type":"image_url","image_url":{"url":"image"}}]`},
+		{"empty", nil, `""`},
+		{"tool", []public.CanonicalContent{{Type: "tool_use", ID: "c", Name: "lookup", Input: json.RawMessage(`{}`)}}, `null`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := (&OpenAIConverter{}).BuildResponse(&public.CanonicalResponse{Content: tc.blocks})
+			var got struct {
+				Choices []struct{ Message map[string]json.RawMessage }
+			}
+			if err != nil || json.Unmarshal(data, &got) != nil || len(got.Choices) != 1 {
+				t.Fatalf("invalid Chat response: %s (%v)", data, err)
+			}
+			msg := got.Choices[0].Message
+			if string(msg["content"]) != tc.content || tc.name == "text" && string(msg["reasoning_content"]) != `"reason"` || tc.name == "tool" && !strings.Contains(string(msg["tool_calls"]), `"name":"lookup"`) {
+				t.Fatalf("wrong message shape: %s", data)
+			}
+		})
 	}
 }
 
@@ -356,20 +406,20 @@ func TestChatAccumulatorLateIdentity(t *testing.T) {
 		}
 		return evs
 	}
-	if got := feed(a, `{"index":7,"function":{"arguments":"a"}}`); len(got) != 0 {
+	if got := feed(a, `{"index":7,"function":{"arguments":"{"}}`); len(got) != 0 {
 		t.Fatal("published anonymous tool")
 	}
 	if got := feed(b, `{"index":7,"id":"other","function":{"name":"g"}}`); len(got) != 1 {
 		t.Fatal("second stream did not start its own tool")
 	}
-	if got := feed(a, `{"id":"call","function":{"arguments":"b"}}`); len(got) != 0 {
+	if got := feed(a, `{"id":"call","function":{"arguments":"\"x\":1"}}`); len(got) != 0 {
 		t.Fatal("published unnamed tool")
 	}
-	got := feed(a, `{"function":{"name":"f","arguments":"c"}}`)
+	got := feed(a, `{"function":{"name":"f","arguments":"}"}}`)
 	if len(got) != 3 {
 		t.Fatalf("expected three buffered/live fragments, got %d", len(got))
 	}
-	for i, want := range []string{"a", "b", "c"} {
+	for i, want := range []string{`{`, `"x":1`, `}`} {
 		tc := got[i].ToolCall
 		if tc == nil || tc.ID != "call" || tc.Name != "f" || rawToString(tc.Arguments) != want {
 			t.Fatalf("fragment %d: %+v", i, tc)
@@ -706,6 +756,27 @@ func TestOpenAIConverter_FreeformArgumentsNormalization(t *testing.T) {
 	}
 	if argObj["input"] != patchText {
 		t.Errorf("arguments.input = %q, want %q", argObj["input"], patchText)
+	}
+}
+
+func TestChatMixedVideoOrder(t *testing.T) {
+	const body = `{"model":"M","messages":[
+		{"role":"system","content":"system"},
+		{"role":"user","content":[{"type":"text","text":"a"},{"type":"video_url","video_url":{"url":"v1"}},{"type":"text","text":"b"},{"type":"image_url","image_url":{"url":"img","detail":"high"}},{"type":"video_url","video_url":{"url":"v2"}}]},
+		{"role":"assistant","reasoning_content":"thinking","content":[{"type":"video_url","video_url":{"url":"v3"}},{"type":"image_url","image_url":{"url":"img"}},{"type":"video_url","video_url":{"url":"v4"}}]},
+		{"role":"user","content":[{"type":"video_url","video_url":{"url":"v5"}}]}]}`
+	c := &OpenAIConverter{}
+	cr, err := c.ParseRequest([]byte(body))
+	if err != nil || cr.UnmappedInput {
+		t.Fatalf("parse: %+v, %v", cr, err)
+	}
+	raw, err := c.BuildUpstreamRequest(cr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want, got struct{ Messages []map[string]any }
+	if json.Unmarshal([]byte(body), &want) != nil || json.Unmarshal(raw, &got) != nil || len(got.Messages) != 4 || !reflect.DeepEqual(got.Messages[1:], want.Messages[1:]) {
+		t.Fatalf("media reordered or lost: %s", raw)
 	}
 }
 

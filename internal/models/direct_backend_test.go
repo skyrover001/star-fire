@@ -2,6 +2,7 @@ package models
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -55,6 +56,38 @@ func registryBackend(t *testing.T, server *Server, id string) *DirectBackend {
 	return nil
 }
 
+func TestUnifiedAffinityDirectRefresh(t *testing.T) {
+	s := &Server{DirectBackendDB: newTestDirectBackendDB(t)}
+	cfg := testBackend("A", 1, 4, "m")
+	reload := func() *DirectBackend {
+		t.Helper()
+		if err := s.DirectBackendDB.Save(cfg); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.LoadDirectBackends(); err != nil {
+			t.Fatal(err)
+		}
+		return registryBackend(t, s, cfg.ID)
+	}
+	inflight := reload()
+	inflight.UpdateCacheHit(1)
+	cfg.Models[0].IPPM++
+	live := reload()
+	inflight.UpdateCacheHit(0)
+	if live.affinityGeneration != inflight.affinityGeneration || live.GetCacheHitEMA() != 0.8 {
+		t.Errorf("price refresh lost an in-flight sample: %v", live.GetCacheHitEMA())
+	}
+	for _, change := range []func(){func() { cfg.APIKey = "rotated" }, func() { cfg.BaseURL += "/new" }} {
+		change()
+		next := reload()
+		live.UpdateCacheHit(1)
+		if live.affinityGeneration == next.affinityGeneration || next.GetCacheHitEMA() != 0 {
+			t.Fatal("replacement inherited stale affinity or cache samples")
+		}
+		live = next
+	}
+}
+
 func TestDirectMarketplaceViews(t *testing.T) {
 	server := &Server{DirectBackendDB: newTestDirectBackendDB(t)}
 	backend := testBackend("view", 3, 0, "direct-only")
@@ -86,6 +119,79 @@ func TestDirectMarketplaceViews(t *testing.T) {
 	}
 	if len(server.DirectBackendViews("unknown")) != 0 {
 		t.Fatal("unknown model must have empty direct supply")
+	}
+}
+
+func TestDirectBackendFormatsRoundTrip(t *testing.T) {
+	ddb := newTestDirectBackendDB(t)
+	b := testBackend("multi", 1, 4, "model")
+	b.Formats = []string{public.FormatAnthropic, public.FormatOpenAI, public.FormatAnthropic}
+	if err := ddb.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	list, err := ddb.List()
+	if err != nil || len(list) != 1 {
+		t.Fatalf("list = %v, %v", list, err)
+	}
+	if list[0].Format != public.FormatAnthropic || !reflect.DeepEqual(list[0].Formats, []string{public.FormatAnthropic, public.FormatOpenAI}) {
+		t.Fatalf("formats = %q %v", list[0].Format, list[0].Formats)
+	}
+	if !list[0].ChatFormats().Supports(public.FormatOpenAI) || list[0].ChatFormats().Supports(public.FormatResponses) {
+		t.Fatalf("unexpected chat formats: %v", list[0].ChatFormats())
+	}
+}
+
+func TestDirectModelFormats(t *testing.T) {
+	s := &Server{DirectBackendDB: newTestDirectBackendDB(t)}
+	cfg := testBackend("one", 1, 1, "M", "m")
+	cfg.Formats = []string{"anthropic"}
+	cfg.Models[0].UpstreamFormats = public.ChatFormats{"openai-responses", "openai"}
+	reload := func() *DirectBackend {
+		t.Helper()
+		if err := s.DirectBackendDB.Save(cfg); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.LoadDirectBackends(); err != nil {
+			t.Fatal(err)
+		}
+		return registryBackend(t, s, cfg.ID)
+	}
+	b := reload()
+	override, ok := b.ChatCandidate("M")
+	inherited, found := b.ChatCandidate("m")
+	if !ok || !found || override.Formats != (public.ChatFormats{"responses", "openai"}) || inherited.Formats != (public.ChatFormats{"anthropic"}) {
+		t.Fatalf("wrong model offers: %v, %v", override.Formats, inherited.Formats)
+	}
+	views := s.DirectBackendViews("M")
+	if len(views) != 1 || views[0].Formats != override.Formats || views[0].Format != "responses" {
+		t.Fatalf("marketplace: %+v", views)
+	}
+	selection := ChatSelection{Model: "M", Direct: true, Cap: override.Quote}
+	wrong := override
+	wrong.Format = "anthropic"
+	if s.ReserveChat(selection, wrong) || !s.ReserveChat(selection, override) {
+		t.Fatal("reservation ignored model protocols")
+	}
+	selection.Model = "m"
+	if s.ReserveChat(selection, inherited) {
+		t.Fatal("per-model protocols created extra capacity")
+	}
+	b.DecrActive()
+	if !s.ReserveChat(selection, inherited) {
+		t.Fatal("shared capacity not released")
+	}
+	b.DecrActive()
+	cfg = b
+	cfg.Formats = []string{"openai"}
+	next := reload()
+	after, _ := next.ChatCandidate("m")
+	stable, _ := next.ChatCandidate("M")
+	if after.Format != "openai" || stable.Formats != override.Formats || s.ReserveChat(selection, inherited) {
+		t.Fatal("invalid inheritance or stale reservation after reload")
+	}
+	cfg.Models[0].UpstreamFormats = public.ChatFormats{"unknown"}
+	if err := s.DirectBackendDB.Save(cfg); err == nil {
+		t.Fatal("saved unsupported model protocol")
 	}
 }
 
@@ -153,6 +259,97 @@ func TestDirectBackendLatencyEMA(t *testing.T) {
 	if got := b.GetLatencyEMA(); got < 129 || got > 131 {
 		t.Fatalf("second EMA = %v, want ~130", got)
 	}
+}
+
+func TestDirectLatencySelectionAndReservation(t *testing.T) {
+	old := configs.Config.DirectBackendsEnabled
+	configs.Config.DirectBackendsEnabled = true
+	t.Cleanup(func() { configs.Config.DirectBackendsEnabled = old })
+	s := newM2Server(t)
+	b := testBackend("A", 1, 1, "M")
+	b.SetHealthy(true)
+	s.directBackends["M"] = []*DirectBackend{b}
+	p := ChatSelection{Model: "M", Direct: true, Cap: ChatPrice{2, 6, .5}}
+	check := func(stream bool, limit int, want bool) {
+		t.Helper()
+		p.Stream, p.MaxLatency = stream, limit
+		if candidates := s.ChatCandidates(p); (len(candidates) == 1) != want {
+			t.Errorf("candidates stream=%t limit=%d: got %d, want eligible=%t", stream, limit, len(candidates), want)
+		}
+		for _, routing := range []string{"stability", "cost"} {
+			p.Routing = routing
+			if _, got := s.PickLegacyChat(p, nil, nil); (got == b) != want {
+				t.Errorf("%s stream=%t limit=%d: want eligible=%t", routing, stream, limit, want)
+			}
+		}
+	}
+	check(true, 1, true)
+	b.SetLatencyEMA(80)
+	check(false, 79, false)
+	check(true, 80, true)
+	b.ObserveRequestLatency(40, true)
+	check(false, 50, false)
+	b.ObserveRequestLatency(200, false)
+	check(false, 0, true)
+	check(false, 199, false)
+	check(false, 200, true)
+	check(true, 41, true)
+	for _, stream := range []bool{true, false} {
+		p.Stream, p.MaxLatency = stream, 200
+		cs := s.ChatCandidates(p)
+		if len(cs) != 1 {
+			t.Fatalf("expected eligible candidate before latency change, got %d", len(cs))
+		}
+		b.ObserveRequestLatency(2000, stream)
+		if s.ReserveChat(p, cs[0]) || s.ReserveDirectWithTolerance(b, p.Model, p.MaxLatency, stream) || b.GetActive() != 0 {
+			t.Fatalf("stale latency reservation consumed capacity: stream=%t active=%d", stream, b.GetActive())
+		}
+	}
+}
+
+func TestDirectConcurrentReservations(t *testing.T) {
+	old := configs.Config.DirectBackendsEnabled
+	configs.Config.DirectBackendsEnabled = true
+	t.Cleanup(func() { configs.Config.DirectBackendsEnabled = old })
+	s := newM2Server(t)
+	b := testBackend("A", 1, 1, "M")
+	b.Formats = []string{"openai", "anthropic", "responses"}
+	b.SetHealthy(true)
+	s.directBackends["M"] = []*DirectBackend{b}
+	p := ChatSelection{Model: "M", Direct: true, Cap: ChatPrice{2, 6, .5}}
+	cs := s.ChatCandidates(p)
+	if len(cs) != 1 {
+		t.Fatalf("one backend advertised as %d candidates", len(cs))
+	}
+	const contenders = 64
+	start, result := make(chan struct{}), make(chan bool, contenders)
+	for i := range contenders {
+		go func() {
+			<-start
+			if i%2 == 0 {
+				result <- s.ReserveDirectWithTolerance(b, p.Model, 0, false)
+				return
+			}
+			c := cs[0]
+			c.Format = b.Formats[i%len(b.Formats)]
+			result <- s.ReserveChat(p, c)
+		}()
+	}
+	close(start)
+	reserved := 0
+	for range contenders {
+		if <-result {
+			reserved++
+		}
+	}
+	if reserved != 1 || b.GetActive() != 1 {
+		t.Fatalf("reserved=%d active=%d, want one shared slot", reserved, b.GetActive())
+	}
+	b.DecrActive()
+	if b.GetActive() != 0 || !s.ReserveChat(p, cs[0]) {
+		t.Fatal("released slot was not reusable")
+	}
+	b.DecrActive()
 }
 
 func TestPickDirectFilters(t *testing.T) {

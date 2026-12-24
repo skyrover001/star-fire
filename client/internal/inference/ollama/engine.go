@@ -1,6 +1,7 @@
 package ollama
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -154,8 +155,10 @@ func (e *Engine) modelKind(ctx context.Context, name string) (string, error) {
 	return "LLM", nil
 }
 
-// 添加转换函数
 func convertOpenAIToolToOllama(openaiTool openai.Tool) (api.Tool, error) {
+	if (openaiTool.Type != "" && openaiTool.Type != openai.ToolTypeFunction) || openaiTool.Function == nil || strings.TrimSpace(openaiTool.Function.Name) == "" {
+		return api.Tool{}, fmt.Errorf("expected a named function tool")
+	}
 	ollamaTool := api.Tool{
 		Type: "function", // OpenAI 的 ToolType 是字符串类型，直接使用 "function"
 		Function: api.ToolFunction{
@@ -164,117 +167,49 @@ func convertOpenAIToolToOllama(openaiTool openai.Tool) (api.Tool, error) {
 		},
 	}
 
-	// 转换 Parameters
+	ollamaTool.Function.Parameters.Type = "object"
 	if openaiTool.Function.Parameters != nil {
-		// 将 OpenAI 的 Parameters 转换为 JSON 再解析到 Ollama 格式
 		paramBytes, err := json.Marshal(openaiTool.Function.Parameters)
 		if err != nil {
-			return api.Tool{}, fmt.Errorf("marshal parameters error: %v", err)
+			return api.Tool{}, fmt.Errorf("marshal tool parameters: %w", err)
 		}
-
-		var paramMap map[string]interface{}
-		if err := json.Unmarshal(paramBytes, &paramMap); err != nil {
-			return api.Tool{}, fmt.Errorf("unmarshal parameters error: %v", err)
-		}
-
-		// 设置基本类型
-		if typeVal, ok := paramMap["type"].(string); ok {
-			ollamaTool.Function.Parameters.Type = typeVal
-		} else {
-			ollamaTool.Function.Parameters.Type = "object" // 默认值
-		}
-
-		// 设置 Required 字段
-		if requiredVal, ok := paramMap["required"].([]interface{}); ok {
-			required := make([]string, len(requiredVal))
-			for i, req := range requiredVal {
-				if reqStr, ok := req.(string); ok {
-					required[i] = reqStr
-				}
-			}
-			ollamaTool.Function.Parameters.Required = required
-		}
-
-		// 设置 Properties 字段
-		if propertiesVal, ok := paramMap["properties"].(map[string]interface{}); ok {
-			properties := make(map[string]struct {
-				Type        api.PropertyType `json:"type"`
-				Items       any              `json:"items,omitempty"`
-				Description string           `json:"description"`
-				Enum        []any            `json:"enum,omitempty"`
-			})
-
-			for propName, propVal := range propertiesVal {
-				if propMap, ok := propVal.(map[string]interface{}); ok {
-					property := struct {
-						Type        api.PropertyType `json:"type"`
-						Items       any              `json:"items,omitempty"`
-						Description string           `json:"description"`
-						Enum        []any            `json:"enum,omitempty"`
-					}{}
-
-					// 设置类型
-					if typeVal, ok := propMap["type"]; ok {
-						if typeStr, ok := typeVal.(string); ok {
-							property.Type = api.PropertyType([]string{typeStr})
-						} else if typeSlice, ok := typeVal.([]interface{}); ok {
-							types := make([]string, len(typeSlice))
-							for i, t := range typeSlice {
-								if tStr, ok := t.(string); ok {
-									types[i] = tStr
-								}
-							}
-							property.Type = api.PropertyType(types)
-						}
-					}
-
-					// 设置描述
-					if descVal, ok := propMap["description"].(string); ok {
-						property.Description = descVal
-					}
-
-					// 设置枚举
-					if enumVal, ok := propMap["enum"].([]interface{}); ok {
-						property.Enum = enumVal
-					}
-
-					// 设置 Items
-					if itemsVal, ok := propMap["items"]; ok {
-						property.Items = itemsVal
-					}
-
-					properties[propName] = property
-				}
-			}
-
-			// 类型转换：将 map[string]struct{...} 转换为 map[string]api.ToolProperty
-			toolProperties := make(map[string]api.ToolProperty)
-			for key, value := range properties {
-				toolProperties[key] = api.ToolProperty{
-					Type:        value.Type,
-					Items:       value.Items,
-					Description: value.Description,
-					Enum:        value.Enum,
-				}
-			}
-			ollamaTool.Function.Parameters.Properties = toolProperties
-		}
-
-		// 设置其他字段
-		if defsVal, ok := paramMap["$defs"]; ok {
-			ollamaTool.Function.Parameters.Defs = defsVal
-		}
-
-		if itemsVal, ok := paramMap["items"]; ok {
-			ollamaTool.Function.Parameters.Items = itemsVal
+		// Decode into the SDK schema so invalid fields fail instead of silently disappearing.
+		dec := json.NewDecoder(bytes.NewReader(paramBytes))
+		dec.UseNumber()
+		if err := dec.Decode(&ollamaTool.Function.Parameters); err != nil {
+			return api.Tool{}, fmt.Errorf("decode Ollama tool parameters: %w", err)
 		}
 	}
 
 	return ollamaTool, nil
 }
 
+func ollamaOutputFormat(format *openai.ChatCompletionResponseFormat) (json.RawMessage, error) {
+	if format == nil || format.Type == openai.ChatCompletionResponseFormatTypeText {
+		return nil, nil
+	}
+	switch format.Type {
+	case openai.ChatCompletionResponseFormatTypeJSONObject:
+		return json.RawMessage(`"json"`), nil
+	case openai.ChatCompletionResponseFormatTypeJSONSchema:
+		if format.JSONSchema != nil {
+			schema, err := json.Marshal(format.JSONSchema.Schema)
+			if err == nil && len(schema) > 0 && schema[0] == '{' {
+				return schema, nil
+			}
+		}
+		return nil, fmt.Errorf("expected a JSON schema object")
+	default:
+		return nil, fmt.Errorf("unsupported response format %q", format.Type)
+	}
+}
+
 func (e *Engine) HandleChat(ctx context.Context, fingerprint string,
 	request *public.ExtendedChatRequest, responseConn *websocket.Conn) error {
+	format, err := ollamaOutputFormat(request.ResponseFormat)
+	if err != nil {
+		return inference.Failure(ctx, responseConn, fingerprint, public.OriginNode, "invalid_request", "invalid request: unsupported Ollama response_format", err)
+	}
 	// think 开关
 	think := &api.ThinkValue{}
 	if strings.Contains(request.Model, "qwen") || strings.Contains(request.Model, "DeepSeek v3.1") || strings.Contains(request.Model, "DeepSeek v3.2-exp") {
@@ -294,6 +229,7 @@ func (e *Engine) HandleChat(ctx context.Context, fingerprint string,
 	}
 	ollamaReq := &api.ChatRequest{
 		Model:    request.Model,
+		Format:   format,
 		Stream:   &request.Stream,
 		Messages: convertToOllamaMessages(request.Messages),
 		Options: map[string]interface{}{
@@ -315,8 +251,7 @@ func (e *Engine) HandleChat(ctx context.Context, fingerprint string,
 	for _, tool := range request.Tools {
 		ollamaTool, err := convertOpenAIToolToOllama(tool)
 		if err != nil {
-			log.Printf("convert tool error: %v", err)
-			continue
+			return inference.Failure(ctx, responseConn, fingerprint, public.OriginNode, "invalid_request", "invalid request: Ollama requires valid function tools", err)
 		}
 		ollamaReq.Tools = append(ollamaReq.Tools, ollamaTool)
 	}
@@ -359,7 +294,7 @@ func (e *Engine) HandleChat(ctx context.Context, fingerprint string,
 		return nil
 	}
 
-	err := e.client.Chat(ctx, ollamaReq, respFunc)
+	err = e.client.Chat(ctx, ollamaReq, respFunc)
 	if writeErr != nil {
 		return writeErr
 	}
@@ -409,39 +344,26 @@ func convertToOllamaMessages(messages []openai.ChatCompletionMessage) []api.Mess
 			ollamaMessage.Images = images
 		}
 
-		//fmt.Println("function call:", msg.FunctionCall)
-		//fmt.Println("tool calls:", msg.ToolCalls)
-
-		// 处理 msg.ToolCalls（新版 OpenAI API 格式，智能体客户端如 hermes/opencode 使用）
-		if len(msg.ToolCalls) > 0 {
-			ollamaMessage.ToolCalls = make([]api.ToolCall, 0, len(msg.ToolCalls))
-			for _, tc := range msg.ToolCalls {
-				var args api.ToolCallFunctionArguments
-				if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
-					log.Printf("failed to unmarshal tool call arguments: %v", err)
-					args = make(api.ToolCallFunctionArguments)
-				}
-				ollamaMessage.ToolCalls = append(ollamaMessage.ToolCalls, api.ToolCall{
-					Function: api.ToolCallFunction{
-						Index:     index,
-						Name:      tc.Function.Name,
-						Arguments: args,
-					},
-				})
-				index++
-			}
-		} else if msg.FunctionCall != nil {
-			// 处理已弃用的 FunctionCall 格式（向后兼容）
-			ollamaMessage.ToolCalls = make([]api.ToolCall, 0, 1)
+		calls := msg.ToolCalls
+		if len(calls) == 0 && msg.FunctionCall != nil {
+			calls = []openai.ToolCall{{Function: *msg.FunctionCall}}
+		}
+		if len(calls) > 0 {
+			ollamaMessage.ToolCalls = make([]api.ToolCall, 0, len(calls))
+		}
+		for _, tc := range calls {
 			var args api.ToolCallFunctionArguments
-			if err := json.Unmarshal([]byte(msg.FunctionCall.Arguments), &args); err != nil {
-				log.Printf("failed to unmarshal function call arguments: %v", err)
+			raw := tc.Function.Arguments
+			dec := json.NewDecoder(strings.NewReader(raw))
+			dec.UseNumber()
+			if err := dec.Decode(&args); err != nil || strings.TrimSpace(raw[dec.InputOffset():]) != "" {
+				log.Print("failed to decode tool call arguments")
 				args = make(api.ToolCallFunctionArguments)
 			}
 			ollamaMessage.ToolCalls = append(ollamaMessage.ToolCalls, api.ToolCall{
 				Function: api.ToolCallFunction{
 					Index:     index,
-					Name:      msg.FunctionCall.Name,
+					Name:      tc.Function.Name,
 					Arguments: args,
 				},
 			})

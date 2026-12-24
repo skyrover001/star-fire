@@ -1,14 +1,20 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -84,6 +90,43 @@ func registerDirectBackend(t *testing.T, server *models.Server, b *models.Direct
 	}
 }
 
+// Exercise a single already-selected OpenAI supply with an optional downstream converter.
+func handleDirectChat(c *gin.Context, s *models.Server, b *models.DirectBackend, req public.ExtendedChatRequest, user string, converters ...format.Converter) bool {
+	if req.Model == "" {
+		req.Model = "test-model"
+	}
+	if b.Models == nil {
+		b.Models = []*public.Model{{Name: req.Model}}
+	}
+	target, ok := b.ChatCandidate(req.Model)
+	if !ok {
+		panic("missing Direct test model: " + req.Model)
+	}
+	body := req.RawBody
+	if len(body) == 0 {
+		var err error
+		body, err = req.BuildRequestBody()
+		if err != nil {
+			return false
+		}
+	}
+	plan := chatPlan{raw: body, native: &req.ChatCompletionRequest, userFormat: public.FormatOpenAI, userConv: &format.OpenAIConverter{},
+		canonical: &public.CanonicalRequest{Model: req.Model, Stream: req.Stream}, selection: models.ChatSelection{UserID: user, Model: req.Model}}
+	if err := plan.prepare(); err != nil {
+		return false
+	}
+	if len(converters) != 0 && converters[0] != nil {
+		plan.userConv, plan.userFormat = converters[0], public.FormatResponses
+		if format.IsAnthropic(plan.userConv) {
+			plan.userFormat = public.FormatAnthropic
+		}
+	}
+	b.IncrActive()
+	x := chatExchange{plan: &plan, target: target, legacy: true, fp: "test-attempt"}
+	end := time.Now().Add(chatMaxDuration())
+	return x.finishLegacy(c, s, false, x.run(c, s, end, end))
+}
+
 func TestAnthropicSSEEventNames(t *testing.T) {
 	for _, scenario := range []struct {
 		name   string
@@ -99,7 +142,8 @@ func TestAnthropicSSEEventNames(t *testing.T) {
 			ctx, recorder := newDirectGin()
 			ctx.Writer.Header().Set("Content-Type", "text/event-stream")
 			converter := &format.AnthropicConverter{}
-			writer := newUserStreamWriter(ctx, converter, "test-model")
+			plan := chatPlan{userConv: converter, canonical: &public.CanonicalRequest{Model: "test-model"}}
+			writer := plan.newUserStreamWriter(ctx)
 			if scenario.event != nil {
 				if err := writeUserStreamEvent(ctx, nil, scenario.event, converter, writer); err != nil {
 					t.Fatal(err)
@@ -147,6 +191,7 @@ func TestDirectChatNonStream(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(openai.ChatCompletionResponse{
+			Choices: []openai.ChatCompletionChoice{{Message: openai.ChatCompletionMessage{Role: "assistant", Content: "ok"}, FinishReason: "stop"}},
 			Usage: openai.Usage{
 				PromptTokens:     10,
 				CompletionTokens: 20,
@@ -725,6 +770,205 @@ func TestDirectChat5xx(t *testing.T) {
 		t.Fatalf("reliability EMA = %v, want < 0.5 after 5xx", ema)
 	}
 	_ = w
+}
+
+type directTraceTransport func(*http.Request) (*http.Response, error)
+
+func (f directTraceTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestDirectHTTPWriteFailure(t *testing.T) {
+	c, _ := newDirectGin()
+	var trace *httptrace.ClientTrace
+	client := &http.Client{Transport: directTraceTransport(func(req *http.Request) (*http.Response, error) {
+		trace = httptrace.ContextClientTrace(req.Context())
+		trace.GetConn("example.test:443")
+		trace.GotConn(httptrace.GotConnInfo{Reused: true, WasIdle: true, IdleTime: 12 * time.Second})
+		err := &net.OpError{Op: "write", Net: "tcp", Err: net.ErrClosed}
+		trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
+		return nil, err
+	})}
+	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, "https://example.test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err, r := doDirectHTTP(c, client, req)
+	trace.GotFirstResponseByte()
+	trace.WroteRequest(httptrace.WroteRequestInfo{})
+	if !errors.Is(err, net.ErrClosed) || r.transportErr != "closed" || r.netOp != "write" || r.write != "closed" || r.writeMS < 0 || r.firstByteMS != -1 {
+		t.Fatalf("lost write failure or included late callbacks: err=%v report=%+v", err, r)
+	}
+	if r.reused != "true" || r.idleMS != 12000 || r.contextErr != "none" || r.callerErr != "none" {
+		t.Fatalf("unexpected connection or context: %+v", r)
+	}
+}
+
+func TestDirectHTTPMultipleConnections(t *testing.T) {
+	c, _ := newDirectGin()
+	client := &http.Client{Transport: directTraceTransport(func(req *http.Request) (*http.Response, error) {
+		trace := httptrace.ContextClientTrace(req.Context())
+		trace.GetConn("first.test:443")
+		trace.GotConn(httptrace.GotConnInfo{Reused: true})
+		trace.GotFirstResponseByte()
+		trace.GetConn("second.test:443")
+		// A delayed write callback has no connection ID and might refer to the first connection.
+		trace.WroteRequest(httptrace.WroteRequestInfo{})
+		return nil, io.EOF
+	})}
+	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, "https://first.test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err, r := doDirectHTTP(c, client, req)
+	if !errors.Is(err, io.EOF) || r.connGets != 2 || r.write != "unknown" || r.writeMS != -1 || r.firstByteMS != -1 || r.reused != "unknown" {
+		t.Fatalf("mixed connection events: err=%v report=%+v", err, r)
+	}
+}
+
+func TestDirectHTTPUpstreamDeadline(t *testing.T) {
+	c, _ := newDirectGin()
+	ctx, cancel := context.WithDeadline(c.Request.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err, r := doDirectHTTP(c, &http.Client{}, req)
+	if !errors.Is(err, context.DeadlineExceeded) || r.budgetMS != 0 || r.contextErr != "deadline_exceeded" || r.callerErr != "none" || r.transportErr != "deadline_exceeded" {
+		t.Fatalf("upstream deadline mistaken for caller cancellation: err=%v report=%+v", err, r)
+	}
+}
+
+func TestDirectHTTPDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		mode, outcome, route string
+		stream               bool
+	}{
+		{"off", "headers", "/v1/responses", true},
+		{"off", "eof", "/v1/responses", false},
+		{"off", "eof", "/v1/messages", true},
+		{"off", "upstream-503", "/v1/chat/completions", true},
+		{"enforce", "headers", "/v1/responses", false},
+		{"enforce", "eof", "/v1/responses", true},
+		{"off", "cancel", "/v1/responses", true},
+	} {
+		t.Run(tc.mode+"/"+tc.outcome+tc.route, func(t *testing.T) {
+			server := newStreamRouteServer(t)
+			configs.Config.ChatFailoverMode = tc.mode
+			configs.Config.ChatFailoverPercent = 100
+			configs.Config.ChatFailoverBindings = map[string]configs.ChatSupplyBinding{}
+			seedStreamTestUser(t, server.DB, "u1")
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var received atomic.Int64
+			upstream := mockDirectBackend(t, func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+				}
+				received.Store(int64(len(body)))
+				switch tc.outcome {
+				case "cancel":
+					cancel()
+					<-r.Context().Done()
+				case "eof":
+					panic(http.ErrAbortHandler)
+				case "upstream-503":
+					http.Error(w, "private-error", http.StatusServiceUnavailable)
+				default:
+					if tc.stream {
+						w.Header().Set("Content-Type", "text/event-stream")
+						fmt.Fprint(w, chatSSE([]string{`{"choices":[{"delta":{"content":"private-answer"},"finish_reason":"stop"}]}`}, true))
+					} else {
+						fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"private-answer"},"finish_reason":"stop"}]}`)
+					}
+				}
+			})
+			registerDirectBackend(t, server, &models.DirectBackend{ID: "diag", BaseURL: upstream.URL, APIKey: "private-key", Enabled: true, Format: public.FormatOpenAI, Models: []*public.Model{{Name: "trace-model"}}})
+			router := gin.New()
+			router.POST(tc.route, func(c *gin.Context) {
+				c.Set("user_id", "u1")
+				switch tc.route {
+				case "/v1/chat/completions":
+					HandleChatRequest(c, server)
+				case "/v1/messages":
+					HandleMultiFormatChatRequest(c, server, public.FormatAnthropic)
+				default:
+					HandleMultiFormatChatRequest(c, server, public.FormatResponses)
+				}
+			})
+			input := `"input":"private-question"`
+			if tc.route != "/v1/responses" {
+				input = `"max_tokens":10,"messages":[{"role":"user","content":"private-question"}]`
+			}
+			body := fmt.Sprintf(`{"model":"trace-model","stream":%t,%s}`, tc.stream, input)
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, tc.route+"?private-query", strings.NewReader(body))
+			w := httptest.NewRecorder()
+			var logs strings.Builder
+			previous := log.Writer()
+			log.SetOutput(&logs)
+			defer log.SetOutput(previous)
+			router.ServeHTTP(w, req)
+			log.SetOutput(previous)
+
+			text := logs.String()
+			if received.Load() == 0 || strings.Count(text, "[direct-http]") != 1 {
+				t.Fatalf("expected one diagnostic for one upstream request, HTTP %d: %s", w.Code, text)
+			}
+			_, line, _ := strings.Cut(text, "[direct-http]")
+			line, _, _ = strings.Cut(line, "\n")
+			if strings.Contains(line, "private-") || strings.Contains(line, upstream.URL) {
+				t.Fatal("diagnostic exposed private data")
+			}
+			fields := map[string]string{}
+			for _, token := range strings.Fields(line) {
+				k, v, _ := strings.Cut(token, "=")
+				fields[k] = strings.Trim(v, `"`)
+			}
+			if fields["backend"] != "diag" || fields["model"] != "trace-model" || fields["route"] != tc.route || fields["stream"] != strconv.FormatBool(tc.stream) || fields["request_bytes"] != strconv.FormatInt(received.Load(), 10) {
+				t.Fatalf("wrong request metadata: %s", line)
+			}
+			if tc.outcome == "cancel" {
+				if fields["context_error"] != "canceled" || fields["caller_context_error"] != "canceled" {
+					t.Fatalf("missing downstream cancellation: %s", line)
+				}
+				return
+			}
+			if fields["conn_reused"] != "false" || fields["write_request"] != "ok" || fields["context_error"] != "none" || fields["caller_context_error"] != "none" {
+				t.Fatalf("unexpected connection or context: %s", line)
+			}
+			for _, key := range []string{"got_conn_ms", "write_request_ms", "first_response_byte_ms", "elapsed_ms"} {
+				ms, err := strconv.Atoi(fields[key])
+				if err != nil || (ms < 0 && !(tc.outcome == "eof" && key == "first_response_byte_ms")) {
+					t.Fatalf("invalid %s: %s", key, line)
+				}
+			}
+			if tc.outcome == "eof" || tc.outcome == "upstream-503" {
+				if w.Code != 503 {
+					t.Fatalf("expected gateway 503: HTTP %d, %s", w.Code, text)
+				}
+				if tc.outcome == "eof" && (fields["status"] != "0" || fields["first_response_byte_ms"] != "-1" || fields["transport_error"] != "eof") {
+					t.Fatalf("disconnect before headers: %s", line)
+				}
+				if tc.outcome == "upstream-503" && (fields["status"] != "503" || fields["transport_error"] != "none") {
+					t.Fatalf("upstream 503 mistaken for transport failure: %s", line)
+				}
+				if tc.mode == "off" {
+					_, summary, _ := strings.Cut(text, "[chat-503]")
+					summary, _, _ = strings.Cut(summary, "\n")
+					if !strings.Contains(summary, "stream="+fields["stream"]+" last_direct_attempt="+fields["attempt"]) {
+						t.Fatalf("cannot correlate gateway 503: %s", text)
+					}
+				}
+			} else if w.Code != 200 || !strings.Contains(w.Body.String(), "private-answer") || fields["status"] != "200" || fields["transport_error"] != "none" {
+				t.Fatalf("successful response: HTTP %d, %s", w.Code, text)
+			}
+			if fields["attempt"] == "" || tc.mode == "enforce" && !strings.Contains(text, "attempt="+fields["attempt"]+" backend=\"direct:diag\"") {
+				t.Fatalf("missing attempt correlation: %s", text)
+			}
+		})
+	}
 }
 
 func TestDirectChatNetworkError(t *testing.T) {

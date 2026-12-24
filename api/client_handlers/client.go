@@ -97,7 +97,7 @@ func (h *ClientHandler) RegisterClient(c *gin.Context) {
 // ResponseClient
 func (h *ClientHandler) ResponseClient(c *gin.Context) {
 	fingerPrint := c.Param("fingerprint")
-	conn, err := websocket.Upgrade(c.Writer, c.Request)
+	conn, err := websocket.UpgradeResponse(c.Writer, c.Request)
 	if err != nil {
 		log.Println("Error while upgrading to websocket:", err)
 		return

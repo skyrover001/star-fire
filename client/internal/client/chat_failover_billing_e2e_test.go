@@ -57,6 +57,15 @@ type desktopNotice struct {
 	}
 }
 
+func (f *failoverFixture) attachDesktop(n *Client) net.Conn {
+	node, desktop := net.Pipe()
+	f.t.Cleanup(func() { _ = desktop.Close(); _ = node.Close() })
+	n.desktopMu.Lock()
+	n.desktopConn = node
+	n.desktopMu.Unlock()
+	return desktop
+}
+
 func nextDesktopNotice(t *testing.T, desktop net.Conn) desktopNotice {
 	t.Helper()
 	if err := desktop.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
@@ -75,6 +84,17 @@ func nextDesktopNotice(t *testing.T, desktop net.Conn) desktopNotice {
 		t.Fatal(err)
 	}
 	return notice
+}
+
+func assertNoExtraDesktopNotice(t *testing.T, peer *models.Client, desktop net.Conn) {
+	t.Helper()
+	// The node forwards this marker after all earlier notices on its control connection.
+	if err := peer.SendControl(public.WSMessage{Type: public.LATENCY_EXCEEDED, Content: map[string]any{"model": "fixture-barrier"}}); err != nil {
+		t.Fatal(err)
+	}
+	if notice := nextDesktopNotice(t, desktop); notice.Type != public.LATENCY_EXCEEDED || notice.Model != "fixture-barrier" {
+		t.Fatalf("unexpected additional desktop notification: %+v", notice)
+	}
 }
 
 func TestFailoverE2EBillingFault(t *testing.T) {
@@ -104,13 +124,7 @@ func TestFailoverE2EBillingFault(t *testing.T) {
 			f.backend("direct", "A", quoteA, chatHTTPError(402, `{"error":{"code":"insufficient_balance"}}`, ""))
 			winner := f.backend("personal", "B", quoteB, chatSuccess)
 			f.backend("direct", "C", models.ChatPrice{IPPM: 3, OPPM: 8, CIPPM: 1}, chatSuccess)
-			node, desktop := net.Pipe()
-			defer desktop.Close()
-			defer node.Close()
-			n := f.nodes[0]
-			n.desktopMu.Lock()
-			n.desktopConn = node
-			n.desktopMu.Unlock()
+			desktop := f.attachDesktop(f.nodes[0])
 			var reconcile atomic.Pointer[string]
 			observeChatLog(t, func(line string) {
 				if strings.Contains(line, " settlement=reconcile ") {
@@ -150,13 +164,7 @@ func TestFailoverE2EBillingFault(t *testing.T) {
 				}
 				f.ledger(winner, 1)
 			}
-			// A distinguishable control message fences earlier notices at the receiving node.
-			if err := f.peers[0].SendControl(public.WSMessage{Type: public.LATENCY_EXCEEDED, Content: map[string]any{"model": "fixture-barrier"}}); err != nil {
-				t.Fatal(err)
-			}
-			if notice := nextDesktopNotice(t, desktop); notice.Type != public.LATENCY_EXCEEDED || notice.Model != "fixture-barrier" {
-				t.Fatalf("unexpected additional desktop notification: %+v", notice)
-			}
+			assertNoExtraDesktopNotice(t, f.peers[0], desktop)
 			f.sequence("A", "B")
 			f.released()
 		})

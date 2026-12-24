@@ -17,6 +17,163 @@ import (
 	"star-fire/pkg/public"
 )
 
+func TestApplyProxyBackendsPreservesUnchangedPins(t *testing.T) {
+	backend := func(name string) config.ProxyBackend {
+		t.Helper()
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/v1/models" {
+				t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			}
+			fmt.Fprint(w, `{"data":[{"id":"shared"}]}`)
+		}))
+		t.Cleanup(s.Close)
+		return config.ProxyBackend{Name: name, Enabled: true, BaseURL: s.URL, APIKey: "fixture", Formats: []string{"openai", "responses"}}
+	}
+	a, b := backend("primary"), backend("secondary")
+	c, err := NewClient(&config.Config{LocalInferenceType: "openai", OpenAIOnly: true, RegisteredModels: []string{"shared"}, ProxyBackends: []config.ProxyBackend{a, b}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	pins := func() []public.ChatRoute {
+		t.Helper()
+		models := c.modelsSnapshot()
+		if len(models) != 1 || len(models[0].Routes) != 2 {
+			t.Fatalf("expected two proxy routes, got %+v", models)
+		}
+		return models[0].Routes
+	}
+	initial := pins()
+	pin := func(r public.ChatRoute) modelRoute {
+		return modelRoute{model: "shared", format: "responses", id: r.ID, generation: r.Generation}
+	}
+	unchanged, err := c.findEngine(pin(initial[1]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Formats = []string{"openai", "anthropic"}
+	if err := c.applyProxyBackends([]config.ProxyBackend{b, a}); err != nil {
+		t.Fatal(err)
+	}
+	updated := pins()
+	if updated[0].ID != initial[1].ID || updated[0].Generation != initial[1].Generation || updated[1].ID != initial[0].ID || updated[1].Generation == initial[0].Generation {
+		t.Fatalf("expected only the changed proxy to rotate: before=%+v after=%+v", initial, updated)
+	}
+	if got, err := c.findEngine(pin(initial[1])); err != nil || got != unchanged {
+		t.Fatalf("unchanged proxy lost its alternate engine: %v", err)
+	}
+	if _, err := c.findEngine(pin(initial[0])); err == nil {
+		t.Fatal("obsolete protocol pin remained dispatchable")
+	}
+	a.APIKey = "replacement"
+	if err := c.applyProxyBackends([]config.ProxyBackend{b, a}); err != nil {
+		t.Fatal(err)
+	}
+	rotated := pins()
+	if rotated[0].Generation != initial[1].Generation || rotated[1].Generation == updated[1].Generation {
+		t.Fatalf("credential change rotated the wrong pins: %+v", rotated)
+	}
+}
+
+func TestProxyDispatchSelectsSupplyBeforeProtocol(t *testing.T) {
+	backend := func(name string) config.ProxyBackend {
+		t.Helper()
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/v1/models" {
+				t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			}
+			fmt.Fprint(w, `{"data":[{"id":"shared"}]}`)
+		}))
+		t.Cleanup(s.Close)
+		return config.ProxyBackend{Name: name, Enabled: true, BaseURL: s.URL, APIKey: "fixture", Format: public.FormatOpenAI}
+	}
+	primary, secondary := backend("primary"), backend("secondary")
+	primary.Formats = []string{public.FormatOpenAI, public.FormatResponses}
+	c, err := NewClient(&config.Config{
+		LocalInferenceType: "openai", OpenAIOnly: true, RegisteredModels: []string{"shared"},
+		ProxyBackends: []config.ProxyBackend{primary, secondary},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+
+	for _, tc := range []struct {
+		format  string
+		id      string
+		wantErr bool
+	}{
+		{format: public.FormatOpenAI, id: "primary"},
+		{format: public.FormatResponses, id: "secondary", wantErr: true},
+		{format: public.FormatOpenAI, id: "primary"},
+	} {
+		_, route, err := c.selectEngine(modelRoute{model: "shared", format: tc.format})
+		if (err != nil) != tc.wantErr || route.ID != tc.id {
+			t.Fatalf("format=%s selected route=%+v err=%v, want route=%s err=%t", tc.format, route, err, tc.id, tc.wantErr)
+		}
+	}
+}
+
+func TestProxyModelFormatsAndLivePins(t *testing.T) {
+	var reads atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/models" || r.Header.Get("Authorization") != "Bearer fixture" {
+			t.Errorf("unexpected discovery: %s %s", r.Method, r.URL.Path)
+		}
+		reads.Add(1)
+		fmt.Fprint(w, `{"data":[{"id":"M"},{"id":"m"}]}`)
+	}))
+	defer upstream.Close()
+	b := config.ProxyBackend{Name: "one", APIKey: "fixture", BaseURL: upstream.URL, Enabled: true, Format: "openai", ModelFormats: map[string][]string{"M": {"responses", "anthropic"}}}
+	c, err := NewClient(&config.Config{LocalInferenceType: "openai", OpenAIOnly: true, RegisteredModels: []string{"M", "m"}, ModelPrices: map[string]config.ModelPrice{"M": {Engine: "openai", InputPrice: 3}}, ProxyBackends: []config.ProxyBackend{b}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	pins := func() map[string]public.ChatRoute {
+		t.Helper()
+		out := make(map[string]public.ChatRoute)
+		for _, m := range c.modelsSnapshot() {
+			if len(m.Routes) != 1 || m.Routes[0].Formats != m.UpstreamFormats || m.Routes[0].Format != m.UpstreamFormat || m.Engine != "openai" || (m.Name == "M" && m.IPPM != 3) {
+				t.Fatalf("lost owner, quote or capabilities: %+v", m)
+			}
+			out[m.Name] = m.Routes[0]
+		}
+		return out
+	}
+	initial := pins()
+	if reads.Load() != 1 || initial["M"].Formats != (public.ChatFormats{"responses", "anthropic"}) || initial["m"].Formats != (public.ChatFormats{"openai"}) {
+		t.Fatalf("wrong model advertisement: %+v", initial)
+	}
+	for _, pinned := range []bool{false, true} {
+		for _, tc := range []struct{ model, format, want string }{{"M", "anthropic", "anthropic"}, {"M", "responses", "responses"}, {"M", "openai", ""}, {"m", "responses", ""}, {"m", "openai", "openai"}} {
+			route := modelRoute{model: tc.model, format: tc.format}
+			if pinned {
+				route.id, route.generation = initial[tc.model].ID, initial[tc.model].Generation
+			}
+			engine, err := c.findEngine(route)
+			if (err == nil) != (tc.want != "") || err == nil && engine.Format() != tc.want {
+				t.Errorf("route %+v, wanted %q: %v", route, tc.want, err)
+			}
+		}
+	}
+	b.ModelFormats = map[string][]string{"M": {"anthropic"}}
+	if err := c.applyProxyBackends([]config.ProxyBackend{b}); err != nil {
+		t.Fatal(err)
+	}
+	next := pins()
+	if next["M"].Format != "anthropic" || next["M"].Generation == initial["M"].Generation || next["m"] != initial["m"] {
+		t.Fatalf("wrong pins after update: %+v", next)
+	}
+	if _, err := c.findEngine(modelRoute{model: "M", format: "anthropic", id: initial["M"].ID, generation: initial["M"].Generation}); err == nil {
+		t.Fatal("old model pin survived update")
+	}
+	b.ModelFormats["M"] = []string{" Anthropic ", "anthropic"}
+	if err := c.applyProxyBackends([]config.ProxyBackend{b}); err != nil || reads.Load() != 2 || pins()["M"] != next["M"] {
+		t.Fatalf("equivalent update triggered rediscovery: %v", err)
+	}
+}
+
 func TestFailoverNodePinnedDispatch(t *testing.T) {
 	var calls atomic.Int32
 	oldStarted, release := make(chan struct{}), make(chan struct{})
@@ -179,6 +336,41 @@ func TestFailoverNodePinnedDispatch(t *testing.T) {
 	reject("old-key", "shared", a3)
 	dispatch("new-key", "shared", replacement[0])
 	expect("new-key", replacement[0], replacement[0], "4")
+	if _, err := c.findEngine(modelRoute{model: "shared", format: public.FormatResponses}); err == nil {
+		t.Fatal("unpinned dispatch fell back to an incompatible protocol")
+	}
+	update.ProxyBackends[0].Formats = []string{public.FormatOpenAI, public.FormatResponses}
+	apply()
+	multi := c.modelsSnapshot()[0].Routes
+	if len(multi) != 2 || multi[0].Generation == replacement[0].Generation || multi[1] != replacement[1] {
+		t.Fatalf("format change should rotate only the changed route: %+v", multi)
+	}
+	reject("old-protocols", "shared", replacement[0])
+	engine, actual, err := c.selectEngine(modelRoute{model: "shared", format: public.FormatResponses, id: multi[0].ID, generation: multi[0].Generation})
+	if err != nil || actual != multi[0] || engine.Format() != public.FormatResponses {
+		t.Fatalf("alternate protocol on updated pin: %+v, %v", actual, err)
+	}
+	if changed, err := c.discoverModels(t.Context()); err != nil || changed || !slices.Equal(multi, c.modelsSnapshot()[0].Routes) {
+		t.Fatalf("rediscovery rotated a multi-format pin: %v", err)
+	}
+	update.ProxyBackends[0].BaseURL = upstream.URL + "/v1/"
+	update.ProxyBackends[1].RouteID = b.ID
+	apply()
+	if got := c.modelsSnapshot()[0].Routes; !slices.Equal(multi, got) {
+		t.Fatalf("equivalent desktop URL or public alias rotated pins: before=%+v after=%+v", multi, got)
+	}
+	update.ProxyBackends[0].ModelFormats = map[string][]string{"shared": {"anthropic"}}
+	apply()
+	overridden := c.modelsSnapshot()[0]
+	if len(overridden.Routes) != 2 || overridden.Routes[0].Generation == multi[0].Generation || overridden.Routes[1] != multi[1] || overridden.Engine != "openai" || overridden.CIPPM != 0.75 {
+		t.Fatalf("desktop model override changed owner, price or unrelated pin: %+v", overridden)
+	}
+	reject("old-model-formats", "shared", multi[0])
+	pin := overridden.Routes[0]
+	engine, _, err = c.selectEngine(modelRoute{model: "shared", format: "anthropic", id: pin.ID, generation: pin.Generation})
+	if err != nil || engine.Format() != "anthropic" || pin.Formats != (public.ChatFormats{"anthropic"}) {
+		t.Fatalf("desktop model override failed to replace backend defaults: %+v, %v", pin, err)
+	}
 	update.ProxyBackends[1].RouteID = a.ID
 	apply()
 	if routes := c.modelsSnapshot()[0].Routes; len(routes) != 0 {

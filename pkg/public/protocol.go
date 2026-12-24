@@ -21,7 +21,7 @@ const PING = "ping"
 const PONG = "pong"
 const MAXLATENCE = 30000
 const KEEPALIVE_TIME = 5
-const CHAT_MAX_TIME = 180
+const CHAT_MAX_TIME = 600
 
 const MAX_CHAT_RETRY = 3            // 最大重试次数
 const CHAT_RETRY_BASE_DELAY = 100   // 重试基础延迟(ms)，指数退避

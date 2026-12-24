@@ -138,6 +138,140 @@ func TestResponsesMixedToolTransports(t *testing.T) {
 	}
 }
 
+func TestTranslatedChatStreamUsage(t *testing.T) {
+	const chat = `{"model":"M","stream":true,"messages":[{"role":"user","content":"hi"}]`
+	const usage = `,"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}`
+	for _, tc := range []struct {
+		name, options, counts string
+		wantTrailer, invalid  bool
+	}{
+		{"default", "", usage, true, false},
+		{"empty-options", `,"stream_options":{}`, usage, true, false},
+		{"null-options", `,"stream_options":null`, usage, true, false},
+		{"requested", `,"stream_options":{"include_usage":true}`, usage, true, false},
+		{"disabled", `,"stream_options":{"include_usage":false}`, usage, false, false},
+		{"missing", `,"stream_options":{"include_usage":true}`, "", false, false},
+		{"zero", `,"stream_options":{"include_usage":true}`, `,"usage":{}`, false, false},
+		{"omitted-total", "", `,"usage":{"input_tokens":2,"output_tokens":1}`, true, false},
+		{"explicit-zero-total", "", `,"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":0}`, false, true},
+		{"inconsistent", `,"stream_options":{"include_usage":true}`, `,"usage":{"input_tokens":2,"total_tokens":1}`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := preparedTextPlan(t, public.FormatOpenAI, chat+tc.options+`}`)
+			p.userConv = &format.OpenAIConverter{}
+			x := chatExchange{plan: &p, target: models.ChatCandidate{Format: public.FormatResponses}, upstream: &format.ResponsesConverter{}}
+			c, w := newDirectGin()
+			x.initStream(c)
+			terminal := `{"type":"response.completed","response":{"status":"completed"` + tc.counts + `}}`
+			res := x.chunk(c, []byte(terminal), false, false)
+			if !res.completed || res.usage.invalid != tc.invalid || (res.usage.TotalTokens == 3) != (tc.wantTrailer || tc.name == "disabled") {
+				t.Fatalf("incorrect settlement data: %+v", res)
+			}
+			body := w.Body.String()
+			if strings.Count(body, `"finish_reason":"stop"`) != 1 || strings.Count(body, "data: [DONE]") != 1 || !strings.HasSuffix(body, "data: [DONE]\n\n") {
+				t.Fatalf("incomplete empty answer: %s", body)
+			}
+			if strings.Contains(body, `"choices":[]`) != tc.wantTrailer || strings.Contains(body, `"usage":{`) != tc.wantTrailer || tc.name == "disabled" && strings.Contains(body, `"usage":`) {
+				t.Fatalf("wrong usage visibility: %s", body)
+			}
+		})
+	}
+}
+
+func TestTranslatedInvalidUsage(t *testing.T) {
+	const chat = `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":1,"total_tokens":9,"prompt_tokens_details":{"cached_tokens":10}}}`
+	const responses = `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":8,"output_tokens":1,"total_tokens":7}}`
+	for _, tc := range []struct{ from, to, body string }{
+		{"responses", "openai", responses},
+		{"openai", "responses", chat},
+		{"responses", "anthropic", responses},
+		{"openai", "openai", chat},
+	} {
+		up, err := format.GetConverter(tc.from)
+		if err != nil {
+			t.Fatal(err)
+		}
+		down, err := format.GetConverter(tc.to)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := chatPlan{canonical: &public.CanonicalRequest{Model: "M"}, userFormat: tc.to, userConv: down}
+		x := chatExchange{plan: &p, upstream: up, target: models.ChatCandidate{Format: tc.from}}
+		c, w := newDirectGin()
+		res := x.completeBody(c, []byte(tc.body))
+		if !res.completed || !res.usage.invalid || !strings.Contains(w.Body.String(), `"ok"`) {
+			t.Fatalf("%s to %s: invalid usage changed answer or allowed billing: %+v", tc.from, tc.to, res)
+		}
+		if tc.from == tc.to {
+			if w.Body.String() != tc.body {
+				t.Errorf("rewrote native reply: %s", w.Body)
+			}
+			continue
+		}
+		parsed, err := down.ParseUpstreamResponse(w.Body.Bytes())
+		if err != nil || parsed.Usage.InputTokens != 0 || parsed.Usage.OutputTokens != 0 || parsed.Usage.TotalTokens != 0 || !parsed.Usage.CacheReadMissing {
+			t.Errorf("%s to %s: exposed invalid usage: %s (%v)", tc.from, tc.to, w.Body, err)
+		}
+	}
+}
+
+func TestTranslatedStreamUnavailableUsage(t *testing.T) {
+	for _, to := range []string{public.FormatResponses, public.FormatAnthropic} {
+		for _, tc := range []struct {
+			name, usage string
+			invalid     bool
+		}{
+			{"missing", "", false},
+			{"invalid", `,"usage":{"prompt_tokens":8,"completion_tokens":1,"total_tokens":9,"prompt_tokens_details":{"cached_tokens":10}}`, true},
+		} {
+			t.Run(to+"/"+tc.name, func(t *testing.T) {
+				down, err := format.GetConverter(to)
+				if err != nil {
+					t.Fatal(err)
+				}
+				p := chatPlan{canonical: &public.CanonicalRequest{Model: "M", Stream: true}, userFormat: to, userConv: down}
+				x := chatExchange{plan: &p, upstream: &format.OpenAIConverter{}, target: models.ChatCandidate{Format: public.FormatOpenAI}}
+				c, w := newDirectGin()
+				x.initStream(c)
+				frame := `{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]` + tc.usage + `}`
+				x.chunk(c, []byte(frame), false, false)
+				res := x.chunk(c, nil, true, true)
+				body := w.Body.String()
+				if !res.completed || res.usage.invalid != tc.invalid || res.usage.TotalTokens != 0 || !strings.Contains(body, `"ok"`) {
+					t.Fatalf("unexpected answer or settlement: %+v, %s", res, body)
+				}
+				if to == public.FormatResponses {
+					if !strings.Contains(body, `"type":"response.completed"`) || strings.Contains(body, `"usage":{`) {
+						t.Errorf("expected completed Responses stream without usage: %s", body)
+					}
+				} else if !strings.Contains(body, `"type":"message_stop"`) || strings.Contains(body, `"cache_read_input_tokens"`) || strings.Contains(body, `"input_tokens":8`) {
+					t.Errorf("expected completed Messages stream without a cache sample: %s", body)
+				}
+			})
+		}
+	}
+}
+
+func TestTranslatedChatFailedStream(t *testing.T) {
+	for _, end := range []string{"", `{"type":"response.failed","response":{"status":"failed","usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}}`} {
+		p := preparedTextPlan(t, public.FormatOpenAI, `{"model":"M","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`)
+		p.userConv = &format.OpenAIConverter{}
+		x := chatExchange{plan: &p, target: models.ChatCandidate{Format: public.FormatResponses}, upstream: &format.ResponsesConverter{}}
+		c, w := newDirectGin()
+		x.initStream(c)
+		x.chunk(c, []byte(`{"type":"response.output_text.delta","delta":"partial"}`), false, false)
+		res := x.chunk(c, []byte(end), end == "", false)
+		if res.completed || res.failure.reason == "" || res.usage.TotalTokens != 0 {
+			t.Fatalf("expected failed response: %+v", res)
+		}
+		p.finishFailedStream(c)
+		body := w.Body.String()
+		if !strings.Contains(body, `"content":"partial"`) || strings.Contains(body, `"choices":[]`) || strings.Contains(body, `"usage":{`) || strings.Contains(body, `"finish_reason":"`) || strings.Count(body, "data: [DONE]") != 1 {
+			t.Fatalf("wrong failed termination: %s", body)
+		}
+	}
+}
+
 func TestNativeNodeStreamOutlivesFirstWindow(t *testing.T) {
 	gateway, node := streamSocketPair(t)
 	w := httptest.NewRecorder()
@@ -163,12 +297,10 @@ func TestNativeNodeStreamOutlivesFirstWindow(t *testing.T) {
 		}
 		sent <- node.WriteJSON(public.WSMessage{Type: public.CLOSE, Content: public.ChatStreamDone})
 	}()
-	first, err := reader.readFrame()
-	if err != nil {
-		t.Fatal(err)
-	}
-	attempt := &nodeAttempt{client: &models.Client{ID: "long-stream-node"}}
-	finished := handleChatResponseWithFirst(c, attempt, first, reader)
+	plan := chatPlan{canonical: &public.CanonicalRequest{Stream: true}, userFormat: public.FormatOpenAI, userConv: &format.OpenAIConverter{}}
+	x := chatExchange{plan: &plan, fp: reader.fingerprint, upstream: &format.OpenAIConverter{}, target: models.ChatCandidate{Format: public.FormatOpenAI}}
+	x.initStream(c)
+	finished := x.readNode(c, &nodeAttempt{}, reader).completed
 	if err := <-sent; err != nil {
 		t.Fatal(err)
 	}
@@ -197,16 +329,15 @@ func TestResponsesNodeReadTimeoutAfterPartialOutput(t *testing.T) {
 	}
 	reader := &nodeResponseReader{conn: gateway, fingerprint: "timeout-request", window: 100 * time.Millisecond, totalDeadline: deadline}
 	reader.setWindow(time.Now(), "first frame timeout")
-	first, err := reader.readFrame()
-	if err != nil {
-		t.Fatal(err)
-	}
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", nil)
 	c.Set("user_id", userID)
-	handleMultiFormatResponse(c, server, reader.fingerprint, clientID, 2, 6, 0, model, first, reader,
-		&format.ResponsesConverter{}, &format.OpenAIConverter{}, public.FormatOpenAI, "vllm")
+	plan := chatPlan{canonical: &public.CanonicalRequest{Model: model, Stream: true}, userFormat: public.FormatResponses, userConv: &format.ResponsesConverter{}, selection: models.ChatSelection{UserID: userID}}
+	x := chatExchange{plan: &plan, fp: reader.fingerprint, upstream: &format.OpenAIConverter{}, legacy: true,
+		target: models.ChatCandidate{Format: public.FormatOpenAI, BackendID: clientID, Node: &models.Client{ID: clientID}, Quote: models.ChatPrice{IPPM: 2, OPPM: 6}}}
+	x.initStream(c)
+	x.finishLegacy(c, server, false, x.readNode(c, &nodeAttempt{}, reader))
 
 	body := w.Body.String()
 	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/event-stream" || !w.Flushed {

@@ -2,6 +2,8 @@ package models
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +13,206 @@ import (
 	configs "star-fire/config"
 	"star-fire/pkg/public"
 )
+
+func TestUnifiedAffinitySelection(t *testing.T) {
+	s := &Server{}
+	cs := []ChatCandidate{
+		{Key: "A", BackendID: "direct:A", Direct: &DirectBackend{MaxConns: 10}},
+		{Key: "B", BackendID: "direct:B", Direct: &DirectBackend{Priority: 2, MaxConns: 10}},
+		{Key: "C", BackendID: "C", Node: &Client{ID: "C"}},
+	}
+	p := ChatSelection{Routing: "stability", UnifiedAffinity: true, AffinityID: "direct:B", AffinityDirect: true}
+	for _, preview := range []bool{false, true} {
+		if s.PickChat(p, cs, preview) != &cs[1] {
+			t.Fatal("lost direct affinity")
+		}
+	}
+	if s.PickChatRetry(p, cs, "C", true) != &cs[2] {
+		t.Fatal("lost explicit retry")
+	}
+	p.AffinityID, p.AffinityDirect = "C", false
+	if s.PickChat(p, cs, false) != &cs[2] {
+		t.Fatal("personal binding displaced by direct")
+	}
+	p.Routing = "cost"
+	cs[1].Quote.IPPM, cs[2].Quote.IPPM = 1, 2
+	if s.PickChat(p, cs, false) != &cs[0] {
+		t.Fatal("personal exceeded cheapest layer")
+	}
+	p.AffinityID, p.AffinityDirect = "direct:B", true
+	if s.PickChat(p, cs, false) != &cs[0] {
+		t.Fatal("direct exceeded cheapest layer")
+	}
+}
+
+func TestUnifiedAffinityFallbackSelection(t *testing.T) {
+	s := &Server{}
+	for _, kind := range []string{"personal", "direct"} {
+		t.Run(kind, func(t *testing.T) {
+			cs := []ChatCandidate{
+				{Key: "direct:C", BackendID: "direct:C", Direct: &DirectBackend{MaxConns: 10}},
+				{Key: "personal:B/r", BackendID: "B", RouteID: "r", Generation: "v1", Node: &Client{ID: "B"}, poolLimit: 10},
+				{Key: "direct:A", BackendID: "direct:A", Direct: &DirectBackend{Priority: 3, MaxConns: 10}},
+			}
+			if kind == "direct" {
+				cs[1] = ChatCandidate{Key: "direct:B", BackendID: "direct:B", Direct: &DirectBackend{Priority: 2, MaxConns: 10, affinityGeneration: "v1"}}
+			}
+			p := ChatSelection{Routing: "stability", UnifiedAffinity: true, SessionKey: "session", AffinityID: "direct:A", AffinityDirect: true, AffinityFallback: cs[1].AffinityTarget().target()}
+			for _, preview := range []bool{false, true} {
+				if s.PickChat(p, cs, preview) != &cs[2] || s.PickChat(p, cs[:2], preview) != &cs[1] {
+					t.Fatal("expected primary, then exact fallback ahead of C")
+				}
+			}
+			if s.PickChatRetry(p, cs, cs[0].Key, true) != &cs[0] || s.PickChatRetry(p, cs[:2], cs[2].Key, false) != nil {
+				t.Fatal("fallback bypassed the explicit retry pin")
+			}
+			p.UnifiedAffinity = false
+			if s.PickChat(p, cs[:2], false) != &cs[0] {
+				t.Fatal("fallback survived rollback")
+			}
+			p.UnifiedAffinity, p.Routing = true, "cost"
+			cs[1].Quote.IPPM = 2
+			if s.PickChatRetry(p, cs[:2], cs[1].Key, true) != &cs[0] {
+				t.Fatal("fallback bypassed the cheapest layer")
+			}
+			p.Routing = "stability"
+			p.AffinityFallback.Generation = "old"
+			if s.PickChat(p, cs[:2], false) != &cs[0] {
+				t.Fatal("replacement inherited stale affinity")
+			}
+			p.AffinityFallback.Generation = "v1"
+			if kind == "direct" {
+				for range 9 {
+					cs[1].Direct.IncrActive()
+				}
+			} else {
+				cs[1].Node.ActiveConnections = 9
+			}
+			if s.PickChat(p, cs[:2], false) != &cs[0] {
+				t.Fatal("fallback bypassed soft limit")
+			}
+		})
+	}
+}
+
+func TestUnifiedAffinityPersonalSoftLimit(t *testing.T) {
+	old := configs.Config.AffinitySoftLimitRate
+	configs.Config.AffinitySoftLimitRate = 0.9
+	t.Cleanup(func() { configs.Config.AffinitySoftLimitRate = old })
+	s := &Server{}
+	for _, tc := range []struct {
+		capacity int
+		active   int32
+		keep     bool
+	}{{2, 1, true}, {5, 4, true}, {10, 9, false}} {
+		cs := []ChatCandidate{
+			{BackendID: "direct:C", Direct: &DirectBackend{MaxConns: 10}},
+			{BackendID: "B", Node: &Client{ID: "B", ActiveConnections: tc.active}, poolLimit: tc.capacity},
+		}
+		primary := ChatSelection{Routing: "stability", UnifiedAffinity: true, AffinityID: "B"}
+		backup := ChatSelection{Routing: "stability", UnifiedAffinity: true, AffinityID: "A", AffinityFallback: cs[1].AffinityTarget().target()}
+		want := &cs[0]
+		if tc.keep {
+			want = &cs[1]
+		}
+		for _, p := range []ChatSelection{primary, backup} {
+			for _, preview := range []bool{false, true} {
+				if got := s.PickChat(p, cs, preview); got != want {
+					t.Errorf("active=%d/%d primary=%s preview=%t: got %+v, want %s", tc.active, tc.capacity, p.AffinityID, preview, got, want.BackendID)
+				}
+			}
+		}
+	}
+}
+
+func TestUnifiedAffinityDirectHRW(t *testing.T) {
+	s := &Server{}
+	var pool []ChatCandidate
+	for _, id := range []string{"gpu-01", "gpu-02", "gpu-03", "gpu-04", "backup"} {
+		key := "direct:" + id
+		pool = append(pool, ChatCandidate{Key: key, BackendID: key, Direct: &DirectBackend{ID: id, MaxConns: 10}})
+	}
+	pool[4].Direct.Priority = 1
+	reversed := slices.Clone(pool)
+	slices.Reverse(reversed)
+	counts := map[string]int{}
+	p := ChatSelection{UserID: "same-user", Model: "M", UnifiedAffinity: true, Routing: "stability"}
+	for i := range 512 {
+		p.SessionKey = fmt.Sprintf("session-%d", i)
+		winner := s.PickChat(p, pool, false)
+		if got := s.PickChat(p, reversed, true); got.Key != winner.Key {
+			t.Fatalf("preview changed with inventory order: %s vs %s", got.Key, winner.Key)
+		}
+		if got := s.PickChat(p, pool[1:], false); winner.Key != pool[0].Key && got.Key != winner.Key {
+			t.Fatalf("removing an unrelated backend moved %s to %s", winner.Key, got.Key)
+		}
+		counts[winner.Key]++
+	}
+	for _, c := range pool[:4] {
+		if n := counts[c.Key]; n < 64 || n > 192 || counts[pool[4].Key] != 0 {
+			t.Fatalf("unexpected session distribution: %v", counts)
+		}
+	}
+}
+
+func TestUnifiedAffinityDirectHRWConstraints(t *testing.T) {
+	s := &Server{}
+	p := ChatSelection{Routing: "balanced", UnifiedAffinity: true, SessionKey: "session"}
+	cs := []ChatCandidate{
+		{Key: "direct:A", BackendID: "direct:A", Direct: &DirectBackend{ID: "A", MaxConns: 10}},
+		{Key: "direct:B", BackendID: "direct:B", Direct: &DirectBackend{ID: "B", MaxConns: 10}},
+	}
+	first := s.PickChat(p, cs, true)
+	other := &cs[0]
+	if first == other {
+		other = &cs[1]
+	}
+	first.Direct.IncrActive()
+	if s.PickChat(p, cs, false) != first {
+		t.Fatal("a small load change moved the session")
+	}
+	legacy := p
+	legacy.UnifiedAffinity = false
+	noKey := p
+	noKey.SessionKey = ""
+	if s.PickChat(legacy, cs, false) != other || s.PickChat(noKey, cs, false) != other {
+		t.Fatal("disabled or unidentifiable session bypassed load balancing")
+	}
+	p.AffinityID, p.AffinityDirect = other.BackendID, true
+	if s.PickChat(p, cs, false) != other || s.PickChatRetry(p, cs, first.Key, false) != first {
+		t.Fatal("lost affinity or explicit retry precedence")
+	}
+	p.AffinityID = first.BackendID
+	for range 8 {
+		first.Direct.IncrActive()
+	}
+	if s.PickChat(p, cs, false) != other {
+		t.Fatal("hash selected a soft-limited backend")
+	}
+	p.Routing = "cost"
+	first.Quote.IPPM = 1
+	if s.PickChatRetry(p, cs, first.Key, true) != other {
+		t.Fatal("escaped the cheapest layer")
+	}
+}
+
+func TestUnifiedAffinityExactEngine(t *testing.T) {
+	s := &Server{}
+	n := &Client{ID: "n"}
+	cs := []ChatCandidate{
+		{BackendID: "direct:A", Direct: &DirectBackend{MaxConns: 1}},
+		{BackendID: n.ID, Node: n, RouteID: "other", Generation: "v1"},
+		{BackendID: n.ID, Node: n, RouteID: "original", Generation: "v1"},
+	}
+	p := ChatSelection{Routing: "stability", UnifiedAffinity: true, AffinityID: n.ID, AffinityRoute: "original", AffinityGeneration: "v1"}
+	if s.PickChat(p, cs, true) != &cs[2] {
+		t.Fatal("lost eligible pinned route behind another engine")
+	}
+	cs[2].Generation = "v2"
+	if s.PickChat(p, cs, false) != &cs[0] {
+		t.Fatal("a different engine inherited the old pin over a healthy Direct")
+	}
+}
 
 func TestChatEngineTurnsAndPreview(t *testing.T) {
 	old := configs.Config.LBHRWSubsetSize
@@ -100,6 +302,35 @@ func TestChatPreviewRouting(t *testing.T) {
 	}
 }
 
+func TestChatLegacyPersonalTolerance(t *testing.T) {
+	s := newM2Server(t)
+	n := m2Client("node", 1, 1)
+	n.ControlConn = &websocket.Conn{}
+	s.clients.Store(map[string]map[string]*Client{"m1": {n.ID: n}})
+	p := ChatSelection{Model: "m1", Routing: "cost", Cap: ChatPrice{1, 1, 0}, MaxLatency: 50, MinStability: .5}
+	for _, tc := range []struct {
+		latency   int
+		stability float64
+		want      bool
+	}{{50, .5, true}, {51, .5, false}, {50, .4, false}} {
+		n.Latency = tc.latency
+		n.SetCachedScores(tc.stability, .9)
+		if got, _ := s.PickLegacyChat(p, nil, nil); (got == n) != tc.want {
+			t.Errorf("cost pick ignored tolerance: %+v", tc)
+		}
+		if got := s.ResolveChatAffinity(AffinityEntry{ClientID: n.ID}, p); (got == n) != tc.want {
+			t.Errorf("affinity ignored tolerance: %+v", tc)
+		}
+		m := s.ReserveLegacyChat(p, n)
+		if m != nil {
+			n.ReleaseConnection()
+		}
+		if (m != nil) != tc.want || n.GetActiveConnections() != 0 {
+			t.Errorf("reservation ignored tolerance or leaked capacity: %+v", tc)
+		}
+	}
+}
+
 func TestChatConcurrentReservations(t *testing.T) {
 	old := configs.Config.NormalMaxConnections
 	configs.Config.NormalMaxConnections = 5
@@ -109,7 +340,7 @@ func TestChatConcurrentReservations(t *testing.T) {
 	a.ControlConn, b.ControlConn = &websocket.Conn{}, &websocket.Conn{}
 	b.MaxConnectionsOverride = 3
 	s.clients.Store(map[string]map[string]*Client{"m1": {a.ID: a, b.ID: b}})
-	candidate := ChatCandidate{Node: b, Model: b.Models[0], Quote: ChatPrice{1, 1, 0}}
+	candidate := ChatCandidate{Node: b, Model: b.Models[0], Quote: ChatPrice{1, 1, 0}, Format: public.FormatOpenAI, Formats: public.ChatFormats{public.FormatOpenAI}}
 
 	// Hold A inside its final inventory check while independent requests compete for B.
 	var wg sync.WaitGroup

@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/sashabaranov/go-openai"
 	"gorm.io/gorm"
 )
@@ -182,7 +183,7 @@ func NewServer() *Server {
 }
 
 // runAffinityStatsLogger 每分钟打印亲和聚合计数（单行，不刷屏）。
-// 计数为上一分钟增量：命中/回迁/逐出/实测失效删除 + 当前条目数。
+// hits 为查表命中；successful_hits 为统一亲和原绑定完整成功，两者均为上一分钟增量。
 func (s *Server) runAffinityStatsLogger() {
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
@@ -191,8 +192,9 @@ func (s *Server) runAffinityStatsLogger() {
 			return
 		}
 		st := s.Affinity.Stats()
-		log.Printf("[affinity] entries=%d hits=%d rebinds=%d evictions=%d miss_deletes=%d",
-			s.Affinity.Len(), st.Hits, st.Rebinds, st.Evictions, st.MissDeletes)
+		log.Printf("[affinity] entries=%d hits=%d rebinds=%d evictions=%d miss_deletes=%d successful_hits=%d temporary_fallbacks=%d recoveries=%d promotions=%d",
+			s.Affinity.Len(), st.Hits, st.Rebinds, st.Evictions, st.MissDeletes,
+			st.SuccessfulHits, st.TemporaryFallbacks, st.Recoveries, st.Promotions)
 	}
 }
 
@@ -331,13 +333,9 @@ func (s *Server) notifyLatencyExceeded(c *Client, model string) {
 	}
 }
 
-// priceEligible returns a Predicate that passes only clients whose model price is within
-// the user-configured caps. math.MaxFloat64 caps mean "no restriction".
-func priceEligible(cap ChatPrice) Predicate {
-	return func(c *Client, model string) bool {
-		m := c.ModelSnapshot(model)
-		return m != nil && cap.Allows(ChatPrice{m.IPPM, m.OPPM, m.CIPPM})
-	}
+func (p *ChatSelection) eligibleOffer(c *Client, model string) bool {
+	m := c.ModelSnapshot(model)
+	return validChatModel(m) && p.Cap.Allows(ChatPrice{m.IPPM, m.OPPM, m.CIPPM})
 }
 
 // The predicate is a hint for selection. ReserveClient enforces the limit at dispatch.
@@ -486,8 +484,6 @@ func (s *Server) eligibleClients(p ChatSelection, excludeIDs map[string]bool, mi
 	// Predicate phase.
 	// Connection teardown and model updates remove entries from the registry.
 	// Additional predicates (price, capacity, geo …) are applied to the survivors.
-	extraPredicates = append([]Predicate{priceEligible(p.Cap)}, extraPredicates...)
-
 	var eligible []*Client
 	for id, c := range snapshot {
 		if excludeIDs != nil && excludeIDs[id] {
@@ -501,6 +497,9 @@ func (s *Server) eligibleClients(p ChatSelection, excludeIDs map[string]bool, mi
 			if c.IsOnline() && c.GetLatency() >= configs.Config.MaxLatency*1000 {
 				s.notifyLatencyExceeded(c, model)
 			}
+			continue
+		}
+		if !p.eligibleOffer(c, model) {
 			continue
 		}
 		pass := true
@@ -1055,14 +1054,14 @@ func (s *Server) DirectBackendViews(model string) []DirectBackendView {
 	s.directBackendsMu.RUnlock()
 	views := make([]DirectBackendView, 0, len(backends))
 	for _, backend := range backends {
-		ippm, oppm, cippm, priced := backend.PriceFor(model)
+		quote, formats, priced := backend.modelOffer(model)
 		maxConns := backend.MaxConns
 		if maxConns <= 0 {
 			maxConns = 1
 		}
 		views = append(views, DirectBackendView{
-			ID: backend.ID, Name: backend.Name, Format: backend.Format, Priority: backend.Priority,
-			IPPM: ippm, OPPM: oppm, CIPPM: cippm, Priced: priced,
+			ID: backend.ID, Name: backend.Name, Format: formats[0], Formats: formats, Priority: backend.Priority,
+			IPPM: quote.IPPM, OPPM: quote.OPPM, CIPPM: quote.CIPPM, Priced: priced,
 			Healthy: backend.IsHealthy(), InCooldown: backend.InCooldown(), ActiveConns: backend.GetActive(), MaxConns: maxConns,
 			HealthLatencyMs: backend.GetLatencyEMA(), TTFTMs: math.Float64frombits(atomic.LoadUint64(&backend.TTFTEMA)),
 			ResponseLatencyMs: math.Float64frombits(atomic.LoadUint64(&backend.ResponseEMA)),
@@ -1214,10 +1213,6 @@ func (s *Server) LoadDirectBackends() error {
 		if !b.Enabled {
 			continue
 		}
-		if b.Format != "" && b.Format != "openai" {
-			log.Printf("direct backend %s: format %q not supported in M1, skipped", b.ID, b.Format)
-			continue
-		}
 		if s.directPools[b.ID] == nil {
 			s.directPools[b.ID] = new(int32)
 		}
@@ -1227,12 +1222,19 @@ func (s *Server) LoadDirectBackends() error {
 			atomic.StoreInt64(&b.CooldownUntil, atomic.LoadInt64(&old.CooldownUntil))
 			atomic.StoreUint64(&b.LatencyEMA, atomic.LoadUint64(&old.LatencyEMA))
 			atomic.StoreInt32(&b.Healthy, atomic.LoadInt32(&old.Healthy))
-			atomic.StoreUint64(&b.CacheHitEMA, atomic.LoadUint64(&old.CacheHitEMA))
+			if b.BaseURL == old.BaseURL && b.APIKey == old.APIKey {
+				b.affinityGeneration = old.affinityGeneration
+				b.cachePool = old.cacheCounter()
+			}
 			atomic.StoreUint64(&b.ReliabilityEMA, atomic.LoadUint64(&old.ReliabilityEMA))
 			atomic.StoreUint64(&b.TTFTEMA, atomic.LoadUint64(&old.TTFTEMA))
 			atomic.StoreUint64(&b.ResponseEMA, atomic.LoadUint64(&old.ResponseEMA))
 		} else {
 			b.SetHealthy(true) // 初始乐观，健康检查会纠正
+		}
+		if b.affinityGeneration == "" {
+			b.affinityGeneration = uuid.NewString()
+			b.cachePool = new(cacheHitEMA)
 		}
 		for _, mod := range b.Models {
 			if mod == nil || mod.Name == "" {
@@ -1342,13 +1344,17 @@ func (s *Server) pickDirect(p ChatSelection, exclude map[string]bool) *DirectBac
 			reasons = append(reasons, fmt.Sprintf("%s:at-capacity(%d/%d)", b.ID, b.GetActive(), maxc))
 			continue
 		}
-		ippm, oppm, cippm, ok := b.PriceFor(model)
+		quote, _, ok := b.modelOffer(model)
 		if !ok {
 			reasons = append(reasons, b.ID+":no-price-for-model")
 			continue
 		}
-		if !p.Cap.Allows(ChatPrice{ippm, oppm, cippm}) {
-			reasons = append(reasons, fmt.Sprintf("%s:price-exceeds-cap(%.2f/%.2f/%.2f>cap)", b.ID, ippm, oppm, cippm))
+		if !p.Cap.Allows(quote) {
+			reasons = append(reasons, fmt.Sprintf("%s:price-exceeds-cap(%.2f/%.2f/%.2f>cap)", b.ID, quote.IPPM, quote.OPPM, quote.CIPPM))
+			continue
+		}
+		if !directLatencyPredicate(p.MaxLatency, p.Stream)(b) {
+			reasons = append(reasons, b.ID+":latency-exceeds-cap")
 			continue
 		}
 		load := float64(b.GetActive()) / float64(maxc)
@@ -1362,8 +1368,7 @@ func (s *Server) pickDirect(p ChatSelection, exclude map[string]bool) *DirectBac
 	return best
 }
 
-// costPrice 计算候选的近似单价（P2 前用名义 IPPM/OPPM 权重）。
-// 单价 = IPPM×0.7 + OPPM×0.3。P2 落地后换 IPPM×(1−h)+CIPPM×h。
+// costPrice 使用输入和输出报价分层。缓存价帽单独校验，亲和与实测命中率不能跨层。
 func costPrice(ippm, oppm float64) float64 {
 	return ippm*0.7 + oppm*0.3
 }
@@ -1383,14 +1388,23 @@ func (s *Server) PickCheapest(model, userID string, exclude map[string]bool) (*C
 
 func (s *Server) pickCheapest(p ChatSelection, exclude map[string]bool, affinity *Client) (*Client, *DirectBackend) {
 	model := p.Model
-	clients := s.eligibleClients(p, exclude, 0, nil)
+	clients := s.eligibleClients(p, exclude, 0, tolerancePredicates(p.MaxLatency, p.MinStability))
 	var directList []*DirectBackend
 	if p.Direct {
 		s.directBackendsMu.RLock()
 		directList = s.directBackends[model]
 		s.directBackendsMu.RUnlock()
 	}
-	var backends []*DirectBackend
+	type cand struct {
+		price float64
+		c     *Client
+		b     *DirectBackend
+	}
+	var cands []cand
+	for _, c := range clients {
+		ippm, oppm, _ := clientPrice(c, model)
+		cands = append(cands, cand{price: costPrice(ippm, oppm), c: c})
+	}
 	for _, b := range directList {
 		if exclude["direct:"+b.ID] || !b.IsHealthy() || b.InCooldown() {
 			continue
@@ -1402,27 +1416,11 @@ func (s *Server) pickCheapest(p ChatSelection, exclude map[string]bool, affinity
 		if int(b.GetActive()) >= maxc {
 			continue
 		}
-		ippm, oppm, cippm, ok := b.PriceFor(model)
-		if !ok || !p.Cap.Allows(ChatPrice{ippm, oppm, cippm}) {
+		quote, _, ok := b.modelOffer(model)
+		if !ok || !p.Cap.Allows(quote) || !directLatencyPredicate(p.MaxLatency, p.Stream)(b) {
 			continue
 		}
-		backends = append(backends, b)
-	}
-
-	// 合并候选，按单价升序
-	type cand struct {
-		price float64
-		c     *Client
-		b     *DirectBackend
-	}
-	var cands []cand
-	for _, c := range clients {
-		ippm, oppm, _ := clientPrice(c, model)
-		cands = append(cands, cand{price: costPrice(ippm, oppm), c: c})
-	}
-	for _, b := range backends {
-		ippm, oppm, _, _ := b.PriceFor(model)
-		cands = append(cands, cand{price: costPrice(ippm, oppm), b: b})
+		cands = append(cands, cand{price: costPrice(quote.IPPM, quote.OPPM), b: b})
 	}
 	if len(cands) == 0 {
 		return nil, nil
@@ -1541,10 +1539,8 @@ func (s *Server) directHealthCheckOnce(timeout time.Duration) {
 			b.SetHealthy(false)
 			continue
 		}
-		if b.APIKey != "" {
-			req.Header.Set("Authorization", "Bearer "+b.APIKey)
-		}
-		client := &http.Client{Timeout: timeout}
+		b.SetAuth(req.Header, b.ChatFormats()[0])
+		client := &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 		start := time.Now()
 		resp, err := client.Do(req)
 		if err != nil {
@@ -1613,10 +1609,10 @@ func (s *Server) ResolveChatAffinity(entry AffinityEntry, p ChatSelection) *Clie
 	if configs.Config.LBCooldownEnabled && c.InCooldown() {
 		return nil
 	}
-	if !clientHealthy(c, model) {
+	if !clientHealthy(c, model) || !p.withinTolerance(c) {
 		return nil
 	}
-	if !priceEligible(p.Cap)(c, model) {
+	if !p.eligibleOffer(c, model) {
 		return nil
 	}
 	// 软限流：粘性请求不把 client 顶满
@@ -1859,18 +1855,6 @@ func isEmbeddingModelName(modelName string) bool {
 		"text-similarity-curie-001",
 		"text-similarity-babbage-001",
 		"text-similarity-ada-001",
-		"text-search-ada-doc-001",
-		"text-search-ada-query-001",
-		"text-search-babbage-doc-001",
-		"text-search-babbage-query-001",
-		"text-search-curie-doc-001",
-		"text-search-curie-query-001",
-		"text-search-davinci-doc-001",
-		"text-search-davinci-query-001",
-		"code-search-ada-code-001",
-		"code-search-ada-text-001",
-		"code-search-babbage-code-001",
-		"code-search-babbage-text-001",
 
 		// BGE (BAAI General Embedding) models
 		"bge-large-en",
@@ -1921,8 +1905,11 @@ func isEmbeddingModelName(modelName string) bool {
 	}
 
 	// 关键词匹配（增加BGE相关关键词）
-	embeddingKeywords := []string{"embed", "embedding", "similarity", "search", "bge", "reranker"}
+	embeddingKeywords := []string{"embed", "similarity", "bge", "reranker"}
 	modelLower := strings.ToLower(modelName)
+	if public.IsSearchEmbedding(modelLower) {
+		return true
+	}
 	for _, keyword := range embeddingKeywords {
 		if strings.Contains(modelLower, keyword) {
 			return true

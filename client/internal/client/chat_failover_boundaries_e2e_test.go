@@ -242,15 +242,16 @@ func TestFailoverE2ERateLimitRecovery(t *testing.T) {
 }
 
 func TestFailoverE2EReplaySafety(t *testing.T) {
-	for _, tc := range []struct{ path, format, field string }{
-		{"responses", "responses", `"previous_response_id":"resp_A"`},
-		{"messages", "anthropic", `"tools":[{"type":"web_search_20250305","name":"web_search"}]`},
+	for _, tc := range []struct{ name, path, format, fields string }{
+		{"responses", "responses", "responses", `"input":"hello","previous_response_id":"resp_A"`},
+		{"item-reference", "responses", "responses", `"input":[{"type":"item_reference","id":"msg_1"},{"role":"user","content":"hello"}]`},
+		{"messages", "messages", "anthropic", `"max_tokens":32,"messages":[{"role":"user","content":"hello"}],"tools":[{"type":"web_search_20250305","name":"web_search"}]`},
 	} {
-		t.Run(tc.path, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			f := newFailoverFixture(t)
 			f.nativeNode("A", tc.format, quoteA, cutUpstream)
 			f.nativeNode("B", tc.format, quoteB, chatSuccess)
-			req := strings.TrimSuffix(requestBody(tc.path, true), "}") + "," + tc.field + "}"
+			req := `{"model":"M","stream":true,` + tc.fields + "}"
 			assertPublicError(t, f.post(tc.path, req, 502), tc.path, "upstream_result_unknown")
 			f.sequence("A")
 			f.ledger("", 0)

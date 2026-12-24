@@ -82,8 +82,7 @@ type Client struct {
 	// P0: 熔断冷却截止时间（unix 纳秒，0=无冷却）
 	CooldownUntil int64 `json:"-" gorm:"-"`
 
-	// P2: 实测 cache 命中率 EMA（float64bits 原子；仅用于 tiebreak 与 cost 有效单价，不进 perfScore）
-	CacheHitEMA uint64 `json:"-" gorm:"-"`
+	cacheHit cacheHitEMA
 }
 
 // A pin identifies a single quote. If even one retained route still has its
@@ -266,35 +265,35 @@ func (c *Client) MarshalJSON() ([]byte, error) {
 	return json.Marshal((*view)(c))
 }
 
-// UpdateCacheHit 以 EMA(alpha=0.2) 更新实测命中率，h ∈ [0,1]。
-func (c *Client) UpdateCacheHit(h float64) {
-	if h < 0 {
-		h = 0
+// Store bits+1 to reserve zero for uninitialized, even when the first sample is 0%.
+type cacheHitEMA struct{ bits uint64 }
+
+func (e *cacheHitEMA) update(h float64) {
+	if math.IsNaN(h) {
+		return
 	}
-	if h > 1 {
-		h = 1
-	}
-	const alpha = 0.2
+	h = max(0, min(1, h))
 	for {
-		old := atomic.LoadUint64(&c.CacheHitEMA)
-		if old == 0 {
-			if atomic.CompareAndSwapUint64(&c.CacheHitEMA, 0, math.Float64bits(h)) {
-				return
-			}
-			continue
+		old := atomic.LoadUint64(&e.bits)
+		next := h
+		if old != 0 {
+			next = 0.2*h + 0.8*math.Float64frombits(old-1)
 		}
-		prev := math.Float64frombits(old)
-		next := alpha*h + (1-alpha)*prev
-		if atomic.CompareAndSwapUint64(&c.CacheHitEMA, old, math.Float64bits(next)) {
+		if atomic.CompareAndSwapUint64(&e.bits, old, math.Float64bits(next)+1) {
 			return
 		}
 	}
 }
 
-// GetCacheHitEMA 返回当前 EMA（未初始化返回 0）。
-func (c *Client) GetCacheHitEMA() float64 {
-	return math.Float64frombits(atomic.LoadUint64(&c.CacheHitEMA))
+func (e *cacheHitEMA) value() float64 {
+	if v := atomic.LoadUint64(&e.bits); v != 0 {
+		return math.Float64frombits(v - 1)
+	}
+	return 0
 }
+
+func (c *Client) UpdateCacheHit(h float64) { c.cacheHit.update(h) }
+func (c *Client) GetCacheHitEMA() float64  { return c.cacheHit.value() }
 
 // IncrActiveConnections 原子增加当前处理请求数
 func (c *Client) IncrActiveConnections() {
@@ -678,26 +677,21 @@ func NewClientFingerprintDB(db *gorm.DB) *ClientFingerprintDB {
 }
 
 func (cfdb *ClientFingerprintDB) SaveFingerprint(fingerprint, clientID, status string) error {
-	cf := &ClientFingerprint{
-		Fingerprint: fingerprint,
-		ClientID:    clientID,
-		Status:      status,
-	}
-	return cfdb.db.Save(cf).Error
+	return cfdb.upsert(fingerprint, clientID, status, "client_id", "status")
 }
 
 func (cfdb *ClientFingerprintDB) UpdateFingerprint(fingerprint, clientID, status string) error {
-	cf := &ClientFingerprint{
-		Fingerprint: fingerprint,
-		ClientID:    clientID,
-		Status:      status,
-	}
-	result := cfdb.db.Where("fingerprint = ?", fingerprint).FirstOrCreate(cf)
-	if result.Error != nil {
-		return result.Error
-	}
-	return cfdb.db.Model(cf).Update("status", status).Error
+	// A status transition may recreate a missing row, but never reassign an existing one.
+	return cfdb.upsert(fingerprint, clientID, status, "status")
 }
+
+func (cfdb *ClientFingerprintDB) upsert(fingerprint, clientID, status string, columns ...string) error {
+	return cfdb.db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "fingerprint"}},
+		DoUpdates: clause.AssignmentColumns(columns),
+	}).Create(&ClientFingerprint{Fingerprint: fingerprint, ClientID: clientID, Status: status}).Error
+}
+
 func (cfdb *ClientFingerprintDB) DeleteFingerprint(fingerprint string) error {
 	return cfdb.db.Where("fingerprint = ?", fingerprint).Delete(&ClientFingerprint{}).Error
 }

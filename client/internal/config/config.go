@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"star-fire/pkg/public"
 )
 
 const IPPM_MAX = 3.99
@@ -26,12 +28,14 @@ type ModelPrice struct {
 }
 
 type ProxyBackend struct {
-	Name    string `json:"name"`
-	RouteID string `json:"route_id,omitempty"` // Optional public alias, never derived from the endpoint or credentials.
-	BaseURL string `json:"base_url"`
-	APIKey  string `json:"api_key"`
-	Format  string `json:"format"` // openai | anthropic | responses，默认 openai
-	Enabled bool   `json:"enabled"`
+	Name         string              `json:"name"`
+	RouteID      string              `json:"route_id,omitempty"` // Optional public alias, never derived from the endpoint or credentials.
+	BaseURL      string              `json:"base_url"`
+	APIKey       string              `json:"api_key"`
+	Format       string              `json:"format"`                  // Primary protocol for discovery and legacy peers; defaults to openai.
+	Formats      []string            `json:"formats,omitempty"`       // Ordered protocols, including the primary, for multi-format proxies.
+	ModelFormats map[string][]string `json:"model_formats,omitempty"` // Exact model ID; replaces the backend defaults.
+	Enabled      bool                `json:"enabled"`
 }
 
 func (backend ProxyBackend) PublicRouteID() string {
@@ -61,29 +65,68 @@ func (backend ProxyBackend) Usable() bool {
 	return backend.Enabled && strings.TrimSpace(backend.BaseURL) != "" && strings.TrimSpace(backend.APIKey) != ""
 }
 
-func (backend *ProxyBackend) UnmarshalJSON(data []byte) error {
-	type proxyBackendJSON struct {
-		Name    string `json:"name"`
-		RouteID string `json:"route_id"`
-		BaseURL string `json:"base_url"`
-		APIKey  string `json:"api_key"`
-		Format  string `json:"format"`
-		Enabled *bool  `json:"enabled"`
+// Normalized returns an independent configuration snapshot for a proxy engine.
+func (backend ProxyBackend) Normalized() (ProxyBackend, error) {
+	formats, err := public.NormalizeChatFormats(backend.Format, backend.Formats)
+	if err != nil {
+		return ProxyBackend{}, err
 	}
-	var decoded proxyBackendJSON
+	backend.Format, backend.Formats = formats[0], nil
+	if len(formats) > 1 {
+		backend.Formats = formats
+	}
+	overrides := backend.ModelFormats
+	backend.ModelFormats = nil
+	if len(overrides) > 0 {
+		backend.ModelFormats = make(map[string][]string, len(overrides))
+		for model, names := range overrides {
+			if model == "" || strings.TrimSpace(model) != model || len(names) == 0 {
+				return ProxyBackend{}, fmt.Errorf("model_formats[%q] requires a model ID and at least one format", model)
+			}
+			normalized, err := public.NormalizeChatFormats("", names)
+			if err != nil {
+				return ProxyBackend{}, fmt.Errorf("model_formats[%q]: %w", model, err)
+			}
+			backend.ModelFormats[model] = normalized
+		}
+	}
+	return backend, nil
+}
+
+// NormalizeProxyBackends snapshots both the list and each protocol selection for live updates.
+func NormalizeProxyBackends(backends []ProxyBackend) ([]ProxyBackend, error) {
+	out := slices.Clone(backends)
+	for i, backend := range backends {
+		normalized, err := backend.Normalized()
+		if err != nil {
+			return nil, fmt.Errorf("proxy_backends[%d]: %w", i, err)
+		}
+		out[i] = normalized
+	}
+	return out, nil
+}
+
+type proxyBackendJSON ProxyBackend
+
+func (backend *ProxyBackend) UnmarshalJSON(data []byte) error {
+	decoded := proxyBackendJSON{Enabled: true}
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		return err
 	}
-	backend.Name = decoded.Name
-	backend.RouteID = decoded.RouteID
-	backend.BaseURL = decoded.BaseURL
-	backend.APIKey = decoded.APIKey
-	backend.Format = decoded.Format
-	if backend.Format == "" {
-		backend.Format = "openai"
+	normalized, err := ProxyBackend(decoded).Normalized()
+	if err != nil {
+		return err
 	}
-	backend.Enabled = decoded.Enabled == nil || *decoded.Enabled
+	*backend = normalized
 	return nil
+}
+
+func (backend ProxyBackend) MarshalJSON() ([]byte, error) {
+	normalized, err := backend.Normalized()
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(proxyBackendJSON(normalized))
 }
 
 // UnmarshalJSON 支持字符串或数字格式的价格字段
@@ -286,6 +329,9 @@ func ValidateConfig(cfg *Config) error {
 		return fmt.Errorf("-ollama-capacity 需要启用 Ollama 引擎")
 	}
 
+	if _, err := NormalizeProxyBackends(cfg.ProxyBackends); err != nil {
+		return err
+	}
 	requiresProxy := cfg.LocalInferenceType == "openai" || (cfg.LocalInferenceType == "all" && cfg.OpenAIOnly)
 	if requiresProxy && !slices.ContainsFunc(cfg.ConfiguredProxyBackends(), ProxyBackend.Usable) {
 		return fmt.Errorf("请在配置文件的 proxy_backends 中至少启用一个同时包含 base_url 和 api_key 的代理后端")
@@ -307,7 +353,7 @@ func (cfg *Config) ConfiguredProxyBackends() []ProxyBackend {
 	if cfg.ProxyBackends != nil || cfg.OpenAIKey == "" || cfg.OpenAIBaseURL == "" {
 		return cfg.ProxyBackends
 	}
-	return []ProxyBackend{{BaseURL: cfg.OpenAIBaseURL, APIKey: cfg.OpenAIKey, Enabled: true}}
+	return []ProxyBackend{{BaseURL: cfg.OpenAIBaseURL, APIKey: cfg.OpenAIKey, Format: public.FormatOpenAI, Enabled: true}}
 }
 
 // Only the implicit default file is optional. Flags and environment take precedence.

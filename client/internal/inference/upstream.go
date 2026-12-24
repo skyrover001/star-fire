@@ -213,13 +213,26 @@ func ForwardNative(ctx context.Context, conn *websocket.Conn, fp string, req *ht
 			return ReportError(ctx, conn, fp, info, "", nil)
 		}
 		var chunk *struct {
-			Type string `json:"type"`
+			Type     string `json:"type"`
+			Response struct {
+				Status string          `json:"status"`
+				Error  json.RawMessage `json:"error"`
+			} `json:"response"`
 		}
 		if err := json.Unmarshal(data, &chunk); err != nil || chunk == nil {
 			return Failure(ctx, conn, fp, public.OriginTransport, "invalid_stream", "invalid upstream event", err)
 		}
-		if format == "anthropic" && chunk.Type == "message_stop" || format == "responses" && (chunk.Type == "response.completed" || chunk.Type == "response.incomplete") {
+		if format == public.FormatAnthropic && chunk.Type == "message_stop" {
 			finished = true
+		}
+		if format == public.FormatResponses {
+			switch chunk.Type {
+			case "response.completed", "response.incomplete", "response.done":
+				if !public.ValidResponsesTerminal(chunk.Type, chunk.Response.Status, chunk.Response.Error) {
+					return Failure(ctx, conn, fp, public.OriginTransport, "invalid_stream", "invalid terminal response", nil)
+				}
+				finished = true
+			}
 		}
 		if err := conn.WriteJSON(public.WSMessage{Type: public.MESSAGE_STREAM, Content: json.RawMessage(data), FingerPrint: fp}); err != nil {
 			return err

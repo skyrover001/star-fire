@@ -3,6 +3,7 @@ package format
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -21,17 +22,20 @@ func init() {
 // ---- Responses 请求/响应局部结构 ----
 
 type responsesRequest struct {
-	Model           string          `json:"model"`
-	Stream          bool            `json:"stream,omitempty"`
-	Input           json.RawMessage `json:"input,omitempty"` // string 或 item 数组
-	Instructions    json.RawMessage `json:"instructions,omitempty"`
-	Tools           []responsesTool `json:"tools,omitempty"`
-	MaxOutputTokens *int            `json:"max_output_tokens,omitempty"`
-	Temperature     *float64        `json:"temperature,omitempty"`
-	TopP            *float64        `json:"top_p,omitempty"`
-	Reasoning       json.RawMessage `json:"reasoning,omitempty"`
-	Metadata        json.RawMessage `json:"metadata,omitempty"`
-	Truncation      json.RawMessage `json:"truncation,omitempty"`
+	Model             string          `json:"model"`
+	Stream            bool            `json:"stream,omitempty"`
+	Input             json.RawMessage `json:"input,omitempty"` // string 或 item 数组
+	Instructions      json.RawMessage `json:"instructions,omitempty"`
+	Tools             []responsesTool `json:"tools,omitempty"`
+	ToolChoice        json.RawMessage `json:"tool_choice,omitempty"`
+	ParallelToolCalls *bool           `json:"parallel_tool_calls,omitempty"`
+	Store             json.RawMessage `json:"store,omitempty"`
+	MaxOutputTokens   *int            `json:"max_output_tokens,omitempty"`
+	Temperature       *float64        `json:"temperature,omitempty"`
+	TopP              *float64        `json:"top_p,omitempty"`
+	Reasoning         json.RawMessage `json:"reasoning,omitempty"`
+	Metadata          json.RawMessage `json:"metadata,omitempty"`
+	Truncation        json.RawMessage `json:"truncation,omitempty"`
 	// prompt_cache_key 与 client_metadata 是 Codex CLI 每次请求都携带的会话字段，
 	// 用于跨请求回传 reasoning_content（思考模型工具循环续接）。
 	PromptCacheKey string          `json:"prompt_cache_key,omitempty"`
@@ -43,6 +47,7 @@ type responsesTool struct {
 	Name        string          `json:"name,omitempty"`
 	Description string          `json:"description,omitempty"`
 	Parameters  json.RawMessage `json:"parameters,omitempty"`
+	Strict      *bool           `json:"strict,omitempty"`
 	// Raw 保留原始工具 JSON（用于非 function 工具透传）。
 	Raw json.RawMessage `json:"-"`
 }
@@ -73,8 +78,9 @@ func (t responsesTool) MarshalJSON() ([]byte, error) {
 type responsesItem struct {
 	Type string `json:"type"`
 	Role string `json:"role,omitempty"`
-	// item id（web_search_call / custom_tool_call 等用 "id"；function_call 用 "call_id"）
-	ID string `json:"id,omitempty"`
+	// id 标识输出项，call_id 关联后续的工具结果。
+	ID     string `json:"id,omitempty"`
+	Status string `json:"status,omitempty"`
 	// message content（string 或 content part 数组）
 	Content json.RawMessage `json:"content,omitempty"`
 	// function_call
@@ -82,11 +88,12 @@ type responsesItem struct {
 	Name      string `json:"name,omitempty"`
 	Arguments string `json:"arguments,omitempty"`
 	// custom_tool_call（Codex 要求 custom_tool_call 用 input 字段，不是 arguments）
-	Input string `json:"input,omitempty"`
+	Input *string `json:"input,omitempty"`
 	// function_call_output
 	Output json.RawMessage `json:"output,omitempty"`
 	// reasoning
-	Summary json.RawMessage `json:"summary,omitempty"`
+	Summary          json.RawMessage `json:"summary,omitempty"`
+	EncryptedContent json.RawMessage `json:"encrypted_content,omitempty"`
 	// web_search_call / custom_tool_call 的 action（如 {"type":"search","query":"..."}）
 	Action json.RawMessage `json:"action,omitempty"`
 	// Chat 风格工具消息（兼容直接在 Responses input 内嵌 Chat 的 tool_calls / tool_call_id）
@@ -106,36 +113,48 @@ type responsesToolCall struct {
 
 // responsesContentPart 表示 message item 的 content part。
 type responsesContentPart struct {
-	Type string `json:"type"`
-	Text string `json:"text,omitempty"`
+	Type        string          `json:"type"`
+	Text        string          `json:"text,omitempty"`
+	Annotations json.RawMessage `json:"annotations,omitempty"`
 	// input_image / output_image
 	ImageURL string `json:"image_url,omitempty"`
 	Detail   string `json:"detail,omitempty"`
 	// input_video / output_video
 	VideoURL string `json:"video_url,omitempty"`
 	// reasoning 的 summary（summary_text 数组）
-	Summary json.RawMessage `json:"summary,omitempty"`
+	Summary          json.RawMessage `json:"summary,omitempty"`
+	EncryptedContent json.RawMessage `json:"encrypted_content,omitempty"`
+	Content          json.RawMessage `json:"content,omitempty"`
 	// web_search_result 的附加字段
 	Title string `json:"title,omitempty"`
 	URL   string `json:"url,omitempty"`
 }
 
 type responsesResponse struct {
-	ID                string          `json:"id"`
-	Status            string          `json:"status"`
-	Output            []responsesItem `json:"output"`
-	Usage             responsesUsage  `json:"usage"`
-	IncompleteDetails struct {
-		Reason string `json:"reason"`
-	} `json:"incomplete_details"`
+	ID        string          `json:"id"`
+	Object    string          `json:"object"`
+	Model     string          `json:"model"`
+	CreatedAt float64         `json:"created_at"`
+	Output    []responsesItem `json:"output"`
+	responsesOutcome
+}
+
+type responsesOutcome struct {
+	Status            string                      `json:"status"`
+	Usage             *responsesUsage             `json:"usage"`
+	IncompleteDetails *responsesIncompleteDetails `json:"incomplete_details"`
+}
+
+type responsesIncompleteDetails struct {
+	Reason string `json:"reason"`
 }
 
 type responsesUsage struct {
-	InputTokens        int `json:"input_tokens"`
-	OutputTokens       int `json:"output_tokens"`
-	TotalTokens        int `json:"total_tokens"`
+	InputTokens        int  `json:"input_tokens"`
+	OutputTokens       int  `json:"output_tokens"`
+	TotalTokens        *int `json:"total_tokens"`
 	InputTokensDetails struct {
-		CachedTokens int `json:"cached_tokens"`
+		CachedTokens *int `json:"cached_tokens,omitempty"`
 	} `json:"input_tokens_details"`
 }
 
@@ -168,8 +187,13 @@ func (c *ResponsesConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 	if len(req.Reasoning) > 0 {
 		cr.Thinking = req.Reasoning
 	}
-	if len(req.Truncation) > 0 || len(req.Metadata) > 0 || len(req.PromptCacheKey) > 0 || len(req.ClientMetadata) > 0 {
+	readToolChoice(cr, req.ToolChoice)
+	cr.ParallelToolCalls = req.ParallelToolCalls
+	if len(req.Truncation) > 0 || len(req.Metadata) > 0 || len(req.PromptCacheKey) > 0 || len(req.ClientMetadata) > 0 || len(req.Store) != 0 {
 		cr.Extra = map[string]json.RawMessage{}
+		if len(req.Store) != 0 {
+			cr.Extra["store"] = req.Store
+		}
 		if len(req.Metadata) > 0 {
 			cr.Extra["metadata"] = req.Metadata
 		}
@@ -185,7 +209,7 @@ func (c *ResponsesConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 	}
 
 	for _, t := range req.Tools {
-		ct := public.CanonicalTool{Type: t.Type, Name: t.Name, Description: t.Description}
+		ct := public.CanonicalTool{Type: t.Type, Name: t.Name, Description: t.Description, Strict: t.Strict}
 		if ct.Type == "" {
 			ct.Type = "function"
 		}
@@ -203,66 +227,30 @@ func (c *ResponsesConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 	// reasoning_content 随工具调用回传）。在遇到 function_call / assistant 消息时，
 	// 把它作为 thinking 块合并进同一条 assistant 消息。
 	var pendingThinking string
-
-	for _, item := range parseResponsesInput(req.Input) {
-		switch item.Type {
-		case "function_call":
-			// 若上一条是 assistant 消息（可能含 thinking/text），把工具调用合并进去，
-			// 避免拆成两条 assistant 消息（reasoning 模型要求 reasoning_content 与
-			// tool_calls 在同一条 assistant 消息里回传）。
-			// 优先用 call_id，其次 item.id；都为空则合成一个稳定 ID，避免下游 Chat
-			// 请求因 go-openai 的 omitempty 标签丢失 tool_call.id 导致后端 400。
-			callID := firstNonEmpty(item.CallID, item.ID)
-			if callID == "" {
-				callID = "call_" + randSuffix()
-			}
-			// name 必须从真实值取（item.Name 或工具定义），不能盲目默认，
-			// 否则模型无法识别要调用的工具，影响推理质量。
-			toolName := item.Name
-			if toolName == "" {
-				toolName = lookupToolName(cr.Tools, callID, item.Type)
-			}
-			tc := public.CanonicalToolCall{
-				ID:        callID,
-				Name:      toolName,
-				Arguments: marshalString(item.Arguments),
-			}
-			if n := len(cr.Messages); n > 0 && cr.Messages[n-1].Role == "assistant" {
-				last := &cr.Messages[n-1]
-				if pendingThinking != "" && !hasThinkingBlock(last.Content) {
-					last.Content = append([]public.CanonicalContent{{Type: "thinking", Text: pendingThinking}}, last.Content...)
-				}
-				last.ToolCalls = append(last.ToolCalls, tc)
-				last.Content = append(last.Content, public.CanonicalContent{
-					Type:  "tool_use",
-					ID:    callID,
-					Name:  toolName,
-					Input: parseArgsToInput(item.Arguments),
-				})
-			} else {
-				content := make([]public.CanonicalContent, 0, 2)
-				if pendingThinking != "" {
-					content = append(content, public.CanonicalContent{Type: "thinking", Text: pendingThinking})
-				}
-				content = append(content, public.CanonicalContent{
-					Type:  "tool_use",
-					ID:    callID,
-					Name:  toolName,
-					Input: parseArgsToInput(item.Arguments),
-				})
-				cr.Messages = append(cr.Messages, public.CanonicalMessage{
-					Role:      "assistant",
-					Content:   content,
-					ToolCalls: []public.CanonicalToolCall{tc},
-				})
-			}
+	var searchIDs map[string]bool
+	var inlineResults []public.CanonicalMessage
+	items := parseResponsesInput(req.Input)
+	if items == nil && len(req.Input) != 0 {
+		cr.StatefulInput = true
+	}
+	for i, item := range items {
+		// Reasoning can separate parallel calls. Only start a new turn if all
+		// calls in the previous one already have inline results.
+		if len(inlineResults) != 0 && !isResponsesToolCall(item.Type) &&
+			(item.Type != "reasoning" || len(inlineResults) == len(cr.Messages[len(cr.Messages)-1].ToolCalls)) {
+			cr.Messages = append(cr.Messages, inlineResults...)
+			inlineResults = inlineResults[:0]
+		}
+		if pendingThinking != "" && item.Type != "reasoning" && !isResponsesToolCall(item.Type) && item.Role != "assistant" {
+			unmapped(cr, fmt.Sprintf("input[%d]", i-1), "reasoning must precede its assistant reply or tool call")
 			pendingThinking = ""
+		}
+		switch item.Type {
+		case "item_reference":
+			cr.StatefulInput = true
 		case "reasoning":
-			// 思考模型的 reasoning 输出作为独立 item 回传：提取 summary 文本，
-			// 暂存为 thinking，随后续 function_call / assistant 消息合并。
-			if text := extractResponsesReasoningText(item.Summary); text != "" {
-				pendingThinking = text
-			}
+			text := responsesReasoningInput(cr, "", item.Summary, item.Content, item.EncryptedContent)
+			pendingThinking += text
 		case "function_call_output", "custom_tool_call_output":
 			// function_call_output / custom_tool_call_output 结构相同（call_id + output），
 			// 统一转成 tool 结果消息。custom_tool_call_output 若落入 default 分支会因
@@ -270,107 +258,176 @@ func (c *ResponsesConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 			// tool_call_id 与 content 都必须落到实值：call_id 缺失时关联最近的
 			// assistant 工具调用；output 为空 / 无法识别时也要产出空 text 块，
 			// 否则下游会收到没有 content 的 tool 消息而被 400 拒绝。
-			callID := resolveToolResultCallID(cr.Messages, item)
-			cr.Messages = append(cr.Messages, public.CanonicalMessage{
-				Role:       "tool",
-				ToolCallID: callID,
-				Content: []public.CanonicalContent{{
-					Type:    "tool_result",
-					ID:      callID,
-					Content: parseResponsesToolOutput(item.Output),
-				}},
-			})
-		case "web_search_call", "custom_tool_call":
-			// 搜索结果 / 自定义工具执行结果回传。Responses 里 web_search_call /
-			// custom_tool_call 一个 item 同时承载「模型发起调用」与「调用结果」，下游
-			// Chat 格式必须拆成两条消息：assistant(tool_calls) + tool(结果)，否则后端会
-			// 报 "Messages with role 'tool' must be a response to a preceding message
-			// with 'tool_calls'"。
+			result := responsesToolResult(cr.Messages, i, item)
+			// A guessed ID can repair ordinary function history, but cannot prove a hosted search completed.
+			if searchIDs[result.ToolCallID] && (item.Type != "function_call_output" || firstNonEmpty(item.CallID, item.ID) != result.ToolCallID || !hasResponsesValue(item.Output)) {
+				cr.StatefulInput = true
+			}
+			cr.Messages = append(cr.Messages, result)
+		case "function_call", "web_search_call", "custom_tool_call":
 			callID := firstNonEmpty(item.CallID, item.ID)
+			args := item.Arguments
+			if item.Type == "function_call" {
+				if callID == "" {
+					callID = "call_" + randSuffix()
+				}
+			} else {
+				args = extractToolCallArgs(item)
+			}
+			if item.Type == "web_search_call" {
+				if searchIDs == nil {
+					searchIDs = make(map[string]bool)
+				}
+				if strings.TrimSpace(callID) == "" || searchIDs[callID] {
+					cr.StatefulInput = true
+				}
+				searchIDs[callID] = true
+			}
 			toolName := item.Name
 			if toolName == "" {
-				if item.Type == "web_search_call" {
-					toolName = "web_search"
-				} else {
-					toolName = "custom"
-				}
+				toolName = lookupToolName(cr.Tools, callID, item.Type)
 			}
-			args := extractToolCallArgs(item)
 			tc := public.CanonicalToolCall{
 				ID:        callID,
 				Name:      toolName,
 				Arguments: marshalString(args),
 			}
-			toolUse := public.CanonicalContent{
-				Type:  "tool_use",
-				ID:    callID,
-				Name:  toolName,
-				Input: parseArgsToInput(args),
+			toolUse := public.CanonicalContent{Type: "tool_use", ID: callID, Name: toolName}
+			if item.Type == "web_search_call" {
+				tc.ToolType, toolUse.ToolType = "web_search", "web_search"
+			}
+			if item.Type == "custom_tool_call" && item.Input != nil {
+				// Native custom input is literal text even if it looks like JSON.
+				tc.ToolType, toolUse.ToolType = "custom", "custom"
+				toolUse.Input = tc.Arguments
+			} else {
+				toolUse.Input = parseArgsToInput(args)
 			}
 
-			// 若上一条 assistant 消息已含同 ID 的工具调用（如前面已出现 function_call），
-			// 则复用；否则新建 assistant 消息（同时注入 pendingThinking）。
-			n := len(cr.Messages)
-			if n > 0 && cr.Messages[n-1].Role == "assistant" && hasToolCallID(cr.Messages[n-1].ToolCalls, callID) {
-				// 已在前面 function_call 中建立，无需重复。
-			} else {
-				content := make([]public.CanonicalContent, 0, 2)
-				if pendingThinking != "" {
-					content = append(content, public.CanonicalContent{Type: "thinking", Text: pendingThinking})
-					pendingThinking = ""
-				}
-				content = append(content, toolUse)
-				cr.Messages = append(cr.Messages, public.CanonicalMessage{
-					Role:      "assistant",
-					Content:   content,
-					ToolCalls: []public.CanonicalToolCall{tc},
-				})
+			if n := len(cr.Messages); n == 0 || cr.Messages[n-1].Role != "assistant" {
+				cr.Messages = append(cr.Messages, public.CanonicalMessage{Role: "assistant"})
 			}
-			// 工具结果消息：仅当 custom_tool_call/web_search_call 自带 output 时才附加
-			// tool result。Codex 协议中 custom_tool_call 的结果通常由独立的
-			// custom_tool_call_output item 承载，此时 custom_tool_call 本身无 output，
-			// 不应生成空 tool result（否则下游会收到两条同 ID 的 tool 消息，第一条为空）。
-			if len(item.Output) > 0 && string(item.Output) != "null" {
-				cr.Messages = append(cr.Messages, public.CanonicalMessage{
-					Role:       "tool",
-					ToolCallID: callID,
-					Content: []public.CanonicalContent{{
-						Type:    "tool_result",
-						ID:      callID,
-						Content: parseResponsesToolOutput(item.Output),
-					}},
-				})
+			last := &cr.Messages[len(cr.Messages)-1]
+			if pendingThinking != "" {
+				last.Content = append(last.Content, public.CanonicalContent{Type: "thinking", Text: pendingThinking})
+				pendingThinking = ""
 			}
-		default:
-			// developer / system 角色：合并进顶层 System（归一为单条 system 消息，
-			// 避免多条 system 落在 messages 中间被 Qwen 等后端拒绝）。
+			if item.Type != "custom_tool_call" || !hasToolCallID(last.ToolCalls, callID) {
+				last.ToolCalls = append(last.ToolCalls, tc)
+				last.Content = append(last.Content, toolUse)
+			} else if searchIDs[callID] {
+				cr.StatefulInput = true
+			}
+			if item.Type != "function_call" && hasResponsesValue(item.Output) {
+				inlineResults = append(inlineResults, responsesToolResult(cr.Messages, i, item))
+			}
+		case "message", "":
+			// Only leading instructions belong in System. Follow-up instructions
+			// must not retroactively change the preceding conversation.
 			if item.Role == "developer" || item.Role == "system" {
-				for _, p := range parseResponsesContentParts(item.Content) {
+				parts := parseResponsesContentParts(item.Content)
+				if len(parts) == 0 || len(item.ToolCalls) != 0 {
+					cr.UnmappedInput = true
+				}
+				dest := &cr.System
+				if len(cr.Messages) != 0 {
+					if cr.OrderedRoleParam == "" {
+						cr.OrderedRoleParam = fmt.Sprintf("input[%d].role", i)
+					}
+					cr.Messages = append(cr.Messages, public.CanonicalMessage{Role: "system"})
+					dest = &cr.Messages[len(cr.Messages)-1].Content
+				}
+				for _, p := range parts {
 					switch p.Type {
 					case "input_text", "output_text", "text", "":
-						if p.Text != "" {
-							cr.System = append(cr.System, public.CanonicalContent{Type: "text", Text: p.Text})
-						}
+						*dest = append(*dest, public.CanonicalContent{Type: "text", Text: p.Text})
+					default:
+						cr.UnmappedInput = true
 					}
 				}
-				continue
+				break
 			}
 			// type 缺省（如 {"role":"user","content":[...]}）视作 message。
-			msg := responsesMessageToCanonical(item, cr.Tools)
-			if pendingThinking != "" && msg.Role == "assistant" && !hasThinkingBlock(msg.Content) {
+			msg := responsesMessageToCanonical(item, cr, i)
+			if msg.Role == "tool" && searchIDs[msg.ToolCallID] && !hasResponsesValue(item.Content) {
+				cr.StatefulInput = true
+			}
+			if pendingThinking != "" && msg.Role == "assistant" {
 				msg.Content = append([]public.CanonicalContent{{Type: "thinking", Text: pendingThinking}}, msg.Content...)
 				pendingThinking = ""
 			}
 			// 防护：跳过既无 content 又无 tool_calls 的消息（避免下游收到
 			// {"role":"user","content":null} 之类的畸形消息触发 400）。
 			if len(msg.Content) == 0 && len(msg.ToolCalls) == 0 {
-				continue
+				cr.UnmappedInput = true
+				break
 			}
 			cr.Messages = append(cr.Messages, msg)
+		default:
+			// Unknown items may reference provider-managed state.
+			cr.StatefulInput = true
 		}
+		if cr.ConversionParam == "" && (cr.StatefulInput || cr.UnmappedInput) {
+			cr.ConversionParam = fmt.Sprintf("input[%d]", i)
+			switch item.Type {
+			case "item_reference":
+				cr.ConversionParam += ".id"
+				cr.ConversionReason = "item reference requires native Responses or complete inline history"
+			case "reasoning":
+				cr.ConversionReason = "reasoning requires a readable summary without opaque state"
+				if hasEncryptedReasoning(item.EncryptedContent) {
+					cr.ConversionParam += ".encrypted_content"
+					cr.ConversionReason = "encrypted reasoning requires native Responses"
+				}
+			case "message", "":
+				cr.ConversionParam += ".content"
+				cr.ConversionReason = "empty or unsupported message content"
+			default:
+				cr.ConversionReason = "unsupported or incomplete history item"
+			}
+		}
+	}
+	cr.Messages = append(cr.Messages, inlineResults...)
+	if len(searchIDs) != 0 && !completeSearchTurns(cr.Messages, searchIDs) {
+		cr.StatefulInput = true
+		unmapped(cr, "input", "incomplete or ambiguous hosted search history")
+	}
+	if pendingThinking != "" {
+		unmapped(cr, fmt.Sprintf("input[%d]", len(items)-1), "reasoning has no following assistant reply or tool call")
 	}
 
 	return cr, nil
+}
+
+// Only turns involving hosted searches require explicit, complete results.
+// Ordinary function histories retain their existing call ID repair behavior.
+func completeSearchTurns(messages []public.CanonicalMessage, searchIDs map[string]bool) bool {
+	var pending map[string]bool
+	for _, msg := range messages {
+		if msg.Role == "tool" {
+			if pending != nil || searchIDs[msg.ToolCallID] {
+				if !pending[msg.ToolCallID] {
+					return false
+				}
+				delete(pending, msg.ToolCallID)
+			}
+			continue
+		}
+		if len(pending) != 0 {
+			return false
+		}
+		pending = nil
+		if slices.ContainsFunc(msg.ToolCalls, func(call public.CanonicalToolCall) bool { return searchIDs[call.ID] }) {
+			pending = make(map[string]bool, len(msg.ToolCalls))
+			for _, call := range msg.ToolCalls {
+				if pending[call.ID] || searchIDs[call.ID] && call.ToolType != "web_search" {
+					return false
+				}
+				pending[call.ID] = true
+			}
+		}
+	}
+	return len(pending) == 0
 }
 
 // BuildUpstreamRequest 将 Canonical 请求 → Responses API 请求。
@@ -391,15 +448,22 @@ func (c *ResponsesConverter) BuildUpstreamRequest(cr *public.CanonicalRequest) (
 	if len(cr.System) > 0 {
 		req.Instructions = marshalString(blocksToText(cr.System))
 	}
-	if len(cr.Thinking) > 0 {
-		req.Reasoning = cr.Thinking
-	}
+	req.Reasoning = responsesReasoning(cr.Thinking)
+	req.ToolChoice = cr.ToolChoice
+	req.ParallelToolCalls = cr.ParallelToolCalls
+	req.Store = cr.Extra["store"]
 	if cr.Extra != nil {
 		if m, ok := cr.Extra["metadata"]; ok {
 			req.Metadata = m
 		}
 		if t, ok := cr.Extra["truncation"]; ok {
 			req.Truncation = t
+		}
+		if key, ok := cr.Extra["prompt_cache_key"]; ok {
+			_ = json.Unmarshal(key, &req.PromptCacheKey)
+		}
+		if metadata, ok := cr.Extra["client_metadata"]; ok {
+			req.ClientMetadata = metadata
 		}
 	}
 
@@ -418,6 +482,7 @@ func (c *ResponsesConverter) BuildUpstreamRequest(cr *public.CanonicalRequest) (
 			Name:        t.Name,
 			Description: t.Description,
 			Parameters:  t.Parameters,
+			Strict:      t.Strict,
 		})
 	}
 
@@ -438,8 +503,11 @@ func (c *ResponsesConverter) ParseUpstreamResponse(data []byte) (*public.Canonic
 	}
 
 	cr := &public.CanonicalResponse{
-		ID:           resp.ID,
-		FinishReason: responsesFinishReason(resp),
+		ID:    resp.ID,
+		Model: resp.Model,
+		FinishReason: resp.finishReason(slices.ContainsFunc(resp.Output, func(item responsesItem) bool {
+			return isResponsesToolCall(item.Type)
+		})),
 	}
 	for _, item := range resp.Output {
 		switch item.Type {
@@ -459,28 +527,28 @@ func (c *ResponsesConverter) ParseUpstreamResponse(data []byte) (*public.Canonic
 				Type:     "tool_use",
 				ID:       item.CallID,
 				Name:     item.Name,
-				Input:    parseArgsToInput(item.Arguments),
+				Input:    parseFunctionArgs(item.Arguments),
 				ToolType: "function",
 			})
 		case "web_search_call":
 			cr.Content = append(cr.Content, public.CanonicalContent{
 				Type:     "tool_use",
-				ID:       item.CallID,
+				ID:       firstNonEmpty(item.CallID, item.ID),
 				Name:     "web_search",
-				Input:    parseArgsToInput(item.Arguments),
+				Input:    parseArgsToInput(extractToolCallArgs(item)),
 				ToolType: "web_search",
 			})
 		case "custom_tool_call":
 			// custom_tool_call 用 input 字段（Codex 规范），但兼容旧版 arguments。
-			args := item.Input
-			if args == "" {
-				args = item.Arguments
+			args := item.Arguments
+			if item.Input != nil {
+				args = *item.Input
 			}
 			cr.Content = append(cr.Content, public.CanonicalContent{
 				Type:     "tool_use",
 				ID:       item.CallID,
 				Name:     item.Name,
-				Input:    parseArgsToInput(args),
+				Input:    marshalString(args),
 				ToolType: "custom",
 			})
 		case "reasoning":
@@ -500,77 +568,65 @@ func (c *ResponsesConverter) ParseUpstreamResponse(data []byte) (*public.Canonic
 // BuildResponse 将 Canonical 响应 → Responses 响应。
 func (c *ResponsesConverter) BuildResponse(cr *public.CanonicalResponse) ([]byte, error) {
 	resp := responsesResponse{
-		ID:     cr.ID,
-		Status: canonicalFinishToResponsesStatus(cr.FinishReason),
+		ID:               cr.ID,
+		Object:           "response",
+		Model:            cr.Model,
+		CreatedAt:        float64(timeNowUnix()),
+		responsesOutcome: responsesOutcome{Status: canonicalFinishToResponsesStatus(cr.FinishReason)},
+		Output:           make([]responsesItem, 0, len(cr.Content)),
+	}
+	if resp.ID == "" {
+		resp.ID = "resp_" + randSuffix()
 	}
 	for _, b := range cr.Content {
+		item := responsesItem{Status: resp.Status}
 		switch b.Type {
-		case "text":
-			resp.Output = append(resp.Output, responsesItem{
-				Type:    "message",
-				Role:    "assistant",
-				Content: marshalResponsesParts([]responsesContentPart{{Type: "output_text", Text: b.Text}}),
-			})
-		case "image":
-			resp.Output = append(resp.Output, responsesItem{
-				Type:    "message",
-				Role:    "assistant",
-				Content: marshalResponsesParts([]responsesContentPart{{Type: "output_image", ImageURL: b.ImageURL}}),
-			})
-		case "video":
-			resp.Output = append(resp.Output, responsesItem{
-				Type:    "message",
-				Role:    "assistant",
-				Content: marshalResponsesParts([]responsesContentPart{{Type: "output_video", VideoURL: b.VideoURL}}),
-			})
+		case "text", "image", "video":
+			item.Type, item.ID, item.Role = "message", "msg_"+randSuffix(), "assistant"
+			part := responsesContentPart{Type: "output_" + b.Type}
+			switch b.Type {
+			case "text":
+				part.Text, part.Annotations = b.Text, json.RawMessage(`[]`)
+			case "image":
+				part.ImageURL = b.ImageURL
+			case "video":
+				part.VideoURL = b.VideoURL
+			}
+			item.Content = marshalResponsesParts([]responsesContentPart{part})
 		case "tool_use":
-			// 按工具类型映射到标准 Responses item 类型：
-			//   function → function_call
-			//   web_search → web_search_call
-			//   custom → custom_tool_call
-			//   tool_search / namespace → function_call（Codex 专有，保留 name）
-			itemType := "function_call"
-			switch b.ToolType {
-			case "web_search":
-				itemType = "web_search_call"
-			case "custom":
-				itemType = "custom_tool_call"
-			}
+			item.Type, item.ID = mappedToolItemType(b.ToolType), "fc_"+randSuffix()
+			item.CallID, item.Name = b.ID, b.Name
 			argsStr := rawToArgsString(b.Input)
-			item := responsesItem{
-				Type:   itemType,
-				CallID: b.ID,
-				Name:   b.Name,
-			}
 			// custom_tool_call 用 input 字段（Codex 要求），且对 FREEFORM 工具
 			// 提取原始内容（{"input":"<patch>"} → <patch>）；
 			// web_search_call 用 action 字段（标准 Responses）；
 			// 其他类型（function_call）用 arguments。
-			switch itemType {
+			switch item.Type {
 			case "custom_tool_call":
-				if isFreeformTool(b.Name, nil) {
-					item.Input = extractFreeformInput(argsStr)
-				} else {
-					item.Input = argsStr
+				if len(b.Input) > 0 && b.Input[0] == '{' {
+					argsStr = freeformInput(argsStr)
 				}
+				item.Input = &argsStr
 			case "web_search_call":
 				item.Action, _ = json.Marshal(webSearchActionMap(argsStr))
 			default:
 				item.Arguments = argsStr
 			}
-			resp.Output = append(resp.Output, item)
 		case "thinking":
-			resp.Output = append(resp.Output, responsesItem{
-				Type:    "reasoning",
-				Summary: marshalResponsesParts([]responsesContentPart{{Type: "summary_text", Text: b.Text}}),
-			})
+			item.Type, item.ID = "reasoning", "rs_"+randSuffix()
+			item.Summary = marshalResponsesParts([]responsesContentPart{{Type: "summary_text", Text: b.Text}})
+		default:
+			continue
 		}
+		resp.Output = append(resp.Output, item)
 	}
-	resp.Usage = canonicalToResponsesUsage(cr.Usage)
+	if cr.Usage.TotalTokens > 0 {
+		resp.Usage = canonicalToResponsesUsage(cr.Usage)
+	}
 	// 被 max_output_tokens / 内容过滤截断时，按官方规范给出 incomplete_details.reason，
 	// 否则客户端只能看到 output 为空，无法区分“模型真的没输出”与“被截断”。
 	if resp.Status == "incomplete" {
-		resp.IncompleteDetails.Reason = responsesIncompleteReason(cr.FinishReason)
+		resp.IncompleteDetails = &responsesIncompleteDetails{Reason: responsesIncompleteReason(cr.FinishReason)}
 	}
 	return json.Marshal(resp)
 }
@@ -590,7 +646,7 @@ func (c *ResponsesConverter) ParseUpstreamStreamEvent(line []byte) (*public.Cano
 	if len(evs) > 0 {
 		return evs[0], nil
 	}
-	return acc.Flush()
+	return nil, nil
 }
 
 // BuildUserStreamEvent 将 Canonical 流式事件 → Responses 流式事件 JSON。
@@ -610,6 +666,9 @@ func (c *ResponsesConverter) BuildUserStreamEvent(ev *public.CanonicalStreamEven
 		status := canonicalFinishToResponsesStatus(ev.FinishReason)
 		evType := "response.completed"
 		response := map[string]any{"status": status}
+		if ev.Usage != nil {
+			response["usage"] = canonicalToResponsesUsage(*ev.Usage)
+		}
 		if status == "incomplete" {
 			evType = "response.incomplete"
 			response["incomplete_details"] = map[string]any{
@@ -645,7 +704,7 @@ func (w *responsesUserWriter) SetModel(model string) {
 type responsesUserWriter struct {
 	started      bool
 	createdSent  bool
-	usage        public.CanonicalUsage
+	usage        *responsesUsage
 	finishReason string
 	model        string
 	responseID   string
@@ -674,20 +733,14 @@ type responsesStreamItem struct {
 	functionName string
 	functionArgs string
 	functionID   string
-	toolType     string // function | web_search | custom | tool_search | namespace | ...
 	outputIndex  int    // 在 response.output 中的稳定下标（= 槽位序号）
-	closed       bool   // 是否已发出 output_item.done
-	// freeformBuffering 为 true 时，工具调用参数不逐帧下发，而是累积后在
-	// item 关闭时提取 input 字段并作为单帧发送。用于 apply_patch 等 FREEFORM
-	// 工具：模型按注入的 schema 生成 {"input":"<content>"}，网关需还原为
-	// 原始自由格式文本，让 Codex 收到的是 patch 内容而非 JSON 包裹。
-	freeformBuffering bool
+	finalStatus  string // 关闭时固定，后续截断不改变已发出的 output_item.done
 }
 
 func (w *responsesUserWriter) Write(ev *public.CanonicalStreamEvent) ([][]byte, error) {
 	// 记录 usage / finish_reason
 	if ev.Usage != nil {
-		w.usage = *ev.Usage
+		w.usage = canonicalToResponsesUsage(*ev.Usage)
 	}
 	if ev.FinishReason != "" {
 		w.finishReason = ev.FinishReason
@@ -736,11 +789,6 @@ func (w *responsesUserWriter) Write(ev *public.CanonicalStreamEvent) ([][]byte, 
 		if tc != nil {
 			if tc.Name != "" {
 				slot.functionName = tc.Name
-				slot.toolType = inferToolType(tc.Name)
-				// 检测 FREEFORM 工具：apply_patch 等工具的参数需缓冲后提取 input 字段。
-				if isFreeformTool(tc.Name, nil) {
-					slot.freeformBuffering = true
-				}
 			}
 			if tc.ID != "" {
 				slot.functionID = tc.ID
@@ -749,8 +797,8 @@ func (w *responsesUserWriter) Write(ev *public.CanonicalStreamEvent) ([][]byte, 
 			}
 			slot.functionArgs += args
 		}
-		// FREEFORM 工具：不逐帧下发参数，累积后在收尾时提取 input。
-		if !slot.freeformBuffering {
+		// Only functions stream argument fragments. Custom input and search actions need the complete value.
+		if slot.itemType == "function_call" {
 			out = append(out, w.buildFunctionDeltaEventFor(slot, slot.outputIndex, args))
 		}
 		return out, nil
@@ -886,21 +934,16 @@ func (w *responsesUserWriter) openFunctionItem(tc *public.CanonicalToolCall) (*r
 	name, id, toolType := "", "", "function"
 	if tc != nil {
 		name, id = tc.Name, tc.ID
-		// 防御纵深：name 为空时兜底为 "function"，避免向 Codex 输出空 name 的
-		// function_call item（与 openai.go BuildUpstreamRequest 的兜底保持一致）。
-		// 正常情况下上游解析层（ParseRequest / responsesMessageToCanonical）已保证
-		// // name 非空，此处仅作为最后一道闸，防止未来解析层被绕过时静默产出空 name。
-		// if strings.TrimSpace(name) == "" {
-		// 	name = "function"
-		// }
-		toolType = inferToolType(name)
+		toolType = tc.ToolType
+		if toolType == "" {
+			toolType = inferToolType(name)
+		}
 	}
 	it := &responsesStreamItem{
 		itemType:     mappedToolItemType(toolType),
 		id:           "fc_" + randSuffix(),
 		functionName: name,
 		functionID:   id,
-		toolType:     toolType,
 	}
 	w.addSlot(it)
 	w.toolSlots = append(w.toolSlots, it)
@@ -926,7 +969,7 @@ func (w *responsesUserWriter) resolveToolSlot(tc *public.CanonicalToolCall) *res
 		return w.soleOpenToolSlot()
 	}
 	if tc.Index != nil {
-		if it := w.toolsByIndex[*tc.Index]; it != nil && !it.closed {
+		if it := w.toolsByIndex[*tc.Index]; it != nil && it.finalStatus == "" {
 			return it
 		}
 		// 序号已知但无对应槽位 → 这是一个新调用，必须开启新 item。
@@ -934,7 +977,7 @@ func (w *responsesUserWriter) resolveToolSlot(tc *public.CanonicalToolCall) *res
 	}
 	if tc.ID != "" {
 		for _, it := range w.toolSlots {
-			if !it.closed && it.functionID == tc.ID {
+			if it.finalStatus == "" && it.functionID == tc.ID {
 				return it
 			}
 		}
@@ -947,7 +990,7 @@ func (w *responsesUserWriter) resolveToolSlot(tc *public.CanonicalToolCall) *res
 func (w *responsesUserWriter) soleOpenToolSlot() *responsesStreamItem {
 	var found *responsesStreamItem
 	for _, it := range w.toolSlots {
-		if it.closed {
+		if it.finalStatus != "" {
 			continue
 		}
 		if found != nil {
@@ -972,9 +1015,6 @@ func (w *responsesUserWriter) closeMessage() [][]byte {
 func (w *responsesUserWriter) closeAllItems() [][]byte {
 	var out [][]byte
 	for _, it := range w.slots {
-		if it.closed {
-			continue
-		}
 		out = append(out, w.closeItem(it)...)
 	}
 	w.currentMessage = nil
@@ -983,25 +1023,34 @@ func (w *responsesUserWriter) closeAllItems() [][]byte {
 
 // closeItem 收尾单个 item（message 额外发 output_text.done / content_part.done）。
 func (w *responsesUserWriter) closeItem(cur *responsesStreamItem) [][]byte {
-	if cur == nil || cur.closed {
+	if cur == nil || cur.finalStatus != "" {
 		return nil
 	}
-	cur.closed = true
+	cur.finalStatus = canonicalFinishToResponsesStatus(w.finishReason)
 	idx := cur.outputIndex
 	var out [][]byte
-	if cur.itemType == "message" {
+	switch cur.itemType {
+	case "message":
 		out = append(out, w.buildTextDone(cur, idx), w.buildContentPartDone(cur, idx))
-	}
-	// FREEFORM 工具：把缓冲的 {"input":"<content>"} 提取为原始内容，
-	// 作为单帧 delta 下发，并替换 functionArgs 为提取后的原始内容。
-	if cur.freeformBuffering {
-		if input := extractFreeformInput(cur.functionArgs); input != "" {
-			out = append(out, w.buildFunctionDeltaEventFor(cur, idx, input))
-			cur.functionArgs = input
+	case "function_call", "custom_tool_call":
+		done := map[string]any{"item_id": cur.id, "output_index": idx}
+		if cur.itemType == "custom_tool_call" {
+			// Extract the original freeform text once for delta, done and the final output.
+			cur.functionArgs = freeformInput(cur.functionArgs)
+			out = append(out, w.buildFunctionDeltaEventFor(cur, idx, cur.functionArgs))
+			done["type"], done["input"] = "response.custom_tool_call_input.done", cur.functionArgs
+		} else {
+			if cur.finalStatus == "completed" && strings.TrimSpace(cur.functionArgs) == "" {
+				cur.functionArgs += "{}"
+				out = append(out, w.buildFunctionDeltaEventFor(cur, idx, "{}"))
+			}
+			done["type"], done["arguments"] = "response.function_call_arguments.done", cur.functionArgs
+			done["name"] = cur.functionName
 		}
+		frame, _ := json.Marshal(done)
+		out = append(out, frame)
 	}
-	out = append(out, w.buildOutputItemDone(cur, idx))
-	return out
+	return append(out, w.buildOutputItemDone(cur, idx))
 }
 
 // mappedToolItemType 把工具类型映射为标准 Responses item 类型。
@@ -1021,7 +1070,7 @@ func streamItemToMap(it *responsesStreamItem) map[string]any {
 	item := map[string]any{
 		"id":     it.id,
 		"type":   it.itemType,
-		"status": "completed",
+		"status": it.finalStatus,
 	}
 	if it.itemType == "message" {
 		item["role"] = "assistant"
@@ -1181,12 +1230,7 @@ func (w *responsesUserWriter) buildCompletedEvent() [][]byte {
 		"status":     status,
 		"model":      w.model,
 		"output":     output,
-		"usage": map[string]any{
-			"input_tokens":         w.usage.InputTokens,
-			"output_tokens":        w.usage.OutputTokens,
-			"total_tokens":         w.usage.TotalTokens,
-			"input_tokens_details": map[string]any{"cached_tokens": w.usage.CachedTokens},
-		},
+		"usage":      w.usage,
 	}
 	evType := "response.completed"
 	if status == "incomplete" {
@@ -1204,18 +1248,12 @@ func (w *responsesUserWriter) buildCompletedEvent() [][]byte {
 }
 
 type responsesAccumulator struct {
-	inputTokens     int
-	outputTokens    int
-	cachedTokens    int
-	totalTokens     int
-	status          string
-	sawFunctionCall bool
-	done            bool
-	toolsByOutput   map[int]*responseStreamTool
-	toolsByItemID   map[string]*responseStreamTool
-	pendingArgs     []responseToolArgs
-	nextToolIndex   int
-	frameNumber     uint64
+	done          bool
+	toolsByOutput map[int]*responseStreamTool
+	toolsByItemID map[string]*responseStreamTool
+	pendingArgs   []responseToolArgs
+	tools         []*responseStreamTool
+	frameNumber   uint64
 }
 
 type responseStreamTool struct {
@@ -1265,11 +1303,11 @@ func (item responseStreamToolItem) argumentSnapshot() *string {
 	if item.Arguments != nil && (item.Type != "web_search_call" || *item.Arguments != "") {
 		return item.Arguments
 	}
-	if len(item.Action) > 0 && string(item.Action) != "null" {
+	if hasResponsesValue(item.Action) {
 		args := string(compactJSON(item.Action))
 		return &args
 	}
-	return item.Arguments
+	return nil
 }
 
 type responseArgsKind uint8
@@ -1331,6 +1369,9 @@ func (s *responseArgsState) apply(part responseToolArgs, initial bool) error {
 }
 
 func (a *responsesAccumulator) Feed(data []byte) ([]*public.CanonicalStreamEvent, error) {
+	if a.done {
+		return nil, errors.New("responses: event after termination")
+	}
 	var ev struct {
 		responseToolRef
 		Type      string          `json:"type"`
@@ -1354,7 +1395,7 @@ func (a *responsesAccumulator) Feed(data []byte) ([]*public.CanonicalStreamEvent
 		if err := json.Unmarshal(ev.Item, &item); err != nil {
 			return nil, err
 		}
-		if item.Type == "function_call" || item.Type == "custom_tool_call" || item.Type == "web_search_call" {
+		if isResponsesToolCall(item.Type) {
 			return a.addTool(item, ev.responseToolRef, ev.Type == "response.output_item.added")
 		}
 		return nil, nil
@@ -1376,31 +1417,65 @@ func (a *responsesAccumulator) Feed(data []byte) ([]*public.CanonicalStreamEvent
 		return a.addToolArgs(ev.responseToolRef, ev.Arguments, responseArgsLegacyCustomDone)
 
 	case "response.completed", "response.incomplete", "response.done":
-		a.done = true
-		var resp responsesResponse
-		_ = json.Unmarshal(ev.Response, &resp)
-		if resp.Status == "" {
-			if ev.Type == "response.incomplete" {
-				resp.Status = "incomplete"
-			} else {
-				resp.Status = "completed"
+		var resp struct {
+			responsesOutcome
+			Output []responseStreamToolItem `json:"output"`
+			Error  json.RawMessage          `json:"error"`
+		}
+		if json.Unmarshal(ev.Response, &resp) != nil || !public.ValidResponsesTerminal(ev.Type, resp.Status, resp.Error) {
+			return nil, errors.New("responses: invalid terminal response")
+		}
+		var events []*public.CanonicalStreamEvent
+		// Some providers only include the final tool arguments in response.output.
+		for i, item := range resp.Output {
+			if !isResponsesToolCall(item.Type) {
+				continue
+			}
+			deltas, err := a.addTool(item, responseToolRef{OutputIndex: &i}, false)
+			if err != nil {
+				return nil, err
+			}
+			events = append(events, deltas...)
+		}
+		if len(a.pendingArgs) != 0 {
+			return nil, errors.New("responses: unresolved tool arguments")
+		}
+		for _, tool := range a.tools {
+			if strings.TrimSpace(tool.name) == "" {
+				return nil, errors.New("responses: missing tool name")
+			}
+			// Only fall back to the item ID when no later snapshot can supply a call_id.
+			if !tool.started {
+				tool.id = firstNonEmpty(tool.id, tool.ItemID)
+				if strings.TrimSpace(tool.id) == "" {
+					return nil, errors.New("responses: missing tool call ID")
+				}
+				events = append(events, tool.delta(tool.args.value))
+			}
+			if tool.toolType == "web_search" && tool.args.value == "" {
+				events = append(events, tool.delta("{}"))
+			}
+			if tool.toolType != "function" || resp.Status == "incomplete" {
+				continue
+			}
+			if parseFunctionArgs(tool.args.value) == nil {
+				return nil, errors.New("responses: invalid function arguments")
+			}
+			if strings.TrimSpace(tool.args.value) == "" {
+				events = append(events, tool.delta("{}"))
 			}
 		}
-		a.status = resp.Status
-		a.inputTokens = resp.Usage.InputTokens
-		a.outputTokens = resp.Usage.OutputTokens
-		a.cachedTokens = resp.Usage.InputTokensDetails.CachedTokens
-		a.totalTokens = resp.Usage.TotalTokens
-		finishReason := a.finishReason()
-		if resp.IncompleteDetails.Reason == "content_filter" {
-			finishReason = "content_filter"
+		a.done = true
+		done := &public.CanonicalStreamEvent{Type: public.StreamEventDone, FinishReason: resp.finishReason(len(a.tools) > 0)}
+		if resp.Usage != nil {
+			u := responsesUsageToCanonical(resp.Usage)
+			// Some streams omit the total. An explicit zero must still pass validation.
+			if resp.Usage.TotalTokens == nil {
+				u.TotalTokens = u.InputTokens + u.OutputTokens
+			}
+			done.Usage = &u
 		}
-		u := a.buildUsage()
-		return []*public.CanonicalStreamEvent{{
-			Type:         public.StreamEventDone,
-			FinishReason: finishReason,
-			Usage:        &u,
-		}}, nil
+		return append(events, done), nil
 
 	case "response.failed", "response.error":
 		a.done = true
@@ -1423,22 +1498,30 @@ func (a *responsesAccumulator) addTool(item responseStreamToolItem, ref response
 		return nil, err
 	}
 	part := responseToolArgs{responseToolRef: ref, value: item.argumentSnapshot(), kind: responseArgsSnapshot, frame: a.frameNumber}
+	if initial && item.Type == "web_search_call" && part.value != nil && *part.value == "{}" {
+		part.value = nil // A placeholder must not lock in an empty action before output_item.done.
+	}
 	ref, args, err := a.reconcileToolArgs(tool, part, initial)
 	if err != nil {
 		return nil, err
 	}
+	kind := "function"
+	switch item.Type {
+	case "custom_tool_call":
+		kind = "custom"
+	case "web_search_call":
+		kind, item.Name = "web_search", "web_search"
+	}
 	if tool == nil {
-		id := firstNonEmpty(item.CallID, ref.ItemID)
-		if strings.TrimSpace(id) == "" {
-			return nil, errors.New("responses: missing tool call ID")
-		}
-		tool = &responseStreamTool{streamTool: streamTool{id: id, index: a.nextToolIndex}}
-		a.nextToolIndex++
+		tool = &responseStreamTool{streamTool: streamTool{toolType: kind, index: len(a.tools)}}
+		a.tools = append(a.tools, tool)
+	} else if tool.toolType != kind ||
+		(item.CallID != "" && tool.id != "" && tool.id != item.CallID) ||
+		(item.Name != "" && tool.name != "" && tool.name != item.Name) {
+		return nil, errors.New("responses: conflicting tool call identity")
 	}
-	if tool.name == "" {
-		tool.name = item.Name
-		tool.toolType = inferToolType(item.Name)
-	}
+	tool.id = firstNonEmpty(tool.id, item.CallID)
+	tool.name = firstNonEmpty(tool.name, item.Name)
 	return a.publishToolArgs(tool, ref, args), nil
 }
 
@@ -1545,46 +1628,25 @@ func (a *responsesAccumulator) publishToolArgs(tool *responseStreamTool, ref res
 	a.pendingArgs = slices.DeleteFunc(a.pendingArgs, func(part responseToolArgs) bool {
 		return ref.matches(part.responseToolRef)
 	})
-	a.sawFunctionCall = true
-	suffix := args.value[len(tool.args.value):]
+	previousLen := len(tool.args.value)
 	tool.args = args
-	if tool.started && suffix == "" {
+	if !tool.started {
+		if strings.TrimSpace(tool.id) == "" || strings.TrimSpace(tool.name) == "" {
+			return nil
+		}
+		return []*public.CanonicalStreamEvent{tool.delta(args.value)}
+	}
+	if len(args.value) == previousLen {
 		return nil
 	}
-	return []*public.CanonicalStreamEvent{tool.delta(suffix)}
+	return []*public.CanonicalStreamEvent{tool.delta(args.value[previousLen:])}
 }
 
 func (a *responsesAccumulator) Flush() (*public.CanonicalStreamEvent, error) {
 	if a.done {
 		return nil, nil
 	}
-	u := a.buildUsage()
-	return &public.CanonicalStreamEvent{
-		Type:         public.StreamEventDone,
-		FinishReason: a.finishReason(),
-		Usage:        &u,
-	}, nil
-}
-
-// finishReason 计算流式完成事件的原因：若流中出现过 function_call，
-// 则归一为 tool_calls（对应设计文档 (4) ④ 的断言）。
-func (a *responsesAccumulator) finishReason() string {
-	if a.sawFunctionCall && a.status == "completed" {
-		return "tool_calls"
-	}
-	return responsesStatusToCanonical(a.status)
-}
-
-func (a *responsesAccumulator) buildUsage() public.CanonicalUsage {
-	if a.totalTokens == 0 {
-		a.totalTokens = a.inputTokens + a.outputTokens
-	}
-	return public.CanonicalUsage{
-		InputTokens:  a.inputTokens,
-		OutputTokens: a.outputTokens,
-		TotalTokens:  a.totalTokens,
-		CachedTokens: a.cachedTokens,
-	}
+	return nil, errors.New("responses: stream ended without terminal event")
 }
 
 // ---- 辅助 ----
@@ -1618,6 +1680,14 @@ func parseResponsesContentParts(raw json.RawMessage) []responsesContentPart {
 	return nil
 }
 
+func responsesImageBlock(part responsesContentPart) public.CanonicalContent {
+	block := public.CanonicalContent{Type: "image", ImageURL: part.ImageURL}
+	if part.Detail != "" {
+		block.Extra = map[string]json.RawMessage{"detail": marshalString(part.Detail)}
+	}
+	return block
+}
+
 // parseResponsesTextContent 把 string 或 content part 数组统一成 Canonical 文本块。
 // 额外处理 web_search_call 的 output（web_search_result 数组），把标题/链接/正文透传给
 // 下游模型，避免搜索结果内容被吞。
@@ -1631,7 +1701,7 @@ func parseResponsesTextContent(raw json.RawMessage) []public.CanonicalContent {
 				out = append(out, public.CanonicalContent{Type: "text", Text: p.Text})
 			}
 		case "input_image", "output_image", "image":
-			out = append(out, public.CanonicalContent{Type: "image", ImageURL: p.ImageURL})
+			out = append(out, responsesImageBlock(p))
 		case "input_video", "output_video", "video":
 			out = append(out, public.CanonicalContent{Type: "video", VideoURL: p.VideoURL})
 		case "web_search_result":
@@ -1654,21 +1724,29 @@ func parseResponsesTextContent(raw json.RawMessage) []public.CanonicalContent {
 	return out
 }
 
-// parseResponsesToolOutput 解析工具结果（function_call_output /
-// custom_tool_call_output 的 output、Chat 风格 tool 消息的 content）为 Canonical
-// 文本块。
-//
-// 与 parseResponsesTextContent 的关键区别：工具结果必须始终产出至少一个块。
-// 下游 Chat 格式要求 tool 消息带 content 字符串；若这里返回空切片，
-// openai.go 的 blocksToText 会得到空串，go-openai 的 omitempty 再把 content
-// 字段整个丢掉，最终下游收到 {"role":"tool","tool_call_id":"..."} —— 严格校验的
-// Pydantic 后端直接 400（并在 union 分支上展开成一堆校验错误，看起来像上百条）。
-// 这是 /v1/responses 经 direct backend 转发失败的根因，解析层必须兜住。
-//
-// 规则：
-//   - null / 空 / 空白 → 一个空 text 块（保证 content 字段存在）；
-//   - 已知 content part / 字符串 → 复用 parseResponsesTextContent；
-//   - 无法识别的对象/数组（工具返回的原始 JSON）→ 原文转文本透传，而不是丢弃。
+func responsesToolResult(messages []public.CanonicalMessage, index int, item responsesItem) public.CanonicalMessage {
+	field, raw := "output", item.Output
+	if item.Type == "message" || item.Type == "" {
+		field, raw = "content", item.Content
+	}
+	parts := parseResponsesToolOutput(raw)
+	msg := public.CanonicalMessage{Role: "tool"}
+	if slices.ContainsFunc(parts, func(b public.CanonicalContent) bool { return b.Type == "image" || b.Type == "video" }) {
+		msg.MediaToolParam = fmt.Sprintf("input[%d].%s", index, field)
+	}
+	switch item.Type {
+	case "function_call_output", "custom_tool_call_output":
+		msg.ToolCallID = resolveToolResultCallID(messages, item, msg.MediaToolParam != "")
+	case "message", "":
+		msg.ToolCallID = item.ToolCallID
+	default: // Inline result belongs to the call itself.
+		msg.ToolCallID = firstNonEmpty(item.CallID, item.ID)
+	}
+	msg.Content = []public.CanonicalContent{{Type: "tool_result", ID: msg.ToolCallID, Content: parts}}
+	return msg
+}
+
+// 工具结果至少保留一个块；不认识的 JSON 按原文保留为文本。
 func parseResponsesToolOutput(raw json.RawMessage) []public.CanonicalContent {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
@@ -1695,13 +1773,22 @@ func parseResponsesToolOutput(raw json.RawMessage) []public.CanonicalContent {
 // resolveToolResultCallID 为工具结果消息确定 tool_call_id。
 //
 // 优先用 item 自带的 call_id；缺失时再尝试 item.id（部分客户端把 call_id 放在
-// id 里），但仅当该 id 确实对应前面某条 assistant 工具调用时才采用——否则用
-// item 自身的消息 id 冒充 call_id 只会造成错配，比留空更糟。都不匹配时关联最近
-// 一条尚未被工具结果匹配的 assistant 工具调用。仍找不到则返回空串，交由
-// openai.go 的 findUnmatchedToolCallID 在构建阶段再次兜底。
-func resolveToolResultCallID(messages []public.CanonicalMessage, item responsesItem) string {
+// id 里），但仅当该 id 确实对应前面的工具调用时才采用。纯文本可回退到最近的
+// 未匹配调用，媒体只能回退到本轮唯一的未匹配调用。
+func resolveToolResultCallID(messages []public.CanonicalMessage, item responsesItem, requireUnique bool) string {
 	if item.CallID != "" {
 		return item.CallID
+	}
+	if requireUnique {
+		// IDs can be reused across turns. Only results after this assistant consume its calls.
+		i := len(messages) - 1
+		for i >= 0 && messages[i].Role == "tool" {
+			i--
+		}
+		if i < 0 || messages[i].Role != "assistant" {
+			return ""
+		}
+		messages = messages[i:]
 	}
 	if item.ID != "" {
 		for _, m := range messages {
@@ -1710,12 +1797,7 @@ func resolveToolResultCallID(messages []public.CanonicalMessage, item responsesI
 			}
 		}
 	}
-	return lastUnmatchedToolCallID(messages)
-}
-
-// lastUnmatchedToolCallID 返回最近一条 assistant 消息里尚未被任何 tool 消息匹配的
-// tool_call.id（从后往前找），没有则返回空串。
-func lastUnmatchedToolCallID(messages []public.CanonicalMessage) string {
+	// Never guess which parallel call produced a media result.
 	matched := make(map[string]bool, len(messages))
 	for _, m := range messages {
 		if m.Role == "tool" && m.ToolCallID != "" {
@@ -1727,16 +1809,26 @@ func lastUnmatchedToolCallID(messages []public.CanonicalMessage) string {
 			continue
 		}
 		tcs := messages[i].ToolCalls
+		var candidate string
 		for j := len(tcs) - 1; j >= 0; j-- {
 			if id := tcs[j].ID; id != "" && !matched[id] {
-				return id
+				if !requireUnique {
+					return id
+				}
+				if candidate != "" {
+					return ""
+				}
+				candidate = id
 			}
+		}
+		if requireUnique {
+			return candidate
 		}
 	}
 	return ""
 }
 
-func responsesMessageToCanonical(item responsesItem, tools []public.CanonicalTool) public.CanonicalMessage {
+func responsesMessageToCanonical(item responsesItem, cr *public.CanonicalRequest, index int) public.CanonicalMessage {
 	cm := public.CanonicalMessage{Role: item.Role}
 	if cm.Role == "" {
 		cm.Role = "user"
@@ -1746,13 +1838,7 @@ func responsesMessageToCanonical(item responsesItem, tools []public.CanonicalToo
 	// 即使 tool_call_id 为空（如 Codex CLI 对不支持的调用生成的 "unsupported call"
 	// 结果），也保留为 tool 消息，由下游 BuildUpstreamRequest 兜底关联 ID。
 	if item.Role == "tool" {
-		cm.ToolCallID = item.ToolCallID
-		cm.Content = []public.CanonicalContent{{
-			Type:    "tool_result",
-			ID:      item.ToolCallID,
-			Content: parseResponsesToolOutput(item.Content),
-		}}
-		return cm
+		return responsesToolResult(cr.Messages, index, item)
 	}
 
 	for _, p := range parseResponsesContentParts(item.Content) {
@@ -1760,20 +1846,21 @@ func responsesMessageToCanonical(item responsesItem, tools []public.CanonicalToo
 		case "input_text", "output_text", "text", "":
 			if p.Text != "" {
 				cm.Content = append(cm.Content, public.CanonicalContent{Type: "text", Text: p.Text})
+			} else if len(item.ToolCalls) == 0 {
+				cr.UnmappedInput = true
 			}
 		case "input_image", "output_image", "image":
-			cm.Content = append(cm.Content, public.CanonicalContent{Type: "image", ImageURL: p.ImageURL})
+			cm.Content = append(cm.Content, responsesImageBlock(p))
 		case "input_video", "output_video", "video":
 			cm.Content = append(cm.Content, public.CanonicalContent{Type: "video", VideoURL: p.VideoURL})
 		case "reasoning", "summary_text":
 			// 思考内容 → thinking 块（reasoning 模型要求回传 reasoning_content）。
-			text := p.Text
-			if text == "" && len(p.Summary) > 0 {
-				text = extractResponsesReasoningText(p.Summary)
-			}
+			text := responsesReasoningInput(cr, p.Text, p.Summary, p.Content, p.EncryptedContent)
 			if text != "" {
 				cm.Content = append(cm.Content, public.CanonicalContent{Type: "thinking", Text: text})
 			}
+		default:
+			cr.UnmappedInput = true
 		}
 	}
 
@@ -1784,7 +1871,7 @@ func responsesMessageToCanonical(item responsesItem, tools []public.CanonicalToo
 			// 丢弃导致上游 400、Codex 中断。
 			name := tc.Function.Name
 			if name == "" {
-				name = lookupToolName(tools, tc.ID, "function_call")
+				name = lookupToolName(cr.Tools, tc.ID, "function_call")
 			}
 			cm.ToolCalls = append(cm.ToolCalls, public.CanonicalToolCall{
 				ID:        tc.ID,
@@ -1810,10 +1897,17 @@ func canonicalMessageToResponsesItem(cm public.CanonicalMessage) []responsesItem
 			if b.Type != "tool_result" {
 				continue
 			}
+			output := marshalString(blocksToText(b.Content))
+			for _, part := range b.Content {
+				if part.Type == "image" || part.Type == "video" {
+					output = marshalResponsesParts(responsesInputParts(b.Content))
+					break
+				}
+			}
 			items = append(items, responsesItem{
 				Type:   "function_call_output",
 				CallID: firstNonEmpty(b.ID, cm.ToolCallID),
-				Output: marshalString(blocksToText(b.Content)),
+				Output: output,
 			})
 		}
 		if len(items) == 0 {
@@ -1826,24 +1920,14 @@ func canonicalMessageToResponsesItem(cm public.CanonicalMessage) []responsesItem
 		return items
 	}
 
-	// assistant 带 tool_use → function_call item；否则 message item。
-	parts := make([]responsesContentPart, 0, len(cm.Content))
+	var items []responsesItem
 	for _, b := range cm.Content {
-		switch b.Type {
-		case "text":
-			parts = append(parts, responsesContentPart{Type: "input_text", Text: b.Text})
-		case "image":
-			parts = append(parts, responsesContentPart{Type: "input_image", ImageURL: b.ImageURL})
-		case "video":
-			parts = append(parts, responsesContentPart{Type: "input_video", VideoURL: b.VideoURL})
-		case "thinking":
-			// 保留思考内容（reasoning_content），reasoning 模型要求回传。
-			parts = append(parts, responsesContentPart{Type: "summary_text", Text: b.Text})
+		if b.Type == "thinking" {
+			items = append(items, responsesItem{Type: "reasoning", Summary: marshalResponsesParts([]responsesContentPart{{Type: "summary_text", Text: b.Text}})})
 		}
 	}
-
-	var items []responsesItem
-	if len(parts) > 0 || len(cm.ToolCalls) == 0 {
+	parts := responsesInputParts(cm.Content)
+	if len(parts) > 0 || len(cm.ToolCalls) == 0 && len(items) == 0 {
 		items = append(items, responsesItem{
 			Type:    "message",
 			Role:    cm.Role,
@@ -1861,6 +1945,21 @@ func canonicalMessageToResponsesItem(cm public.CanonicalMessage) []responsesItem
 	return items
 }
 
+func responsesInputParts(blocks []public.CanonicalContent) []responsesContentPart {
+	parts := make([]responsesContentPart, 0, len(blocks))
+	for _, b := range blocks {
+		switch b.Type {
+		case "text":
+			parts = append(parts, responsesContentPart{Type: "input_text", Text: b.Text})
+		case "image":
+			parts = append(parts, responsesContentPart{Type: "input_image", ImageURL: b.ImageURL, Detail: rawToString(b.Extra["detail"])})
+		case "video":
+			parts = append(parts, responsesContentPart{Type: "input_video", VideoURL: b.VideoURL})
+		}
+	}
+	return parts
+}
+
 func marshalResponsesItems(items []responsesItem) json.RawMessage {
 	b, _ := json.Marshal(items)
 	return b
@@ -1871,28 +1970,26 @@ func marshalResponsesParts(parts []responsesContentPart) json.RawMessage {
 	return b
 }
 
-func responsesStatusToCanonical(status string) string {
-	switch status {
-	case "completed", "":
-		return "stop"
-	case "incomplete":
-		return "length"
-	default:
-		return status
-	}
+func isResponsesToolCall(kind string) bool {
+	return kind == "function_call" || kind == "custom_tool_call" || kind == "web_search_call"
 }
 
-// responsesFinishReason 计算非流式响应的完成原因：completed 且 output 含
-// function_call 时归一为 tool_calls。
-func responsesFinishReason(resp responsesResponse) string {
-	if resp.Status == "completed" {
-		for _, item := range resp.Output {
-			if item.Type == "function_call" {
-				return "tool_calls"
-			}
+// A streaming upstream may omit previously emitted tool calls from its terminal output.
+func (resp *responsesOutcome) finishReason(hasTools bool) string {
+	switch resp.Status {
+	case "completed", "":
+		if hasTools {
+			return "tool_calls"
 		}
+		return "stop"
+	case "incomplete":
+		if resp.IncompleteDetails != nil && resp.IncompleteDetails.Reason == "content_filter" {
+			return "content_filter"
+		}
+		return "length"
+	default:
+		return resp.Status
 	}
-	return responsesStatusToCanonical(resp.Status)
 }
 
 // canonicalFinishToResponsesStatus 把 canonical finish_reason 映射为 Responses
@@ -1921,23 +2018,65 @@ func responsesIncompleteReason(fr string) string {
 	return "max_output_tokens"
 }
 
-func responsesUsageToCanonical(u responsesUsage) public.CanonicalUsage {
-	return public.CanonicalUsage{
-		InputTokens:  u.InputTokens,
-		OutputTokens: u.OutputTokens,
-		TotalTokens:  u.TotalTokens,
-		CachedTokens: u.InputTokensDetails.CachedTokens,
+func responsesUsageToCanonical(u *responsesUsage) public.CanonicalUsage {
+	if u == nil {
+		return public.CanonicalUsage{CacheReadMissing: true}
 	}
+	cu := public.CanonicalUsage{InputTokens: u.InputTokens, OutputTokens: u.OutputTokens}
+	if u.TotalTokens != nil {
+		cu.TotalTokens = *u.TotalTokens
+	}
+	if cached := u.InputTokensDetails.CachedTokens; cached != nil {
+		cu.CachedTokens = *cached
+	} else {
+		cu.CacheReadMissing = true
+	}
+	return cu
 }
 
-func canonicalToResponsesUsage(cu public.CanonicalUsage) responsesUsage {
-	u := responsesUsage{
+func canonicalToResponsesUsage(cu public.CanonicalUsage) *responsesUsage {
+	u := &responsesUsage{
 		InputTokens:  cu.InputTokens,
 		OutputTokens: cu.OutputTokens,
-		TotalTokens:  cu.TotalTokens,
+		TotalTokens:  &cu.TotalTokens,
 	}
-	u.InputTokensDetails.CachedTokens = cu.CachedTokens
+	if !cu.CacheReadMissing {
+		u.InputTokensDetails.CachedTokens = &cu.CachedTokens
+	}
 	return u
+}
+
+func hasResponsesValue(raw json.RawMessage) bool {
+	return len(raw) != 0 && string(raw) != "null"
+}
+
+func hasEncryptedReasoning(raw json.RawMessage) bool {
+	return hasResponsesValue(raw) && string(raw) != `""`
+}
+
+func responsesReasoningInput(cr *public.CanonicalRequest, text string, summary, content, encrypted json.RawMessage) string {
+	// A readable summary cannot substitute for provider-managed reasoning state.
+	if hasEncryptedReasoning(encrypted) || hasResponsesValue(content) && string(compactJSON(content)) != "[]" {
+		cr.StatefulInput = true
+	}
+	if hasResponsesValue(summary) {
+		parts := parseResponsesContentParts(summary)
+		for _, p := range parts {
+			switch p.Type {
+			case "summary_text", "text", "output_text", "":
+				text += p.Text
+			default:
+				cr.StatefulInput = true
+			}
+			if hasEncryptedReasoning(p.EncryptedContent) || hasResponsesValue(p.Content) {
+				cr.StatefulInput = true
+			}
+		}
+	}
+	if strings.TrimSpace(text) == "" {
+		cr.StatefulInput = true
+	}
+	return text
 }
 
 func extractResponsesReasoningText(summary json.RawMessage) string {
@@ -2002,13 +2141,13 @@ func lookupToolName(tools []public.CanonicalTool, callID, itemType string) strin
 // 都没有则回退为空对象 {}。
 func extractToolCallArgs(item responsesItem) string {
 	// custom_tool_call 用 input 字段（Codex 规范）。
-	if item.Type == "custom_tool_call" && item.Input != "" {
-		return item.Input
+	if item.Type == "custom_tool_call" && item.Input != nil {
+		return *item.Input
 	}
 	if item.Arguments != "" {
 		return item.Arguments
 	}
-	if len(item.Action) > 0 {
+	if hasResponsesValue(item.Action) {
 		if b := compactJSON(item.Action); len(b) > 0 {
 			return string(b)
 		}

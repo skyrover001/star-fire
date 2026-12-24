@@ -2,8 +2,8 @@ package models
 
 import (
 	"errors"
-	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -11,13 +11,14 @@ import (
 )
 
 type User struct {
-	ID         string  `gorm:"primaryKey" json:"id"` // 应用层分配的字符串 ID（MySQL 下 autoIncrement 标签无效且具误导性，故移除）
-	Username   string  `gorm:"uniqueIndex;not null" json:"username"`
-	Password   string  `gorm:"not null" json:"-"`
-	Email      string  `gorm:"index" json:"email"`
-	Role       string  `gorm:"default:user;not null" json:"role"`
-	Balance    float64 `gorm:"default:0;not null" json:"balance"`     // 账户余额（元）
-	TotalSpent float64 `gorm:"default:0;not null" json:"total_spent"` // 累计消费（元）
+	ID             string  `gorm:"primaryKey" json:"id"` // 应用层分配的字符串 ID（MySQL 下 autoIncrement 标签无效且具误导性，故移除）
+	Username       string  `gorm:"uniqueIndex;not null" json:"username"`
+	Password       string  `gorm:"not null" json:"-"`
+	SessionVersion uint64  `gorm:"default:0;not null" json:"-"`
+	Email          string  `gorm:"index" json:"email"`
+	Role           string  `gorm:"default:user;not null" json:"role"`
+	Balance        float64 `gorm:"default:0;not null" json:"balance"`     // 账户余额（元）
+	TotalSpent     float64 `gorm:"default:0;not null" json:"total_spent"` // 累计消费（元）
 	// 消费者会员等级：normal / vip / svip，默认普通会员。
 	// 用于消费者端（调用 API 推理）的限流等权益。
 	Membership         string     `gorm:"default:normal;not null" json:"membership"`
@@ -60,12 +61,10 @@ func (udb *UserDB) GetUser(username string) (*User, error) {
 // ValidatePassword
 func (udb *UserDB) ValidatePassword(username, password string) (*User, error) {
 	user, err := udb.GetUser(username)
-	fmt.Println("Validating user:", username, "Error:", err)
 	if err != nil {
 		if err.Error() == "user not found" {
 			var userByEmail User
 			result := udb.db.Where("email = ?", username).First(&userByEmail)
-			fmt.Println("result is:", result)
 			if result.Error != nil {
 				return nil, errors.New("user not found")
 			}
@@ -75,9 +74,7 @@ func (udb *UserDB) ValidatePassword(username, password string) (*User, error) {
 		}
 	}
 
-	fmt.Println("Validating password:", password, "for user:", user.Username, "user.Password:", user.Password)
 	err = bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password))
-	fmt.Println("err==", err)
 	if err != nil {
 		return nil, errors.New("password is incorrect")
 	}
@@ -118,6 +115,29 @@ func (udb *UserDB) GetUserByID(id string) (*User, error) {
 		return nil, result.Error
 	}
 	return &user, nil
+}
+
+// Email is indexed but not unique in existing databases. Never guess a reset target.
+func (udb *UserDB) PasswordResetUser(email string) (*User, error) {
+	var users []User
+	if err := udb.db.Select("id", "email", "session_version").Where("LOWER(email) = LOWER(?)", email).Limit(2).Find(&users).Error; err != nil {
+		return nil, err
+	}
+	if len(users) != 1 || !strings.EqualFold(users[0].Email, email) {
+		return nil, nil
+	}
+	return &users[0], nil
+}
+
+// ReplacePassword atomically invalidates old JWTs and rejects stale password checks or reset codes.
+func (udb *UserDB) ReplacePassword(id, email string, version uint64, password string) (bool, error) {
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return false, err
+	}
+	result := udb.db.Model(&User{}).Where("id = ? AND email = ? AND session_version = ?", id, email, version).
+		Updates(map[string]any{"password": string(hash), "session_version": gorm.Expr("session_version + 1")})
+	return result.RowsAffected == 1, result.Error
 }
 
 // UpdateUser
@@ -233,7 +253,7 @@ func (udb *UserDB) AddBalance(userID string, amount float64) error {
 // GetBalance returns user's balance and total spent
 func (udb *UserDB) GetBalance(userID string) (balance float64, totalSpent float64, err error) {
 	var user User
-	result := udb.db.Where("id = ?", userID).First(&user)
+	result := udb.db.Select("balance", "total_spent").Where("id = ?", userID).First(&user)
 	if result.Error != nil {
 		return 0, 0, result.Error
 	}

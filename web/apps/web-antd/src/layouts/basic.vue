@@ -4,7 +4,7 @@ import { useRouter } from 'vue-router';
 
 import { AuthenticationLoginExpiredModal } from '@vben/common-ui';
 import { useWatermark } from '@vben/hooks';
-import { BookOpenText, CircleHelp, MdiGithub, VipCrown } from '@vben/icons';
+import { BookOpenText, CircleHelp, LockKeyhole, MdiGithub, VipCrown } from '@vben/icons';
 import {
   BasicLayout,
   LockScreen,
@@ -23,6 +23,7 @@ import {
 } from '#/api/core/notification';
 import { $t } from '#/locales';
 import { useAuthStore } from '#/store';
+import ChangePassword from '#/views/_core/authentication/change-password.vue';
 import LoginForm from '#/views/_core/authentication/login.vue';
 
 const userStore = useUserStore();
@@ -45,7 +46,15 @@ const openMembership = () => {
   router.push('/membership');
 };
 
+const changingPassword = ref(false);
 const menus = computed(() => [
+  {
+    handler: () => {
+      changingPassword.value = true;
+    },
+    icon: LockKeyhole,
+    text: $t('page.auth.changePassword'),
+  },
   {
     handler: openMembership,
     icon: VipCrown,
@@ -216,6 +225,7 @@ watch(
       />
     </template>
     <template #extra>
+      <ChangePassword v-if="changingPassword" @close="changingPassword = false" />
       <AuthenticationLoginExpiredModal
         v-model:open="accessStore.loginExpired"
         :avatar

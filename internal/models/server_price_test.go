@@ -212,6 +212,8 @@ func TestEmbeddingInventoryRespectsReportedType(t *testing.T) {
 		want       bool
 	}{
 		{"neutral", "embedding", true}, {"embed-chat", "LLM", false},
+		{"gpt-4o-search-preview", "", false}, {"deep-research", "", false},
+		{"text-search-ada-query-001", "", true}, {"code-search-babbage-text-001", "", true},
 		{"bge-chat", "chat", false}, {"legacy-embed", "", true}, {"neutral", "", false},
 	} {
 		if got := isEmbeddingInventoryModel(&public.Model{Name: tc.name, Type: tc.kind}); got != tc.want {

@@ -23,18 +23,29 @@ type CanonicalRequest struct {
 	TopP        *float64           `json:"top_p"`
 	// StopSequences 停止序列（Anthropic stop_sequences / OpenAI Chat stop）。
 	// 上游模型命中任一序列时立即停止，并返回 stop_reason: stop_sequence。
-	StopSequences []string                   `json:"stop_sequences,omitempty"`
-	Thinking      json.RawMessage            `json:"thinking,omitempty"` // 透传 thinking/reasoning 参数
-	Extra         map[string]json.RawMessage `json:"extra,omitempty"`    // 无法映射的原始字段透传（保底无损）
+	StopSequences     []string                   `json:"stop_sequences,omitempty"`
+	Thinking          json.RawMessage            `json:"thinking,omitempty"` // 透传 thinking/reasoning 参数
+	ToolChoice        json.RawMessage            `json:"tool_choice,omitempty"`
+	ParallelToolCalls *bool                      `json:"parallel_tool_calls,omitempty"`
+	Extra             map[string]json.RawMessage `json:"extra,omitempty"` // 无法映射的原始字段透传（保底无损）
+	// The raw request remains usable even when its input cannot be reconstructed.
+	UnmappedInput bool `json:"-"`
+	StatefulInput bool `json:"-"`
+	// Only fixed field names and array indexes, never request values.
+	ConversionParam  string          `json:"-"`
+	ConversionReason string          `json:"-"`
+	OrderedRoleParam string          `json:"-"`
+	OutputSchema     json.RawMessage `json:"-"`
 }
 
 // CanonicalMessage 是统一后的消息。
 type CanonicalMessage struct {
-	Role       string              `json:"role"` // system | user | assistant | tool
-	Content    []CanonicalContent  `json:"content"`
-	ToolCalls  []CanonicalToolCall `json:"tool_calls,omitempty"`   // assistant 的工具调用
-	ToolCallID string              `json:"tool_call_id,omitempty"` // tool 消息关联的 tool_use id
-	Name       string              `json:"name,omitempty"`
+	Role           string              `json:"role"` // system | user | assistant | tool
+	Content        []CanonicalContent  `json:"content"`
+	ToolCalls      []CanonicalToolCall `json:"tool_calls,omitempty"`   // assistant 的工具调用
+	ToolCallID     string              `json:"tool_call_id,omitempty"` // tool 消息关联的 tool_use id
+	Name           string              `json:"name,omitempty"`
+	MediaToolParam string              `json:"-"` // Original field path for this result, not the first media in the history.
 }
 
 // CanonicalContent 是统一后的内容块。
@@ -65,6 +76,7 @@ type CanonicalTool struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	Parameters  json.RawMessage `json:"parameters,omitempty"` // JSON Schema
+	Strict      *bool           `json:"strict,omitempty"`
 	// Raw 保留非 function 工具的原始 JSON（如 web_search / tool_search），
 	// 供下游转换时原样透传，避免丢失工具类型。
 	Raw json.RawMessage `json:"raw,omitempty"`
@@ -84,6 +96,7 @@ type CanonicalToolCall struct {
 // CanonicalResponse 是三种格式响应的无损中间表示。
 type CanonicalResponse struct {
 	ID           string             `json:"id"`
+	Model        string             `json:"model,omitempty"`
 	Content      []CanonicalContent `json:"content"`
 	Usage        CanonicalUsage     `json:"usage"`
 	FinishReason string             `json:"finish_reason,omitempty"`
@@ -94,10 +107,14 @@ type CanonicalResponse struct {
 
 // CanonicalUsage 是统一后的 token 用量。
 type CanonicalUsage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
-	TotalTokens  int `json:"total_tokens"`
-	CachedTokens int `json:"cached_tokens"` // 缓存命中输入 tokens
+	InputTokens         int  `json:"input_tokens"`
+	OutputTokens        int  `json:"output_tokens"`
+	TotalTokens         int  `json:"total_tokens"`
+	CachedTokens        int  `json:"cached_tokens"` // 归一化后只含缓存读取，已计入 InputTokens
+	CacheCreationTokens int  `json:"-"`
+	CacheReadMissing    bool `json:"-"` // 区分未测量和明确上报的零读取
+	// 仅 Anthropic 原始解析结果：InputTokens 不含缓存，CachedTokens 包含读取和创建。
+	AnthropicRaw bool `json:"-"`
 }
 
 // CanonicalStreamEvent 是统一后的流式事件。

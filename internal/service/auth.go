@@ -35,7 +35,7 @@ func (s *AuthService) Login(req *LoginRequest) (*LoginResponse, error) {
 	}
 
 	// 生成JWT令牌
-	token, err := utils.GenerateToken(user.ID, user.Username, user.Role)
+	token, err := utils.GenerateToken(user.ID, user.Username, user.Role, user.SessionVersion)
 	if err != nil {
 		return nil, errors.New("生成令牌失败")
 	}

@@ -3,6 +3,8 @@ package format
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/sashabaranov/go-openai"
@@ -13,7 +15,7 @@ import (
 // OpenAIConverter 实现 OpenAI Chat Completions ↔ Canonical 的双向转换。
 //
 // 详见 docs/multi-format-api-design.md 3.1 节。
-type OpenAIConverter struct{}
+type OpenAIConverter struct{ tools []public.CanonicalTool }
 
 func init() {
 	Register(public.FormatOpenAI, &OpenAIConverter{})
@@ -21,8 +23,8 @@ func init() {
 
 // ParseRequest 解析 OpenAI Chat 请求 → Canonical。
 func (c *OpenAIConverter) ParseRequest(body []byte) (*public.CanonicalRequest, error) {
-	var req openai.ChatCompletionRequest
-	if err := json.Unmarshal(body, &req); err != nil {
+	req, enableThinking, err := public.DecodeChatInference(body)
+	if err != nil {
 		return nil, err
 	}
 	if req.Model == "" {
@@ -56,37 +58,86 @@ func (c *OpenAIConverter) ParseRequest(body []byte) (*public.CanonicalRequest, e
 	if len(req.Stop) > 0 {
 		cr.StopSequences = req.Stop
 	}
-	// reasoning_effort → Thinking（保留为字符串字面量）。
+	cr.Extra = extractRawTopLevelFields(body, "chat_template_kwargs", "prompt_cache_key", "client_metadata", "metadata", "store", "thinking", "tools", "tool_choice")
+	cr.Thinking = cr.Extra["thinking"]
+	delete(cr.Extra, "thinking")
 	if req.ReasoningEffort != "" {
 		cr.Thinking = marshalString(req.ReasoningEffort)
-	}
-	// chat_template_kwargs → Extra（go-openai v1.41.2 无该字段，从原始 JSON 提取）。
-	// vLLM 后端通过它控制推理模板行为（如 {"thinking":false} 关闭思考模式），
-	// OpenAI→openai 往返必须无损透传，否则推理模型提前截断时返回空 content。
-	if extra := extractRawTopLevelFields(body, "chat_template_kwargs"); extra != nil {
-		cr.Extra = extra
-	}
-
-	for _, t := range req.Tools {
-		ct := public.CanonicalTool{Type: string(t.Type)}
-		if t.Function != nil {
-			ct.Name = t.Function.Name
-			ct.Description = t.Function.Description
-			if t.Function.Parameters != nil {
-				ct.Parameters, _ = json.Marshal(t.Function.Parameters)
-			}
+	} else if enableThinking != nil {
+		cr.Thinking = marshalString("none")
+		if *enableThinking {
+			cr.Thinking = marshalString("medium")
 		}
-		cr.Tools = append(cr.Tools, ct)
+	}
+	readToolChoice(cr, cr.Extra["tool_choice"])
+	delete(cr.Extra, "tool_choice")
+	if parallel, ok := req.ParallelToolCalls.(bool); ok {
+		cr.ParallelToolCalls = &parallel
+	} else if req.ParallelToolCalls != nil {
+		unmapped(cr, "parallel_tool_calls", "expected a boolean")
+	}
+	// Keep JSON schema numbers and explicit strict=false intact across protocols.
+	if raw := cr.Extra["tools"]; raw != nil {
+		var tools []struct {
+			Type     string
+			Function public.CanonicalTool
+		}
+		if json.Unmarshal(raw, &tools) != nil {
+			unmapped(cr, "tools", "invalid tool definitions")
+		}
+		for _, t := range tools {
+			t.Function.Type = t.Type
+			t.Function.Raw = nil
+			t.Function.Parameters = compactJSON(t.Function.Parameters)
+			cr.Tools = append(cr.Tools, t.Function)
+		}
+		delete(cr.Extra, "tools")
 	}
 
 	var pendingToolIDs []string
 	pendingUsed := 0
 
-	for _, m := range req.Messages {
-		// developer 视同 system（OpenAI Responses 的 developer 角色承载系统指令）。
+	var rawMessages []struct{ Content json.RawMessage }
+	for i, m := range req.Messages {
+		blocks := messageToBlocks(m)
+		if len(blocks) != len(m.MultiContent) && len(m.MultiContent) != 0 {
+			// The SDK keeps video_url's type, but drops the URL itself.
+			if rawMessages == nil {
+				_ = json.Unmarshal(extractRawTopLevelFields(body, "messages")["messages"], &rawMessages)
+			}
+			var parts []struct {
+				VideoURL struct{ URL string } `json:"video_url"`
+			}
+			if i < len(rawMessages) {
+				_ = json.Unmarshal(rawMessages[i].Content, &parts)
+			}
+			for j, part := range m.MultiContent {
+				if part.Type == "video_url" && j < len(parts) && j <= len(blocks) {
+					blocks = slices.Insert(blocks, j, public.CanonicalContent{Type: "video", VideoURL: parts[j].VideoURL.URL})
+				}
+			}
+			if len(blocks) != len(m.MultiContent) {
+				unmapped(cr, fmt.Sprintf("messages[%d].content", i), "unsupported Chat content block")
+			}
+		}
+		if m.FunctionCall != nil {
+			unmapped(cr, fmt.Sprintf("messages[%d].function_call", i), "legacy function calls require native Chat")
+		}
+		if m.Refusal != "" {
+			unmapped(cr, fmt.Sprintf("messages[%d].refusal", i), "refusal history requires native Chat")
+		}
 		if m.Role == openai.ChatMessageRoleSystem || m.Role == "developer" {
-			// 系统提示提取到顶层 System。
-			cr.System = append(cr.System, messageToBlocks(m)...)
+			if len(blocks) == 0 || len(m.ToolCalls) != 0 || m.ReasoningContent != "" {
+				unmapped(cr, fmt.Sprintf("messages[%d].content", i), "expected text instructions")
+			}
+			if len(cr.Messages) == 0 {
+				cr.System = append(cr.System, blocks...)
+			} else {
+				if cr.OrderedRoleParam == "" {
+					cr.OrderedRoleParam = fmt.Sprintf("messages[%d].role", i)
+				}
+				cr.Messages = append(cr.Messages, public.CanonicalMessage{Role: m.Role, Content: blocks})
+			}
 			continue
 		}
 
@@ -117,10 +168,13 @@ func (c *OpenAIConverter) ParseRequest(body []byte) (*public.CanonicalRequest, e
 			cm.Content = []public.CanonicalContent{{
 				Type:    "tool_result",
 				ID:      id,
-				Content: messageToBlocks(m),
+				Content: blocks,
 			}}
 		} else {
-			cm.Content = messageToBlocks(m)
+			if m.ReasoningContent != "" {
+				cm.Content = append(cm.Content, public.CanonicalContent{Type: "thinking", Text: m.ReasoningContent})
+			}
+			cm.Content = append(cm.Content, blocks...)
 			// assistant 的工具调用：同时填充 Content 的 tool_use 块与 ToolCalls。
 			for _, tc := range m.ToolCalls {
 				id := strings.TrimSpace(tc.ID)
@@ -149,11 +203,28 @@ func (c *OpenAIConverter) ParseRequest(body []byte) (*public.CanonicalRequest, e
 	return cr, nil
 }
 
+// The SDK's bool with omitempty cannot distinguish omitted strict from false.
+type chatRequestTool struct {
+	Type     string `json:"type"`
+	Function struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description,omitempty"`
+		Parameters  json.RawMessage `json:"parameters,omitempty"`
+		Strict      *bool           `json:"strict,omitempty"`
+	} `json:"function"`
+}
+
 // BuildUpstreamRequest 将 Canonical 请求 → OpenAI Chat 请求。
 func (c *OpenAIConverter) BuildUpstreamRequest(cr *public.CanonicalRequest) ([]byte, error) {
-	req := openai.ChatCompletionRequest{
-		Model:  cr.Model,
-		Stream: cr.Stream,
+	var req struct {
+		openai.ChatCompletionRequest
+		Tools []chatRequestTool `json:"tools,omitempty"`
+	}
+	req.Model, req.Stream = cr.Model, cr.Stream
+	req.ReasoningEffort = reasoningEffort(cr.Thinking)
+	req.ToolChoice = chatToolChoice(cr.ToolChoice)
+	if cr.ParallelToolCalls != nil {
+		req.ParallelToolCalls = *cr.ParallelToolCalls
 	}
 	if cr.MaxTokens != nil {
 		req.MaxTokens = *cr.MaxTokens
@@ -182,53 +253,24 @@ func (c *OpenAIConverter) BuildUpstreamRequest(cr *public.CanonicalRequest) ([]b
 		// web_search_options 被静默忽略且不执行搜索。若把 web_search 保留给模型，
 		// 模型会选它并返回空结果，导致 Codex 拿到空 web_search_call 无法继续
 		// （last_agent_message: null 提前终止）。剥离后模型只看到 function 工具exec_command 等。
-		if isWebSearchTool(t.Name, t.Type) {
+		if t.Type == "web_search" {
 			continue
 		}
-		// 非 function 工具（web_search/tool_search/custom/namespace 等）：
-		// 下游 vLLM 后端只接受 function 类型工具，因此把非 function 工具
-		// 归一化为 function 类型，name 用工具类型名（保证非空合法），
-		// 参数用原始 JSON 的其余字段。这样后端能接受，Codex 也能继续调用。
-		if t.Type != "" && t.Type != "function" {
-			tool := openai.Tool{Type: openai.ToolTypeFunction}
-			fd := &openai.FunctionDefinition{Name: t.Name, Description: t.Description}
-			if fd.Name == "" {
-				fd.Name = t.Type // 用工具类型作为 name，保证非空
-			}
-			if len(t.Parameters) > 0 {
-				fd.Parameters = json.RawMessage(t.Parameters)
-			} else if len(t.Raw) > 0 {
-				// 从原始 JSON 提取 parameters（若有），否则用空对象。
-				var raw map[string]json.RawMessage
-				if json.Unmarshal(t.Raw, &raw) == nil {
-					if p, ok := raw["parameters"]; ok {
-						fd.Parameters = json.RawMessage(p)
-					}
-				}
-				if fd.Parameters == nil {
+		tool := chatRequestTool{Type: "function"}
+		fd := &tool.Function
+		fd.Name, fd.Description = t.Name, t.Description
+		fd.Parameters, fd.Strict = t.Parameters, t.Strict
+		if t.Type == "custom" || strings.Contains(t.Description, "FREEFORM") && isFreeformTool(t.Name, t.Parameters) {
+			fd.Parameters = json.RawMessage(freeformInputSchema)
+		} else if t.Type != "" && t.Type != "function" {
+			fd.Name = firstNonEmpty(t.Name, t.Type)
+			if len(fd.Parameters) == 0 {
+				fd.Parameters = extractRawTopLevelFields(t.Raw, "parameters")["parameters"]
+				if len(fd.Parameters) == 0 {
 					fd.Parameters = json.RawMessage(`{"type":"object","properties":{}}`)
 				}
 			}
-			// FREEFORM 工具（如 apply_patch）的 parameters 为空对象 schema，
-			// 模型不理解 FREEFORM 语义会生成 {} 空参数。注入 input 字符串属性
-			// schema，引导模型把自由格式内容放进 input 字段。
-			if isFreeformTool(fd.Name, fd.Parameters) {
-				fd.Parameters = json.RawMessage(freeformInputSchema)
-			}
-			tool.Function = fd
-			req.Tools = append(req.Tools, tool)
-			continue
 		}
-		tool := openai.Tool{Type: openai.ToolTypeFunction}
-		fd := &openai.FunctionDefinition{Name: t.Name, Description: t.Description}
-		if len(t.Parameters) > 0 {
-			fd.Parameters = json.RawMessage(t.Parameters)
-		}
-		// FREEFORM 工具（如 apply_patch）即使是 function 类型，也可能带空 schema。
-		if isFreeformTool(fd.Name, fd.Parameters) {
-			fd.Parameters = json.RawMessage(freeformInputSchema)
-		}
-		tool.Function = fd
 		req.Tools = append(req.Tools, tool)
 	}
 
@@ -256,29 +298,27 @@ func (c *OpenAIConverter) BuildUpstreamRequest(cr *public.CanonicalRequest) ([]b
 			if m.ToolCallID == "" {
 				m.ToolCallID = findUnmatchedToolCallID(req.Messages, cm.ToolCallID)
 			}
-			// 从 tool_result 块还原 content 字符串。
-			if len(cm.Content) > 0 && cm.Content[0].Type == "tool_result" {
-				m.Content = blocksToText(cm.Content[0].Content)
-			} else {
-				m.Content = blocksToText(cm.Content)
+			parts := cm.Content
+			if len(parts) > 0 && parts[0].Type == "tool_result" {
+				parts = parts[0].Content
 			}
+			m.Content = chatToolResultText(parts)
 		} else {
 			// text/image 块 → MultiContent；tool_use 块由 ToolCalls 承载；
 			// thinking 块 → ReasoningContent（reasoning 模型要求回传 reasoning_content）；
 			// video 块 → 记录到 videoInjects，序列化后注入原始 JSON。
-			var parts []openai.ChatMessagePart
+			m.MultiContent = blocksToParts(cm.Content)
+			partIndex := 0
 			for _, b := range cm.Content {
 				switch b.Type {
 				case "text", "image":
-					parts = append(parts, blocksToParts([]public.CanonicalContent{b})...)
+					partIndex++
 				case "video":
-					videoInjects = append(videoInjects, videoInject{msgIdx: len(req.Messages), url: b.VideoURL})
+					videoInjects = append(videoInjects, videoInject{msgIdx: len(req.Messages), partIdx: partIndex, url: b.VideoURL})
+					partIndex++
 				case "thinking":
-					m.ReasoningContent = b.Text
+					m.ReasoningContent += b.Text
 				}
-			}
-			if len(parts) > 0 {
-				m.MultiContent = parts
 			}
 			for _, tc := range cm.ToolCalls {
 				// 兜底：确保 tool_call.id 非空。
@@ -290,7 +330,12 @@ func (c *OpenAIConverter) BuildUpstreamRequest(cr *public.CanonicalRequest) ([]b
 				if callID == "" {
 					callID = "call_" + randSuffix()
 				}
-				arguments := normalizeToolArguments(rawToString(tc.Arguments))
+				arguments := rawToString(tc.Arguments)
+				if tc.ToolType == "custom" {
+					arguments = string(wrapFreeformInput(arguments))
+				} else {
+					arguments = normalizeToolArguments(arguments)
+				}
 				// OpenAI Chat Completions 的 function.arguments 是必填字符串。
 				// Codex 在工具调用中断时可能保留 name 和 call_id，但 arguments
 				// 为空；空字符串会因 omitempty 被省略，导致严格下游返回 400。
@@ -331,9 +376,7 @@ func (c *OpenAIConverter) BuildUpstreamRequest(cr *public.CanonicalRequest) ([]b
 	// 这里在序列化后的 JSON 中为缺失 / 为 null 的 assistant、tool 消息补上
 	// "content":""，确保后端能接受。
 	raw = ensureRequiredMessageContent(raw)
-	// 注入视频块：go-openai 无法承载 video_url，这里把收集到的视频块
-	// 以 {"type":"video_url","video_url":{"url":...}} 形式追加到对应
-	// 消息的 content 数组中。
+	// 按原始顺序恢复 SDK 不支持的视频块。
 	if len(videoInjects) > 0 {
 		raw = ensureVideoParts(raw, videoInjects)
 	}
@@ -342,9 +385,7 @@ func (c *OpenAIConverter) BuildUpstreamRequest(cr *public.CanonicalRequest) ([]b
 	// 请求中携带 chat_template_kwargs:{"thinking":false}，用于关闭 vLLM
 	// 推理模型的思考模式。不透传时推理模型会把全部输出 token 消耗在隐藏
 	// 思考阶段，提前截断（stop_sequences/max_tokens）时返回空 content。
-	if extraKeys := sortedExtraKeys(cr.Extra); len(extraKeys) > 0 {
-		raw = injectExtraFields(raw, cr.Extra, extraKeys)
-	}
+	raw = injectExtraFields(raw, cr.Extra, []string{"chat_template_kwargs", "prompt_cache_key", "metadata", "store"})
 	return raw, nil
 }
 
@@ -453,15 +494,16 @@ func ensureRequiredMessageContent(raw []byte) []byte {
 
 // videoInject 描述一个需要注入到序列化 Chat 请求 JSON 中的视频块。
 type videoInject struct {
-	msgIdx int    // 目标消息在 messages 数组中的下标
-	url    string // 视频 URL（data URI 或 http(s) URL）
+	msgIdx  int
+	partIdx int // 只计算 content 中的文本、图片和视频。
+	url     string
 }
 
 // ensureVideoParts 把视频块注入到序列化后的 Chat 请求 JSON 中。
 //
 // go-openai 的 ChatMessagePart 只支持 text/image，无法承载 video_url，
 // 因此视频块在 BuildUpstreamRequest 中先被收集，序列化后再以
-// {"type":"video_url","video_url":{"url":...}} 形式追加到对应消息的
+// {"type":"video_url","video_url":{"url":...}} 形式插回对应消息的
 // content 数组中。这样 vLLM 等支持视频输入的后端能正确接收视频。
 func ensureVideoParts(raw []byte, injects []videoInject) []byte {
 	var req map[string]json.RawMessage
@@ -496,12 +538,11 @@ func ensureVideoParts(raw []byte, injects []videoInject) []byte {
 		if err != nil {
 			continue
 		}
-		// 追加到 content 数组。
 		var content []json.RawMessage
 		if cRaw, has := m["content"]; has {
 			_ = json.Unmarshal(cRaw, &content)
 		}
-		content = append(content, vpRaw)
+		content = slices.Insert(content, min(inj.partIdx, len(content)), json.RawMessage(vpRaw))
 		cArr, err := json.Marshal(content)
 		if err != nil {
 			continue
@@ -552,12 +593,15 @@ func extractOpenAIReasoningField(data []byte) string {
 
 // ParseUpstreamResponse 解析 OpenAI Chat 响应 → Canonical。
 func (c *OpenAIConverter) ParseUpstreamResponse(data []byte) (*public.CanonicalResponse, error) {
-	var resp openai.ChatCompletionResponse
+	var resp struct {
+		openai.ChatCompletionResponse
+		Usage public.ChatUsage `json:"usage"`
+	}
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return nil, err
 	}
 
-	cr := &public.CanonicalResponse{ID: resp.ID}
+	cr := &public.CanonicalResponse{ID: resp.ID, Model: resp.Model}
 	if len(resp.Choices) > 0 {
 		msg := resp.Choices[0].Message
 		cr.FinishReason = string(resp.Choices[0].FinishReason)
@@ -579,17 +623,22 @@ func (c *OpenAIConverter) ParseUpstreamResponse(data []byte) (*public.CanonicalR
 			// {"input":"<patch content>"}，这里提取 input 字段并还原为原始
 			// 内容字符串，让 Codex 收到的是自由格式文本而非 JSON 包裹。
 			args := tc.Function.Arguments
-			if isFreeformTool(tc.Function.Name, nil) {
-				if input := extractFreeformInput(args); input != "" {
-					args = input
-				}
+			toolType := declaredToolType(c.tools, tc.Function.Name)
+			var input json.RawMessage
+			switch toolType {
+			case "function":
+				input = parseFunctionArgs(args)
+			case "custom":
+				input = marshalString(freeformInput(args))
+			default:
+				input = parseArgsToInput(args)
 			}
 			cr.Content = append(cr.Content, public.CanonicalContent{
 				Type:     "tool_use",
 				ID:       tc.ID,
 				Name:     tc.Function.Name,
-				Input:    parseArgsToInput(args),
-				ToolType: inferToolType(tc.Function.Name),
+				Input:    input,
+				ToolType: toolType,
 			})
 		}
 	}
@@ -597,86 +646,97 @@ func (c *OpenAIConverter) ParseUpstreamResponse(data []byte) (*public.CanonicalR
 	return cr, nil
 }
 
+type chatCompletion struct {
+	ID      string        `json:"id"`
+	Object  string        `json:"object"`
+	Created int64         `json:"created"`
+	Model   string        `json:"model"`
+	Choices []chatChoice  `json:"choices"`
+	Usage   *openai.Usage `json:"usage,omitempty"`
+}
+
+type chatChoice struct {
+	Index        int                                     `json:"index"`
+	Message      *chatAssistantMessage                   `json:"message,omitempty"`
+	Delta        *openai.ChatCompletionStreamChoiceDelta `json:"delta,omitempty"`
+	FinishReason openai.FinishReason                     `json:"finish_reason"`
+}
+
+// The SDK omits empty content, but Chat distinguishes an empty answer from a tool-only turn.
+type chatAssistantMessage struct {
+	Role             string            `json:"role"`
+	Content          any               `json:"content"`
+	ReasoningContent string            `json:"reasoning_content,omitempty"`
+	ToolCalls        []openai.ToolCall `json:"tool_calls,omitempty"`
+}
+
 // BuildResponse 将 Canonical 响应 → OpenAI Chat 响应。
 func (c *OpenAIConverter) BuildResponse(cr *public.CanonicalResponse) ([]byte, error) {
-	resp := openai.ChatCompletionResponse{
-		ID:     cr.ID,
-		Object: "chat.completion",
-	}
-
-	msg := openai.ChatCompletionMessage{Role: openai.ChatMessageRoleAssistant}
-	var parts []openai.ChatMessagePart
-	var toolCalls []openai.ToolCall
+	msg := chatAssistantMessage{Role: openai.ChatMessageRoleAssistant}
 	for _, b := range cr.Content {
 		switch b.Type {
-		case "text":
-			parts = append(parts, openai.ChatMessagePart{Type: openai.ChatMessagePartTypeText, Text: b.Text})
-		case "image":
-			parts = append(parts, blocksToParts([]public.CanonicalContent{b})...)
 		case "tool_use":
-			toolCalls = append(toolCalls, openai.ToolCall{
+			msg.ToolCalls = append(msg.ToolCalls, openai.ToolCall{
 				ID:       b.ID,
 				Type:     openai.ToolTypeFunction,
 				Function: openai.FunctionCall{Name: b.Name, Arguments: rawToArgsString(b.Input)},
 			})
 		case "thinking":
-			msg.ReasoningContent = b.Text
+			msg.ReasoningContent += b.Text
 		}
 	}
-	if len(parts) > 0 {
-		msg.MultiContent = parts
+	if slices.ContainsFunc(cr.Content, func(b public.CanonicalContent) bool { return b.Type == "image" }) {
+		msg.Content = blocksToParts(cr.Content)
+	} else if text := blocksToText(cr.Content); text != "" || len(msg.ToolCalls) == 0 {
+		msg.Content = text
 	}
-	msg.ToolCalls = toolCalls
-
-	resp.Choices = []openai.ChatCompletionChoice{{
-		Index:        0,
-		Message:      msg,
-		FinishReason: openai.FinishReason(cr.FinishReason),
-	}}
-	resp.Usage = canonicalToUsage(cr.Usage)
+	resp := chatCompletion{
+		ID: cr.ID, Object: "chat.completion", Created: timeNowUnix(), Model: cr.Model,
+		Choices: []chatChoice{{Message: &msg, FinishReason: openai.FinishReason(cr.FinishReason)}},
+	}
+	if cr.Usage.TotalTokens > 0 {
+		usage := canonicalToUsage(cr.Usage)
+		resp.Usage = &usage
+	}
+	if resp.ID == "" {
+		resp.ID = "chatcmpl-" + randSuffix()
+	}
 	return json.Marshal(resp)
 }
 
-// BuildUserStreamEvent 将 Canonical 流式事件 → OpenAI 流式 chunk。
-func (c *OpenAIConverter) BuildUserStreamEvent(ev *public.CanonicalStreamEvent) ([]byte, error) {
-	chunk := openai.ChatCompletionStreamResponse{
-		ID:     "chatcmpl-stream",
-		Object: "chat.completion.chunk",
-	}
-
+func chatStreamChoices(ev *public.CanonicalStreamEvent) []chatChoice {
+	delta := &openai.ChatCompletionStreamChoiceDelta{}
+	choice := chatChoice{Delta: delta}
 	switch ev.Type {
 	case public.StreamEventTextDelta:
-		chunk.Choices = []openai.ChatCompletionStreamChoice{{
-			Index: 0,
-			Delta: openai.ChatCompletionStreamChoiceDelta{Content: ev.Text},
-		}}
+		delta.Content = ev.Text
 	case public.StreamEventThinkingDelta:
-		chunk.Choices = []openai.ChatCompletionStreamChoice{{
-			Index: 0,
-			Delta: openai.ChatCompletionStreamChoiceDelta{ReasoningContent: ev.Text},
-		}}
+		delta.ReasoningContent = ev.Text
 	case public.StreamEventToolCallDelta:
-		if tc := ev.ToolCall; tc != nil {
-			call := openai.ToolCall{Index: tc.Index, Type: openai.ToolTypeFunction,
-				Function: openai.FunctionCall{Arguments: rawToString(tc.Arguments)}}
-			if !tc.Continuation {
-				call.ID, call.Function.Name = tc.ID, tc.Name
-			}
-			chunk.Choices = []openai.ChatCompletionStreamChoice{{
-				Index: 0, Delta: openai.ChatCompletionStreamChoiceDelta{ToolCalls: []openai.ToolCall{call}},
-			}}
+		tc := ev.ToolCall
+		if tc == nil {
+			return nil
 		}
+		call := openai.ToolCall{Index: tc.Index, Type: openai.ToolTypeFunction,
+			Function: openai.FunctionCall{Arguments: rawToString(tc.Arguments)}}
+		if !tc.Continuation {
+			call.ID, call.Function.Name = tc.ID, tc.Name
+		}
+		delta.ToolCalls = []openai.ToolCall{call}
 	case public.StreamEventDone:
-		chunk.Choices = []openai.ChatCompletionStreamChoice{{
-			Index:        0,
-			FinishReason: openai.FinishReason(ev.FinishReason),
-		}}
-		if ev.Usage != nil {
-			u := canonicalToUsage(*ev.Usage)
-			chunk.Usage = &u
-		}
+		choice.FinishReason = openai.FinishReason(ev.FinishReason)
 	default:
-		// error 等类型：返回空 chunk。
+		return nil
+	}
+	return []chatChoice{choice}
+}
+
+// BuildUserStreamEvent retains usage on a single standalone event. Full streams use the writer.
+func (c *OpenAIConverter) BuildUserStreamEvent(ev *public.CanonicalStreamEvent) ([]byte, error) {
+	chunk := chatCompletion{ID: "chatcmpl-stream", Object: "chat.completion.chunk", Choices: chatStreamChoices(ev)}
+	if ev.Type == public.StreamEventDone && ev.Usage != nil {
+		u := canonicalToUsage(*ev.Usage)
+		chunk.Usage = &u
 	}
 	return json.Marshal(chunk)
 }
@@ -730,6 +790,22 @@ func blocksToParts(blocks []public.CanonicalContent) []openai.ChatMessagePart {
 	return parts
 }
 
+// Chat tool results are text-only. Keep each omission in place without exposing the media source.
+func chatToolResultText(parts []public.CanonicalContent) string {
+	var text strings.Builder
+	for _, part := range parts {
+		switch part.Type {
+		case "text":
+			text.WriteString(part.Text)
+		case "image":
+			text.WriteString("[image omitted: Chat tool results are text-only]")
+		case "video":
+			text.WriteString("[video omitted: Chat tool results are text-only]")
+		}
+	}
+	return text.String()
+}
+
 // blocksToText 把 block 数组中的所有 text 块拼接为纯文本。
 func blocksToText(blocks []public.CanonicalContent) string {
 	var sb strings.Builder
@@ -742,11 +818,12 @@ func blocksToText(blocks []public.CanonicalContent) string {
 }
 
 // usageToCanonical 把 OpenAI Usage → CanonicalUsage。
-func usageToCanonical(u openai.Usage) public.CanonicalUsage {
+func usageToCanonical(u public.ChatUsage) public.CanonicalUsage {
 	cu := public.CanonicalUsage{
-		InputTokens:  u.PromptTokens,
-		OutputTokens: u.CompletionTokens,
-		TotalTokens:  u.TotalTokens,
+		InputTokens:      u.PromptTokens,
+		OutputTokens:     u.CompletionTokens,
+		TotalTokens:      u.TotalTokens,
+		CacheReadMissing: u.CacheReadMissing || u.PromptTokensDetails == nil,
 	}
 	if u.PromptTokensDetails != nil {
 		cu.CachedTokens = u.PromptTokensDetails.CachedTokens
@@ -756,12 +833,13 @@ func usageToCanonical(u openai.Usage) public.CanonicalUsage {
 
 // canonicalToUsage 把 CanonicalUsage → OpenAI Usage。
 func canonicalToUsage(cu public.CanonicalUsage) openai.Usage {
-	return openai.Usage{
+	u := openai.Usage{
 		PromptTokens:     cu.InputTokens,
 		CompletionTokens: cu.OutputTokens,
 		TotalTokens:      cu.TotalTokens,
-		PromptTokensDetails: &openai.PromptTokensDetails{
-			CachedTokens: cu.CachedTokens,
-		},
 	}
+	if !cu.CacheReadMissing {
+		u.PromptTokensDetails = &openai.PromptTokensDetails{CachedTokens: cu.CachedTokens}
+	}
+	return u
 }

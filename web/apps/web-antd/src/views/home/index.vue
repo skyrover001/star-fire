@@ -52,6 +52,17 @@ interface HomepageStats {
   contributor_rank: ContributorRankEntry[];
 }
 
+interface HomepageStatsResponse {
+  active_users?: number | null;
+  contributor_rank?: ContributorRankEntry[] | null;
+  daily_trend?: PublicDailyTrend[] | null;
+  model_rank?: ModelRankEntry[] | null;
+  model_stats?: ModelMarketStat[] | null;
+  total_calls?: number | null;
+  total_tokens?: number | null;
+  total_value?: number | null;
+}
+
 interface DirectSupplySummary {
   cached: [number, number];
   count: number;
@@ -81,6 +92,11 @@ interface MarketplaceModel {
 interface HomepageData {
   models: MarketplaceModel[] | null;
   stats: HomepageStats;
+}
+
+interface HomepageResponse {
+  models?: MarketplaceModel[] | null;
+  stats?: HomepageStatsResponse | null;
 }
 
 const router = useRouter();
@@ -139,11 +155,44 @@ const contributorRank = computed(
 const trendData = computed(() => homepage.value?.stats.daily_trend ?? []);
 
 function getModelStat(name: string) {
-  return homepage.value?.stats.model_stats.find((m) => m.model === name);
+  return homepage.value?.stats.model_stats?.find((m) => m.model === name);
+}
+
+function toFiniteNumber(value: unknown, fallback = 0) {
+  const number = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(number) ? number : fallback;
+}
+
+function toNonNegativeNumber(value: unknown) {
+  return Math.max(0, toFiniteNumber(value));
+}
+
+function toArray<T>(value: T[] | null | undefined): T[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function normalizeHomepageResponse(
+  response?: HomepageResponse | null,
+): HomepageData {
+  const stats = response?.stats;
+  return {
+    models: toArray(response?.models),
+    stats: {
+      active_users: toFiniteNumber(stats?.active_users),
+      contributor_rank: toArray(stats?.contributor_rank),
+      daily_trend: toArray(stats?.daily_trend),
+      model_rank: toArray(stats?.model_rank),
+      model_stats: toArray(stats?.model_stats),
+      total_calls: toFiniteNumber(stats?.total_calls),
+      total_tokens: toFiniteNumber(stats?.total_tokens),
+      total_value: toFiniteNumber(stats?.total_value),
+    },
+  };
 }
 
 // 数字缩写：>= 10亿 用 B，>= 100万 用 M，>= 1000 用 K
 function formatNumber(n = 0) {
+  n = toFiniteNumber(n);
   if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
@@ -151,11 +200,13 @@ function formatNumber(n = 0) {
 }
 
 function formatCurrency(n = 0) {
+  n = toFiniteNumber(n);
   if (n >= 1_000) return `¥${(n / 1_000).toFixed(1)}K`;
   return `¥${n.toFixed(0)}`;
 }
 
 function formatCompact(n = 0) {
+  n = toFiniteNumber(n);
   if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
@@ -180,12 +231,10 @@ function personalContributorCount(model: MarketplaceModel) {
 // ---- data loading ----
 async function loadHomepage() {
   try {
-    const response = await requestClient.get<HomepageData>('/public/homepage');
-    // Normalize null models to empty array to prevent downstream errors
-    if (response && !response.models) {
-      response.models = [];
-    }
-    homepage.value = response;
+    const response = await requestClient.get<HomepageResponse>(
+      '/public/homepage',
+    );
+    homepage.value = normalizeHomepageResponse(response);
     buildBannerModels();
     failed.value = false;
     await nextTick();
@@ -331,17 +380,22 @@ function buildBannerModels() {
   const callsByModel = new Map<string, number>();
   // 历史调用排名（跨所有用户，含已下线模型）
   for (const m of stats?.model_rank ?? []) {
-    callsByModel.set(m.model, m.calls);
+    if (!m.model) continue;
+    callsByModel.set(m.model, toNonNegativeNumber(m.calls));
   }
   for (const m of stats?.model_stats ?? []) {
+    if (!m.model) continue;
     callsByModel.set(
       m.model,
-      Math.max(callsByModel.get(m.model) ?? 0, m.calls),
+      Math.max(
+        callsByModel.get(m.model) ?? 0,
+        toNonNegativeNumber(m.calls),
+      ),
     );
   }
   // 当前在线模型（无调用记录的也展示，calls=0）
   for (const m of homepage.value?.models ?? []) {
-    if (!callsByModel.has(m.name)) callsByModel.set(m.name, 0);
+    if (m.name && !callsByModel.has(m.name)) callsByModel.set(m.name, 0);
   }
   const entries = [...callsByModel.entries()]
     .map(([model, calls]) => ({ calls, model }))
@@ -394,9 +448,13 @@ function initHeroCanvas() {
 
   function modelSizeRatio(calls: number) {
     const models = bannerModels.value;
-    const maxCalls = Math.max(1, ...models.map((m) => m.calls));
+    const maxCalls = Math.max(
+      1,
+      ...models.map((m) => toNonNegativeNumber(m.calls)),
+    );
+    const safeCalls = toNonNegativeNumber(calls);
     // 最低 0.12，保证零调用的新模型也有可视存在感
-    return Math.max(0.12, calls / maxCalls);
+    return Math.max(0.12, Math.min(1, safeCalls / maxCalls));
   }
 
   // 黄金角螺旋（向日葵序列）静态排布：第 1 名居中，其余按排名由内向外。
@@ -524,6 +582,14 @@ function initHeroCanvas() {
     if (!ctx) return;
     const w = W / dpr;
     const h = H / dpr;
+    if (
+      !Number.isFinite(w) ||
+      !Number.isFinite(h) ||
+      w <= 0 ||
+      h <= 0
+    ) {
+      return;
+    }
     ctx.clearRect(0, 0, w, h);
 
     const grad = ctx.createRadialGradient(
@@ -618,6 +684,14 @@ function initHeroCanvas() {
       const px = pos.x * w;
       const py = pos.y * h;
       const r = R * (0.09 + 0.09 * sizeRatio);
+      if (
+        !Number.isFinite(px) ||
+        !Number.isFinite(py) ||
+        !Number.isFinite(r) ||
+        r <= 0
+      ) {
+        continue;
+      }
 
       // Glow halo behind logo
       ctx.shadowColor = data.color;

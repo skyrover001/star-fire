@@ -19,6 +19,8 @@ import (
 	"github.com/sashabaranov/go-openai"
 )
 
+const nodeUserAgent = "StarFireClient/1.0"
+
 func parseHost(host string) (scheme, hostPart string, err error) {
 	parsed, err := url.Parse(host)
 	if err != nil {
@@ -41,6 +43,7 @@ func RegisterClient(c *Client, host, token string) error {
 
 	requestHeader := http.Header{}
 	requestHeader.Set("X-Registration-Token", token)
+	requestHeader.Set("User-Agent", nodeUserAgent)
 
 	conn, res, err := websocket.DefaultDialer.Dial(u.String(), requestHeader)
 	if res != nil && res.StatusCode != http.StatusSwitchingProtocols {
@@ -124,7 +127,20 @@ func (c *Client) HandleMessages() {
 	go func() {
 		for {
 			var message public.WSMessage
+			// Preserve vendor fields and large integers in chat payloads without a float64 round trip.
+			var content json.RawMessage
+			message.Content = &content
 			err := conn.ReadJSON(&message)
+			if err == nil && len(content) == 0 {
+				message.Content = nil
+			} else if err == nil {
+				if message.Type == public.MESSAGE {
+					message.Content = content
+				} else {
+					message.Content = nil
+					err = json.Unmarshal(content, &message.Content)
+				}
+			}
 			if err != nil {
 				errorCh <- err
 				return
@@ -418,7 +434,7 @@ func openResponseConn(ctx context.Context, host, fingerprint string) (*websocket
 
 	dialCtx, cancel := context.WithTimeout(ctx, public.CHAT_MAX_TIME*time.Second)
 	defer cancel()
-	conn, res, err := websocket.DefaultDialer.DialContext(dialCtx, u.String(), nil)
+	conn, res, err := websocket.DefaultDialer.DialContext(dialCtx, u.String(), http.Header{"User-Agent": {nodeUserAgent}})
 	if err != nil {
 		if res != nil {
 			_ = res.Body.Close()

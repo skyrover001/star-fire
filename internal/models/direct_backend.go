@@ -2,8 +2,10 @@ package models
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"math"
+	"net/http"
 	"sync/atomic"
 	"time"
 
@@ -20,7 +22,8 @@ type DirectBackend struct {
 	Name       string    `json:"name" gorm:"size:128"`
 	BaseURL    string    `json:"base_url" gorm:"size:256"` // e.g. http://vllm-1:8000/v1（不含尾斜杠）
 	APIKey     string    `json:"-" gorm:"size:256"`        // 出站鉴权，日志必须脱敏
-	Format     string    `json:"format" gorm:"size:32"`    // 首期仅 "openai"
+	Format     string    `json:"format" gorm:"size:32"`
+	Formats    []string  `json:"formats,omitempty" gorm:"type:text;serializer:json"`
 	Enabled    bool      `json:"enabled"`
 	MaxConns   int       `json:"max_conns"`                        // 硬并发上限，<=0 视为 1
 	Priority   int       `json:"priority"`                         // 越小越优先
@@ -29,38 +32,41 @@ type DirectBackend struct {
 	UpdatedAt  time.Time `json:"updated_at"`
 
 	// 运行态（内存，非 DB）
-	Models         []*public.Model `json:"models" gorm:"-"`
-	ActiveConns    int32           `json:"-" gorm:"-"` // atomic
-	activePool     *int32          // shared by every registry revision of this backend ID
-	RecentFailures int32           `json:"-" gorm:"-"` // atomic
-	CooldownUntil  int64           `json:"-" gorm:"-"` // atomic, unix ns
-	LatencyEMA     uint64          `json:"-" gorm:"-"` // atomic float64bits（健康检查 RTT ms）
-	Healthy        int32           `json:"-" gorm:"-"` // atomic bool（健康检查结果）
-	CacheHitEMA    uint64          `json:"-" gorm:"-"` // atomic float64bits（实测 cache 命中率 EMA，仅 tiebreak）
-	ReliabilityEMA uint64          `json:"-" gorm:"-"` // atomic float64bits（真实请求可靠性 EMA，未初始化=0.5 中性值）
-	TTFTEMA        uint64          `json:"-" gorm:"-"`
-	ResponseEMA    uint64          `json:"-" gorm:"-"`
+	Models             []*public.Model `json:"models" gorm:"-"`
+	ActiveConns        int32           `json:"-" gorm:"-"` // atomic
+	activePool         *int32          // shared by every registry revision of this backend ID
+	affinityGeneration string          // stable across price changes, reset on endpoint/credential changes
+	RecentFailures     int32           `json:"-" gorm:"-"` // atomic
+	CooldownUntil      int64           `json:"-" gorm:"-"` // atomic, unix ns
+	LatencyEMA         uint64          `json:"-" gorm:"-"` // atomic float64bits（健康检查 RTT ms）
+	Healthy            int32           `json:"-" gorm:"-"` // atomic bool（健康检查结果）
+	cacheHit           cacheHitEMA
+	cachePool          *cacheHitEMA // shared only within the same endpoint and credential generation
+	ReliabilityEMA     uint64       `json:"-" gorm:"-"` // atomic float64bits（真实请求可靠性 EMA，未初始化=0.5 中性值）
+	TTFTEMA            uint64       `json:"-" gorm:"-"`
+	ResponseEMA        uint64       `json:"-" gorm:"-"`
 }
 
 type DirectBackendView struct {
-	ID                string  `json:"id"`
-	Name              string  `json:"name"`
-	Format            string  `json:"format"`
-	Priority          int     `json:"priority"`
-	IPPM              float64 `json:"ippm"`
-	OPPM              float64 `json:"oppm"`
-	CIPPM             float64 `json:"cippm"`
-	Priced            bool    `json:"priced"`
-	Healthy           bool    `json:"healthy"`
-	InCooldown        bool    `json:"in_cooldown"`
-	ActiveConns       int32   `json:"active_conns"`
-	MaxConns          int     `json:"max_conns"`
-	HealthLatencyMs   float64 `json:"health_latency_ms"`
-	TTFTMs            float64 `json:"ttft_ms"`
-	ResponseLatencyMs float64 `json:"response_latency_ms"`
-	ReliabilityEMA    float64 `json:"reliability_ema"`
-	CacheHitEMA       float64 `json:"cache_hit_ema"`
-	RecentFailures    int32   `json:"recent_failures"`
+	ID                string             `json:"id"`
+	Name              string             `json:"name"`
+	Format            string             `json:"format"`
+	Formats           public.ChatFormats `json:"formats"`
+	Priority          int                `json:"priority"`
+	IPPM              float64            `json:"ippm"`
+	OPPM              float64            `json:"oppm"`
+	CIPPM             float64            `json:"cippm"`
+	Priced            bool               `json:"priced"`
+	Healthy           bool               `json:"healthy"`
+	InCooldown        bool               `json:"in_cooldown"`
+	ActiveConns       int32              `json:"active_conns"`
+	MaxConns          int                `json:"max_conns"`
+	HealthLatencyMs   float64            `json:"health_latency_ms"`
+	TTFTMs            float64            `json:"ttft_ms"`
+	ResponseLatencyMs float64            `json:"response_latency_ms"`
+	ReliabilityEMA    float64            `json:"reliability_ema"`
+	CacheHitEMA       float64            `json:"cache_hit_ema"`
+	RecentFailures    int32              `json:"recent_failures"`
 	DirectBackendUsageStat
 }
 
@@ -90,35 +96,23 @@ func (b *DirectBackend) ObserveRequestLatency(ms float64, stream bool) {
 	}
 }
 
-// UpdateCacheHit 以 EMA(alpha=0.2) 更新实测命中率，h ∈ [0,1]。
-func (b *DirectBackend) UpdateCacheHit(h float64) {
-	if h < 0 {
-		h = 0
-	}
-	if h > 1 {
-		h = 1
-	}
-	const alpha = 0.2
-	for {
-		old := atomic.LoadUint64(&b.CacheHitEMA)
-		if old == 0 {
-			if atomic.CompareAndSwapUint64(&b.CacheHitEMA, 0, math.Float64bits(h)) {
-				return
-			}
-			continue
-		}
-		prev := math.Float64frombits(old)
-		next := alpha*h + (1-alpha)*prev
-		if atomic.CompareAndSwapUint64(&b.CacheHitEMA, old, math.Float64bits(next)) {
-			return
-		}
-	}
+func (b *DirectBackend) GetTTFTEMA() float64 {
+	return math.Float64frombits(atomic.LoadUint64(&b.TTFTEMA))
 }
 
-// GetCacheHitEMA 返回当前 EMA（未初始化返回 0）。
-func (b *DirectBackend) GetCacheHitEMA() float64 {
-	return math.Float64frombits(atomic.LoadUint64(&b.CacheHitEMA))
+func (b *DirectBackend) GetResponseEMA() float64 {
+	return math.Float64frombits(atomic.LoadUint64(&b.ResponseEMA))
 }
+
+func (b *DirectBackend) cacheCounter() *cacheHitEMA {
+	if b.cachePool != nil {
+		return b.cachePool
+	}
+	return &b.cacheHit
+}
+
+func (b *DirectBackend) UpdateCacheHit(h float64) { b.cacheCounter().update(h) }
+func (b *DirectBackend) GetCacheHitEMA() float64  { return b.cacheCounter().value() }
 
 // UpdateReliability 以 EMA(alpha=0.2) 更新真实请求可靠性。
 // 每次真实 Direct 请求成功采样 1、5xx/网络错误采样 0；健康检查不得调用本方法（不伪造成功样本）。
@@ -155,9 +149,63 @@ func (b *DirectBackend) GetReliabilityEMA() float64 {
 	return math.Float64frombits(old)
 }
 
-// BeforeSave 序列化 Models → ModelsJSON（照抄 Client 实现）。
+func (b *DirectBackend) ChatFormats() public.ChatFormats {
+	return public.NewChatFormats(b.Formats).WithDefault(b.Format)
+}
+
+// ModelChatFormats resolves an override without materializing inherited defaults in ModelsJSON.
+func (b *DirectBackend) ModelChatFormats(m *public.Model) public.ChatFormats {
+	if m.UpstreamFormats == (public.ChatFormats{}) && m.UpstreamFormat == "" {
+		return b.ChatFormats()
+	}
+	return m.UpstreamFormats.WithDefault(m.UpstreamFormat)
+}
+
+func normalizeDirectModels(models []*public.Model) error {
+	for _, m := range models {
+		if m == nil || m.Name == "" {
+			return fmt.Errorf("missing direct model name")
+		}
+		if m.UpstreamFormats == (public.ChatFormats{}) && m.UpstreamFormat == "" {
+			continue
+		}
+		formats, err := public.NormalizeChatFormats(m.UpstreamFormat, m.UpstreamFormats.List())
+		if err != nil {
+			return fmt.Errorf("model %q: %w", m.Name, err)
+		}
+		m.UpstreamFormat, m.UpstreamFormats = formats[0], public.NewChatFormats(formats)
+	}
+	return nil
+}
+
+func (b *DirectBackend) SetAuth(h http.Header, protocol string) {
+	if protocol == public.FormatAnthropic {
+		h.Set("anthropic-version", "2023-06-01")
+		if b.APIKey != "" {
+			h.Set("x-api-key", b.APIKey)
+		}
+	} else if b.APIKey != "" {
+		h.Set("Authorization", "Bearer "+b.APIKey)
+	}
+}
+
+func (b *DirectBackend) normalizeFormats() error {
+	formats, err := public.NormalizeChatFormats(b.Format, b.Formats)
+	if err != nil {
+		return err
+	}
+	b.Format, b.Formats = formats[0], formats
+	return nil
+}
+
 func (b *DirectBackend) BeforeSave(tx *gorm.DB) error {
+	if err := b.normalizeFormats(); err != nil {
+		return err
+	}
 	if b.Models != nil {
+		if err := normalizeDirectModels(b.Models); err != nil {
+			return err
+		}
 		data, err := json.Marshal(b.Models)
 		if err != nil {
 			return err
@@ -169,10 +217,17 @@ func (b *DirectBackend) BeforeSave(tx *gorm.DB) error {
 
 // AfterFind 反序列化 ModelsJSON → Models（照抄 Client 实现）。
 func (b *DirectBackend) AfterFind(tx *gorm.DB) error {
+	// An unsupported legacy row must not prevent other backends from loading.
+	if err := b.normalizeFormats(); err != nil {
+		log.Printf("direct backend %s: invalid formats, skipped", b.ID)
+		b.Enabled = false
+	}
 	if b.ModelsJSON != "" {
 		var models []*public.Model
-		if err := json.Unmarshal([]byte(b.ModelsJSON), &models); err != nil {
-			return err
+		if json.Unmarshal([]byte(b.ModelsJSON), &models) != nil || normalizeDirectModels(models) != nil {
+			log.Printf("direct backend %s: invalid model configuration, skipped", b.ID)
+			b.Enabled, b.Models = false, nil
+			return nil
 		}
 		b.Models = models
 	}
@@ -292,14 +347,18 @@ func (b *DirectBackend) IsHealthy() bool {
 	return atomic.LoadInt32(&b.Healthy) == 1
 }
 
-// PriceFor 遍历 Models 查找指定模型的价格。
-func (b *DirectBackend) PriceFor(model string) (ippm, oppm, cippm float64, ok bool) {
+func (b *DirectBackend) modelOffer(model string) (ChatPrice, public.ChatFormats, bool) {
 	for _, m := range b.Models {
 		if m.Name == model {
-			return m.IPPM, m.OPPM, m.CIPPM, true
+			return ChatPrice{m.IPPM, m.OPPM, m.CIPPM}, b.ModelChatFormats(m), true
 		}
 	}
-	return 0, 0, 0, false
+	return ChatPrice{}, public.ChatFormats{}, false
+}
+
+func (b *DirectBackend) PriceFor(model string) (ippm, oppm, cippm float64, ok bool) {
+	price, _, ok := b.modelOffer(model)
+	return price.IPPM, price.OPPM, price.CIPPM, ok
 }
 
 // DirectBackendDB 持久化访问层。

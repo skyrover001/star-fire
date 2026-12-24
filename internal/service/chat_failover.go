@@ -2,9 +2,13 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"hash/fnv"
 	"log"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -42,83 +46,88 @@ func chatUnavailable(c *gin.Context, anthropic bool) {
 }
 
 // The preview and the live route share one entrance ceiling and request-local metrics.
-func routeChat(c *gin.Context, s *models.Server, model, user string, p chatPlan) (models.ChatSelection, bool) {
+func routeChat(c *gin.Context, s *models.Server, model, user string, p chatPlan) {
 	selection, err := s.NewChatSelection(c.Request.Context(), model, user)
 	if err != nil {
 		log.Print("chat: price cap unavailable")
 		chatUnavailable(c, p.userFormat == public.FormatAnthropic)
-		return selection, true
+		return
 	}
-	p.selection = selection
 	mode := chatRollout(user)
-	return selection, mode != "off" && serveFailoverChat(c, s, mode, user, p)
-}
-
-func serveFailoverChat(c *gin.Context, s *models.Server, mode, user string, p chatPlan) bool {
 	anthropic := p.userFormat == public.FormatAnthropic
-	latency, stability := resolveTolerance(c)
-	var routing string
 	if p.native != nil {
 		p.userConv, _ = format.GetConverter(public.FormatOpenAI)
-		var err error
 		p.canonical, err = p.userConv.ParseRequest(p.raw)
 		if err != nil {
-			if mode == "shadow" {
-				return false
-			}
 			writeAPIError(c, 400, false, "invalid_request_error", "Invalid chat request.")
-			return true
-		}
-		p.affinityKey = affinityKeyFromChat(p.native.ChatCompletionRequest)
-		routing = p.native.Routing
-		if p.native.MaxLatencyMs > 0 {
-			latency = p.native.MaxLatencyMs
-		}
-		if p.native.MinStability > 0 {
-			stability = p.native.MinStability
-		}
-	} else {
-		p.affinityKey = extractConversationKey(p.canonical)
-		if p.affinityKey == "" {
-			p.affinityKey = affinityKeyFromCanonical(p.canonical)
+			return
 		}
 	}
-	model := p.canonical.Model
-	if model != p.selection.Model {
+	p.affinityKey = extractConversationKey(p.canonical)
+	if p.affinityKey == "" {
+		p.affinityKey = affinityKeyFromCanonical(p.canonical)
+	}
+	if model != p.canonical.Model {
 		writeAPIError(c, 400, anthropic, "invalid_request_error", "Inconsistent request model.")
-		return true
+		return
 	}
 	if p.affinityKey == "" {
 		p.affinityKey = user + ":" + model
 	}
-	if p.selection.Ambiguous {
+	if mode == "enforce" && selection.Ambiguous {
 		mode = "shadow"
 	}
-	if err := p.prepare(); err != nil {
-		if mode == "shadow" {
-			return false
-		}
-		writeAPIError(c, 400, anthropic, "invalid_request_error", "Invalid chat request.")
-		return true
-	}
-	p.selection.Routing = resolveRouting(c, routing)
-	p.selection.MaxLatency, p.selection.MinStability = latency, stability
-	p.selection.Direct, p.selection.Bindings = configs.Config.DirectBackendsEnabled, configs.Config.ChatFailoverBindings
 	if !s.HasModel(model) {
-		if mode == "shadow" {
-			return false
-		}
 		writeAPIError(c, 404, anthropic, "not_found_error", "Model not found.")
-		return true
+		return
 	}
-	if s.Affinity != nil {
+	legacyKey := p.affinityKey
+	p.selection = selection
+	p.selection.Stream = p.canonical.Stream
+	p.selection.UnifiedAffinity = mode != "off" && s.Affinity != nil && configs.Config.DirectAffinityEnabled
+	if err := p.prepare(); err != nil {
+		if err == errChatConversion {
+			p.writeConversionError(c)
+		} else {
+			writeAPIError(c, 400, anthropic, "invalid_request_error", "Invalid chat request.")
+		}
+		return
+	}
+	p.selection.Routing = resolveRouting(c, p.selection.Routing)
+	latency, stability := resolveTolerance(c)
+	if p.selection.MaxLatency == 0 {
+		p.selection.MaxLatency = latency
+	}
+	if p.selection.MinStability == 0 {
+		p.selection.MinStability = stability
+	}
+	if mode != "off" {
+		serveFailoverChat(c, s, mode, p)
+		if mode == "enforce" {
+			return
+		}
+	}
+	// A shadow preview must not alter the live affinity, retry or settlement policy.
+	p.affinityKey = legacyKey
+	p.selection.UnifiedAffinity, p.selection.SessionKey = false, ""
+	p.serveLegacy(c, s)
+}
+
+func serveFailoverChat(c *gin.Context, s *models.Server, mode string, p chatPlan) {
+	p.selection.Direct, p.selection.Bindings = configs.Config.DirectBackendsEnabled, configs.Config.ChatFailoverBindings
+	if s.Affinity != nil && p.affinityKey != "" {
 		lookup := s.Affinity.Get
 		if mode == "shadow" {
 			lookup = s.Affinity.Peek
 		}
 		if a, ok := lookup(p.affinityKey); ok {
+			p.observed = a
+			p.selection.AffinityDirect = a.IsDirect
 			p.selection.AffinityID = a.ClientID
 			p.selection.AffinityRoute, p.selection.AffinityGeneration = a.RouteID, a.Generation
+			if p.selection.UnifiedAffinity && a.LeaseUntil > time.Now().UnixNano() {
+				p.selection.AffinityFallback = a.Fallback
+			}
 		}
 	}
 	state := chatRetry{plan: &p, server: s, logical: uuid.NewString(), start: time.Now(), wait: configs.Config.ChatFailoverWait, migrate: configs.Config.ChatFailoverMigrate}
@@ -130,20 +139,49 @@ func serveFailoverChat(c *gin.Context, s *models.Server, mode, user string, p ch
 		}
 		c.Set("chat_shadow_pick", key)
 		log.Printf("chat failover shadow logical=%s eligible=%d pick=%q ambiguous_cap=%t lookup_failed=%t", state.logical, len(list), key, p.selection.Ambiguous, err != nil)
-		return false
+		return
 	}
 	state.serve(c)
-	return true
+}
+
+// Hash the first turn only. Later assistant and user messages must not move
+// the session. Without an identifiable first turn, skip the binding.
+func supplySessionKey(user string, cr *public.CanonicalRequest, explicit string) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%q/%q/", user, cr.Model)
+	if explicit != "" {
+		fmt.Fprintf(h, "explicit:%q", explicit)
+	} else {
+		end := 0
+		for i, msg := range cr.Messages {
+			if msg.Role == "user" {
+				for _, block := range msg.Content {
+					if block.Text != "" || block.ImageURL != "" || block.VideoURL != "" {
+						end = i + 1
+						break
+					}
+				}
+				break
+			}
+		}
+		enc := json.NewEncoder(h)
+		if end == 0 || enc.Encode(cr.System) != nil || enc.Encode(cr.Messages[:end]) != nil {
+			return ""
+		}
+	}
+	return fmt.Sprintf("supply:%x", h.Sum(nil))
 }
 
 type chatRetry struct {
-	plan          *chatPlan
-	server        *models.Server
-	logical       string
-	start         time.Time
-	allowed       map[string]models.ChatCandidate
-	excluded      []chatExclusion
-	wait, migrate bool
+	replaceAffinity bool
+	rateRecorded    bool // at most one primary 429 per logical request, including wait_same
+	plan            *chatPlan
+	server          *models.Server
+	logical         string
+	start           time.Time
+	allowed         map[string]models.ChatCandidate
+	excluded        []chatExclusion
+	wait, migrate   bool
 }
 
 func (r *chatRetry) eligible(ctx context.Context, again string) ([]models.ChatCandidate, error) {
@@ -157,14 +195,12 @@ func (r *chatRetry) eligible(ctx context.Context, again string) ([]models.ChatCa
 next:
 	for _, b := range candidates {
 		if first {
-			if r.plan.supports(b) {
-				r.allowed[b.Key] = b
-				eligible = append(eligible, b)
-			}
+			r.allowed[b.Key] = b
+			eligible = append(eligible, b)
 			continue
 		}
 		initial, ok := r.allowed[b.Key]
-		if !ok || initial.Node != b.Node || initial.Format != b.Format {
+		if !ok || initial.Node != b.Node {
 			continue
 		}
 		// A Direct price refresh can be re-ranked. A changed endpoint or credential
@@ -210,24 +246,28 @@ func (r *chatRetry) serve(c *gin.Context) {
 			log.Printf("chat failover logical=%s isolation lookup failed", r.logical)
 			break
 		}
-		if attempts == 0 && p.selection.AffinityID != "" && s.Affinity != nil {
-			available := false
-			for _, v := range list {
-				if v.BackendID == p.selection.AffinityID {
-					available = true
-					break
-				}
-			}
-			if !available {
-				s.Affinity.MarkLeaseAt(p.affinityKey, p.selection.AffinityID, time.Now())
-			}
-		}
 		// Keep the retry pin until a reservation succeeds. Another request may
 		// claim the probe or the last slot after the read-only eligibility check.
 		b := s.PickChatRetry(p.selection, list, again, r.migrate)
+		if attempts == 0 && p.selection.AffinityID != "" && s.Affinity != nil {
+			if p.selection.UnifiedAffinity {
+				// A soft-limit diversion also needs a lease, even if A is still in the list.
+				if p.observed.LeaseUntil == 0 && (b == nil || !p.selection.MatchesAffinity(*b)) {
+					s.Affinity.MarkSupplyLease(p.affinityKey, &p.observed, models.AffinityDiversion{At: time.Now()})
+				}
+			} else if !slices.ContainsFunc(list, p.selection.MatchesAffinity) {
+				s.Affinity.MarkLeaseAt(p.affinityKey, p.selection.AffinityID, time.Now())
+			}
+		}
 		if b == nil {
 			break
 		}
+		selected, compatible := p.selectFormat(*b)
+		if !compatible {
+			p.writeConversionError(c)
+			return
+		}
+		b = &selected
 		admitted, probe, err := s.AdmitChat(ctx, *b, model, time.Now(), true, time.Until(end))
 		if err != nil {
 			break
@@ -283,13 +323,13 @@ func (r *chatRetry) serve(c *gin.Context) {
 		}
 		f := res.failure
 		outcome := models.ChatProbeReleased
+		now := time.Now()
+		if f.scope != "" && s.Affinity != nil {
+			r.affinityFailure(*b, f, now)
+		}
 		if f.scope != "" && !f.requestOnly {
 			if res.dispatched {
 				outcome = models.ChatProbeFailed
-			}
-			now := time.Now()
-			if s.Affinity != nil && p.selection.AffinityID == b.BackendID {
-				s.Affinity.MarkLeaseAt(p.affinityKey, b.BackendID, now)
 			}
 			// Scoped isolation owns the retry deadline. Only infrastructure failures
 			// contribute to endpoint quality, without tripping a second cooldown.
@@ -308,11 +348,7 @@ func (r *chatRetry) serve(c *gin.Context) {
 		}
 		finishProbe(outcome)
 		if c.Writer.Written() {
-			if p.userFormat == public.FormatOpenAI {
-				finishChatStream(c)
-			} else if err := finishUserStream(c, p.userConv, nil, true); err != nil {
-				log.Printf("chat failover logical=%s terminal write failed", r.logical)
-			}
+			p.finishFailedStream(c)
 			return
 		}
 		if f.status != 0 {
@@ -332,7 +368,7 @@ func (r *chatRetry) serve(c *gin.Context) {
 			if err != nil {
 				break
 			}
-			if b.BackendID == p.selection.AffinityID || len(other) == 0 || !r.migrate {
+			if p.selection.MatchesAffinity(*b) || len(other) == 0 || !r.migrate {
 				timer := time.NewTimer(max(0, time.Until(f.until)))
 				log.Printf("chat failover logical=%s attempt=%s retry=wait_same until_ms=%d", r.logical, fp, f.until.UnixMilli())
 				select {
@@ -352,41 +388,134 @@ func (r *chatRetry) serve(c *gin.Context) {
 	chatUnavailable(c, anthropic)
 }
 
+func (r *chatRetry) affinityFailure(b models.ChatCandidate, f chatFailure, now time.Time) {
+	p, store := r.plan, r.server.Affinity
+	if p.selection.MatchesFallback(b) {
+		p.observed = store.RecordSupplyFallbackFailure(p.affinityKey, p.observed, b.AffinityTarget())
+		p.selection.AffinityFallback = models.AffinityTarget{}
+		return
+	}
+	if !p.selection.MatchesAffinity(b) {
+		return
+	}
+	if !p.selection.UnifiedAffinity {
+		if !f.requestOnly {
+			store.MarkLeaseAt(p.affinityKey, b.BackendID, now)
+		}
+		return
+	}
+	_, trusted := b.Scope(f.scope, p.selection.Model)
+	diversion := models.AffinityDiversion{
+		At: now, RetryAt: f.until,
+		CountRateLimit: !r.rateRecorded && !f.requestOnly && trusted && f.reason == "rate_limited" && f.scope == "rate",
+	}
+	until := store.MarkSupplyLease(p.affinityKey, &p.observed, diversion)
+	if until.IsZero() || f.requestOnly {
+		return
+	}
+	r.replaceAffinity = f.durable && trusted || f.reason == "rate_limited" && f.until.After(until)
+	if diversion.CountRateLimit && !r.replaceAffinity {
+		r.rateRecorded = true
+	}
+}
+
+func (u chatUsage) cacheRate() (float64, bool) {
+	if u.invalid || u.CacheReadMissing || u.InputTokens <= 0 {
+		return 0, false
+	}
+	return float64(u.CachedTokens) / float64(u.InputTokens), true
+}
+
 func (r *chatRetry) winner(c *gin.Context, b models.ChatCandidate, fp string, res chatResult) {
 	s, p := r.server, r.plan
 	if b.Direct != nil {
 		b.Direct.UpdateReliability(1)
-	} else if s.Affinity != nil {
+	}
+	if p.selection.UnifiedAffinity {
+		limit, low := 0, false
+		if rate, ok := res.usage.cacheRate(); ok {
+			limit = configs.Config.AffinityMissK
+			low = rate < configs.Config.AffinityMinHitRate
+			if b.Direct != nil {
+				b.Direct.UpdateCacheHit(rate)
+			} else {
+				b.Node.UpdateCacheHit(rate)
+			}
+		}
+		if p.affinityKey != "" {
+			hit := s.Affinity.ConfirmSupply(p.affinityKey, p.observed, b.AffinityTarget(), r.replaceAffinity, low, limit)
+			c.Set("affinity_hit", hit)
+		}
+	} else if s.Affinity != nil && b.Node != nil {
 		hit := s.Affinity.ConfirmChatRoute(p.affinityKey, b.BackendID, b.RouteID, b.Generation)
 		c.Set("affinity_key", p.affinityKey)
 		c.Set("affinity_hit", hit)
 	}
+	p.recordChatSuccess(c, s, b, r.logical, fp, res, false)
+}
+
+func (p *chatPlan) recordChatSuccess(c *gin.Context, s *models.Server, b models.ChatCandidate, logical, fp string, res chatResult, legacy bool) {
 	if res.response != nil {
 		saveResponseReasoning(c, s, res.response)
 	} else {
 		saveStreamReasoning(c, s, res.writer)
 	}
 	u := res.usage
-	if u == nil || u.TotalTokens <= 0 {
-		log.Printf("chat failover logical=%s winner=%s settlement=missing_usage", r.logical, fp)
+	if u.invalid {
+		log.Printf("chat logical=%s winner=%s settlement=reconcile error=invalid chat token counts", logical, fp)
+		return
+	}
+	if u.TotalTokens == 0 {
+		log.Printf("chat logical=%s winner=%s settlement=missing_usage", logical, fp)
 		return
 	}
 	q := b.Quote
-	cost := (float64(u.InputTokens-u.CachedTokens)*q.IPPM + float64(u.CachedTokens)*q.CIPPM + float64(u.OutputTokens)*q.OPPM) / 1e6
-	usage := &models.TokenUsage{RequestID: r.logical, Fingerprint: fp, Model: p.canonical.Model, UserID: p.selection.UserID, APIKey: c.GetString("api_key_id"), ClientIP: c.ClientIP(), ClientID: b.BackendID, InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, TotalTokens: u.TotalTokens, CachedTokens: u.CachedTokens, IPPM: q.IPPM, OPPM: q.OPPM, CIPPM: q.CIPPM, Cost: cost, RequestType: "chat", QuoteRevision: b.Generation}
+	cost := (float64(u.InputTokens-u.billableCache)*q.IPPM + float64(u.billableCache)*q.CIPPM + float64(u.OutputTokens)*q.OPPM) / 1e6
+	usage := &models.TokenUsage{
+		RequestID: logical, Fingerprint: fp, Model: p.canonical.Model, UserID: p.selection.UserID,
+		APIKey: c.GetString("api_key_id"), ClientIP: c.ClientIP(), ClientID: b.BackendID,
+		InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, TotalTokens: u.TotalTokens, CachedTokens: u.billableCache,
+		IPPM: q.IPPM, OPPM: q.OPPM, CIPPM: q.CIPPM, Cost: cost, RequestType: "chat", QuoteRevision: b.Generation,
+	}
 	if b.Node != nil {
 		usage.Revenue = cost
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
-	defer cancel()
-	inserted, err := s.TokenUsageDB.SettleChatOnce(ctx, usage)
-	if err != nil {
-		log.Printf("chat failover logical=%s winner=%s settlement=reconcile error=%v", r.logical, fp, err)
-		return
+	if legacy {
+		usage.Timestamp = time.Now()
+		if s.TokenUsageDB == nil || s.UserDB == nil {
+			log.Printf("chat logical=%s settlement=unavailable", logical)
+			return
+		}
+		if err := s.UserDB.DeductBalance(usage.UserID, cost); err != nil {
+			log.Printf("chat logical=%s deduction failed: %v", logical, err)
+			return
+		}
+		if err := s.TokenUsageDB.SaveTokenUsage(usage); err != nil {
+			log.Printf("chat logical=%s settlement=reconcile error=%v", logical, err)
+			return
+		}
+	} else {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+		defer cancel()
+		inserted, err := s.TokenUsageDB.SettleChatOnce(ctx, usage)
+		if err != nil {
+			log.Printf("chat failover logical=%s winner=%s settlement=reconcile error=%v", logical, fp, err)
+			return
+		}
+		if !inserted {
+			return
+		}
 	}
-	if inserted && b.Node != nil {
-		feedbackChatWinner(c, s, b.Node, usage)
-	} else if inserted && u.InputTokens > 0 && b.Direct != nil {
-		b.Direct.UpdateCacheHit(float64(u.CachedTokens) / float64(u.InputTokens))
+	if b.Node != nil {
+		notifyChatIncome(s, b.Node, usage)
+	}
+	if !p.selection.UnifiedAffinity {
+		if rate, ok := u.cacheRate(); ok {
+			if b.Node != nil {
+				feedbackPersonalCache(c, s, b.BackendID, rate)
+			} else if b.Direct != nil {
+				b.Direct.UpdateCacheHit(rate)
+			}
+		}
 	}
 }

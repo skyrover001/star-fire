@@ -31,7 +31,7 @@ type Client struct {
 	engines         []inference.Engine
 	desktopOllama   inference.Engine
 	desktopHost     string
-	desktopProxies  map[config.ProxyBackend]inference.Engine
+	desktopProxies  map[proxyBackendKey]inference.Engine
 	lifecycleMu     sync.Mutex
 	controlConn     *websocket.Conn
 	starFireHost    string
@@ -61,6 +61,11 @@ type Client struct {
 }
 
 func NewClient(cfg *config.Config, pool *Runtime) (*Client, error) {
+	backends, err := config.NormalizeProxyBackends(cfg.ProxyBackends)
+	if err != nil {
+		return nil, err
+	}
+	cfg.ProxyBackends = backends
 	ctx, cancel := context.WithCancel(context.Background())
 	client := &Client{
 		starFireHost: cfg.StarFireHost,
@@ -201,33 +206,113 @@ func (c *Client) buildProxyEngines(cfg *config.Config, backends []config.ProxyBa
 	return engines, nil
 }
 
-func (c *Client) newProxyEngine(cfg *config.Config, backend config.ProxyBackend) (inference.Engine, error) {
+type proxyBackendKey struct {
+	name, routeID, baseURL, apiKey, primary string
+	formats                                 public.ChatFormats
+}
+
+func makeProxyBackendKey(backend config.ProxyBackend) proxyBackendKey {
+	formats := public.NewChatFormats(backend.Formats).WithDefault(backend.Format)
 	baseURL := strings.TrimRight(backend.BaseURL, "/")
 	if !strings.HasSuffix(baseURL, "/v1") {
 		baseURL += "/v1"
 	}
-	var engine inference.Engine
-	var err error
-	switch backend.Format {
-	case "anthropic":
-		engine, err = anthropic.NewEngine(c.ctx, backend.APIKey, baseURL, cfg)
-	case "responses":
-		engine, err = responses.NewEngine(c.ctx, backend.APIKey, baseURL, cfg)
-	default:
-		engine, err = openai.NewEngine(c.ctx, backend.APIKey, baseURL, cfg)
+	return proxyBackendKey{
+		name: backend.Name, routeID: backend.PublicRouteID(), baseURL: baseURL,
+		apiKey: backend.APIKey, primary: formats[0], formats: formats,
 	}
+}
+
+func (proxy *namedProxy) backendKey() proxyBackendKey {
+	return proxyBackendKey{name: proxy.name, routeID: proxy.id, baseURL: proxy.baseURL, apiKey: proxy.apiKey, primary: proxy.Format(), formats: proxy.formats}
+}
+
+// A source key identifies the discovery endpoint. Different model rules require a new
+// immutable snapshot, even if the endpoint and its default protocols are unchanged.
+func reusableProxy(engine inference.Engine, backend config.ProxyBackend) bool {
+	proxy, ok := engine.(*namedProxy)
+	return ok && reflect.DeepEqual(proxy.modelFormats, backend.ModelFormats)
+}
+
+func (c *Client) newProxyEngine(cfg *config.Config, backend config.ProxyBackend) (inference.Engine, error) {
+	backend, err := backend.Normalized()
 	if err != nil {
 		return nil, err
 	}
-	if id := backend.PublicRouteID(); id != "" {
-		return &namedProxy{Engine: engine, id: id}, nil
+	key := makeProxyBackendKey(backend)
+	baseURL := key.baseURL
+	proxy := &namedProxy{name: key.name, id: key.routeID, baseURL: baseURL, apiKey: key.apiKey, formats: key.formats, modelFormats: backend.ModelFormats}
+	// The primary alone discovers models. Provision each extra transport just once.
+	formats := key.formats.List()
+	for _, names := range backend.ModelFormats {
+		for _, name := range names {
+			if !slices.Contains(formats, name) {
+				formats = append(formats, name)
+			}
+		}
 	}
-	return engine, nil
+	for i, name := range formats {
+		var engine inference.Engine
+		switch name {
+		case public.FormatAnthropic:
+			engine, err = anthropic.NewEngine(c.ctx, backend.APIKey, baseURL, cfg)
+		case public.FormatResponses:
+			engine, err = responses.NewEngine(c.ctx, backend.APIKey, baseURL, cfg)
+		case public.FormatOpenAI:
+			// Only the primary participates in refreshModelsLocked discovery.
+			engine, err = openai.NewProxyEngine(backend.APIKey, baseURL, cfg)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if i == 0 {
+			proxy.Engine = engine
+		} else {
+			if proxy.alternates == nil {
+				proxy.alternates = make(map[string]inference.Engine)
+			}
+			proxy.alternates[name] = engine
+		}
+	}
+	return proxy, nil
 }
 
 type namedProxy struct {
 	inference.Engine
-	id string
+	name         string
+	id           string
+	baseURL      string
+	apiKey       string
+	formats      public.ChatFormats
+	modelFormats map[string][]string
+	alternates   map[string]inference.Engine
+}
+
+func (proxy *namedProxy) formatsFor(model string) public.ChatFormats {
+	if names, ok := proxy.modelFormats[model]; ok {
+		return public.NewChatFormats(names)
+	}
+	return proxy.formats
+}
+
+func engineForFormat(engine inference.Engine, route modelRoute) inference.Engine {
+	name := route.format
+	if proxy, ok := engine.(*namedProxy); ok && !route.embedding {
+		formats := proxy.formatsFor(route.model)
+		if name == "" {
+			name = formats[0]
+		}
+		if !formats.Supports(name) {
+			return nil
+		}
+		if name != proxy.Format() {
+			return proxy.alternates[name]
+		}
+	}
+	if name == "" || engine.Format() == name {
+		return engine
+	}
+	return nil
 }
 
 func (c *Client) refreshModels() error {
@@ -298,6 +383,9 @@ func (c *Client) refreshModelsLocked(ctx context.Context, preserveOnFailure bool
 			model.Routes = nil
 			if engine.SupportsEmbedding(model.Name) {
 				model.Type = "embedding"
+			} else if proxy, ok := engine.(*namedProxy); ok {
+				formats := proxy.formatsFor(model.Name)
+				model.UpstreamFormat, model.UpstreamFormats = formats[0], formats
 			}
 
 			newModels = append(newModels, model)
@@ -340,7 +428,7 @@ func (c *Client) publishRoutesLocked(models []*public.Model, engines map[string]
 		}
 		for _, engine := range engines[model.Name] {
 			proxy, ok := engine.(*namedProxy)
-			if !ok || aliases[proxy.id] != 1 || engine.SupportsEmbedding(model.Name) {
+			if !ok || proxy.id == "" || aliases[proxy.id] != 1 || engine.SupportsEmbedding(model.Name) {
 				continue
 			}
 			if next[model.Name] == nil {
@@ -348,10 +436,23 @@ func (c *Client) publishRoutesLocked(models []*public.Model, engines map[string]
 			} else if _, duplicate := next[model.Name][engine]; duplicate {
 				continue
 			}
-			route := c.modelRoutes[model.Name][engine]
+			formats := proxy.formatsFor(model.Name)
+			prior := c.modelRoutes[model.Name]
+			route, exists := prior[engine]
+			if !exists {
+				// A different model's override can replace this wrapper. Retain the pin
+				// only for the same unique alias, source and credentials.
+				for previousEngine, published := range prior {
+					if oldProxy, ok := previousEngine.(*namedProxy); ok && published.ID == proxy.id && oldProxy.backendKey() == proxy.backendKey() {
+						route = published
+						break
+					}
+				}
+			}
 			old := previous[model.Name]
-			if route.ID == "" || old == nil || old.IPPM != model.IPPM || old.OPPM != model.OPPM || old.CIPPM != model.CIPPM {
-				route = public.ChatRoute{ID: proxy.id, Generation: uuid.NewString(), Format: engine.Format()}
+			if route.ID != proxy.id || route.Format != formats[0] || route.Formats != formats ||
+				old == nil || old.IPPM != model.IPPM || old.OPPM != model.OPPM || old.CIPPM != model.CIPPM {
+				route = public.ChatRoute{ID: proxy.id, Generation: uuid.NewString(), Format: formats[0], Formats: formats}
 			}
 			model.Routes = append(model.Routes, route)
 			next[model.Name][engine] = route
@@ -429,36 +530,40 @@ func (c *Client) selectEngine(route modelRoute) (inference.Engine, public.ChatRo
 	routes := c.modelRoutes[route.model]
 	if route.id != "" || route.generation != "" {
 		for engine, target := range routes {
-			if !route.embedding && target.ID == route.id && target.Generation == route.generation && target.Format == route.format {
-				return engine, target, nil
+			if !route.embedding && target.ID == route.id && target.Generation == route.generation && route.format != "" {
+				if selected := engineForFormat(engine, route); selected != nil {
+					return selected, target, nil
+				}
 			}
 		}
 		return nil, public.ChatRoute{}, fmt.Errorf("target route unavailable")
 	}
 
-	var candidates, preferred []inference.Engine
+	var candidates []inference.Engine
 	for _, engine := range engines {
 		if route.embedding && !engine.SupportsEmbedding(route.model) {
 			continue
 		}
 		candidates = append(candidates, engine)
-		if route.format != "" && engine.Format() == route.format {
-			preferred = append(preferred, engine)
-		}
-	}
-	if len(preferred) != 0 {
-		candidates = preferred
 	}
 	if len(candidates) == 0 {
 		return nil, public.ChatRoute{}, fmt.Errorf("no eligible engine for model")
 	}
 
+	// Select the physical supply independently of the request protocol. Protocol
+	// capability is negotiated only after this route is chosen; never fall back
+	// to a different supplier just because it exposes a different format.
+	rrKey := modelRoute{model: route.model, embedding: route.embedding}
 	c.routingMu.Lock()
-	index := c.routingRR[route] % len(candidates)
-	c.routingRR[route] = (index + 1) % len(candidates)
+	index := c.routingRR[rrKey] % len(candidates)
+	c.routingRR[rrKey] = (index + 1) % len(candidates)
 	c.routingMu.Unlock()
 	engine := candidates[index]
-	return engine, routes[engine], nil
+	selected := engineForFormat(engine, route)
+	if selected == nil {
+		return nil, routes[engine], fmt.Errorf("selected engine does not support requested format")
+	}
+	return selected, routes[engine], nil
 }
 
 func (c *Client) applyProxyBackends(backends []config.ProxyBackend) error {
@@ -468,14 +573,40 @@ func (c *Client) applyProxyBackends(backends []config.ProxyBackend) error {
 	if backends == nil {
 		return fmt.Errorf("proxy_backends update requires an array")
 	}
-	if c.cfg.ProxyBackends != nil && slices.Equal(c.cfg.ProxyBackends, backends) {
+	backends, err := config.NormalizeProxyBackends(backends)
+	if err != nil {
+		return err
+	}
+	current, _ := config.NormalizeProxyBackends(c.cfg.ProxyBackends)
+	if reflect.DeepEqual(current, backends) {
 		log.Printf("proxy backend configuration unchanged; skipping rebuild")
 		return nil
 	}
 
-	proxyEngines, err := c.buildProxyEngines(c.cfg, backends)
-	if err != nil {
-		return err
+	currentEngines := make(map[proxyBackendKey]inference.Engine)
+	for _, engine := range c.engines {
+		proxy, ok := engine.(*namedProxy)
+		if !ok {
+			continue
+		}
+		currentEngines[proxy.backendKey()] = engine
+	}
+	proxyEngines := make([]inference.Engine, 0, len(backends))
+	for _, backend := range backends {
+		if !backend.Usable() {
+			continue
+		}
+		key := makeProxyBackendKey(backend)
+		if engine := currentEngines[key]; reusableProxy(engine, backend) {
+			proxyEngines = append(proxyEngines, engine)
+			continue
+		}
+		engine, err := c.newProxyEngine(c.cfg, backend)
+		if err != nil {
+			log.Printf("init proxy backend %q error: %v", backend.Name, err)
+			continue
+		}
+		proxyEngines = append(proxyEngines, engine)
 	}
 
 	engines := make([]inference.Engine, 0, len(c.engines)+len(proxyEngines))
@@ -483,12 +614,14 @@ func (c *Client) applyProxyBackends(backends []config.ProxyBackend) error {
 		switch engine.Name() {
 		case "openai", "responses", "anthropic":
 		default:
-			engines = append(engines, engine)
+			if _, ok := engine.(*namedProxy); !ok {
+				engines = append(engines, engine)
+			}
 		}
 	}
 	c.engines = append(engines, proxyEngines...)
 
-	c.cfg.ProxyBackends = slices.Clone(backends)
+	c.cfg.ProxyBackends = backends
 	c.routingMu.Lock()
 	clear(c.routingRR)
 	c.routingMu.Unlock()

@@ -36,7 +36,6 @@ type nodeResponseReader struct {
 	requestCtx     context.Context
 	controlCtx     context.Context
 	progressFrames int
-	pendingUsage   json.RawMessage
 	lastProgress   time.Time
 	window         time.Duration
 	totalDeadline  time.Time
@@ -164,20 +163,6 @@ func reserveNodeAttempt(server *models.Server, client *models.Client, p models.C
 		return nil
 	}
 	return &nodeAttempt{server: server, client: client, model: m}
-}
-
-func reserveLegacyChatNode(ctx context.Context, s *models.Server, c *models.Client, p *models.ChatSelection) (*nodeAttempt, error) {
-	n := reserveNodeAttempt(s, c, *p)
-	if n == nil {
-		return nil, nil
-	}
-	m := n.model
-	ok, err := p.CheckReservedPrice(ctx, s, models.ChatPrice{IPPM: m.IPPM, OPPM: m.OPPM, CIPPM: m.CIPPM}, true)
-	if !ok {
-		n.close()
-		return nil, err
-	}
-	return n, nil
 }
 
 func (a *nodeAttempt) open(ctx context.Context, message public.WSMessage, streamDeadline time.Time) (*nodeResponseReader, error) {

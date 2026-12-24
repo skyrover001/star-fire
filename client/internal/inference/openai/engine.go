@@ -30,12 +30,16 @@ type Engine struct {
 	debug        bool
 }
 
-func NewEngine(ctx context.Context, apiKey, baseURL string, conf *config.Config) (*Engine, error) {
-	engine := &Engine{
-		apiKey:  apiKey,
-		baseURL: baseURL,
-		debug:   conf != nil && conf.Debug,
+func NewProxyEngine(apiKey, baseURL string, conf *config.Config) (*Engine, error) {
+	engine := &Engine{apiKey: apiKey, baseURL: baseURL, debug: conf != nil && conf.Debug}
+	if err := engine.configure(); err != nil {
+		return nil, err
 	}
+	return engine, nil
+}
+
+func NewEngine(ctx context.Context, apiKey, baseURL string, conf *config.Config) (*Engine, error) {
+	engine := &Engine{apiKey: apiKey, baseURL: baseURL, debug: conf != nil && conf.Debug}
 	if err := engine.Initialize(ctx, conf); err != nil {
 		return nil, err
 	}
@@ -50,7 +54,7 @@ func (e *Engine) Format() string {
 	return "openai"
 }
 
-func (e *Engine) Initialize(ctx context.Context, conf *config.Config) error {
+func (e *Engine) configure() error {
 	if strings.TrimSpace(e.baseURL) == "" {
 		return fmt.Errorf("proxy backend requires an explicit base_url")
 	}
@@ -59,6 +63,13 @@ func (e *Engine) Initialize(ctx context.Context, conf *config.Config) error {
 	e.clientConfig = clientConfig
 	e.client = openai.NewClientWithConfig(clientConfig)
 	log.Printf("openai client created for %s", clientConfig.BaseURL)
+	return nil
+}
+
+func (e *Engine) Initialize(ctx context.Context, conf *config.Config) error {
+	if err := e.configure(); err != nil {
+		return err
+	}
 	if conf != nil && conf.DesktopInventory {
 		return nil // The desktop inventory refresh performs discovery.
 	}
@@ -290,7 +301,7 @@ func (e *Engine) SupportsEmbedding(modelName string) bool {
 	for _, model := range e.modelList {
 		if model.ID == modelName && (strings.Contains(strings.ToLower(model.ID), "embed") ||
 			strings.Contains(strings.ToLower(model.ID), "similarity") ||
-			strings.Contains(strings.ToLower(model.ID), "search") ||
+			public.IsSearchEmbedding(strings.ToLower(model.ID)) ||
 			strings.Contains(strings.ToLower(model.ID), "bge") ||
 			strings.Contains(strings.ToLower(model.ID), "reranker")) {
 			return true

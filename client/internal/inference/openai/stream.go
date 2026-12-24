@@ -97,11 +97,26 @@ func (c *responseCapture) failure(ctx context.Context, conn *websocket.Conn, fp 
 func (e *Engine) handleSDKChat(ctx context.Context, fingerprint string, request openai.ChatCompletionRequest, conn *websocket.Conn) error {
 	client, capture := e.captureSDK(false)
 	resp, err := client.CreateChatCompletion(ctx, request)
+	body := capture.body.Bytes()
 	err = capture.checkJSON(err)
 	if capture.info != nil || err != nil {
 		return capture.failure(ctx, conn, fingerprint, err)
 	}
-	if err := conn.WriteJSON(public.WSMessage{Type: public.MESSAGE, Content: resp, FingerPrint: fingerprint}); err != nil {
+	// Re-encoding SDK usage would turn an absent or null cached_tokens into 0.
+	var content any = resp
+	if d := resp.Usage.PromptTokensDetails; d != nil && d.CachedTokens == 0 {
+		var raw struct {
+			Usage json.RawMessage `json:"usage"`
+		}
+		if err := json.Unmarshal(body, &raw); err != nil {
+			return capture.failure(ctx, conn, fingerprint, err)
+		}
+		content = struct {
+			openai.ChatCompletionResponse
+			Usage json.RawMessage `json:"usage"`
+		}{resp, raw.Usage}
+	}
+	if err := conn.WriteJSON(public.WSMessage{Type: public.MESSAGE, Content: content, FingerPrint: fingerprint}); err != nil {
 		return err
 	}
 	return conn.WriteJSON(public.WSMessage{Type: public.CLOSE, FingerPrint: fingerprint})

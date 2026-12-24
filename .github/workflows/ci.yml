@@ -60,6 +60,11 @@ jobs:
           go-version: "1.24"
           cache: true
 
+      - name: Unified affinity across chat turns
+        run: |
+          go test -race -count=1 -timeout=20m -tags=failover_e2e -run '^TestUnifiedAffinity' -json ./client/internal/client |
+            python3 .github/scripts/check-chat-tests.py affinity
+
       - name: SQLite chat failover E2E with race detector
         run: |
           go test -race -count=1 -timeout=20m -tags=failover_e2e -run '^TestFailoverE2E' -json ./client/internal/client |
@@ -72,6 +77,6 @@ jobs:
           for found in false true; do
             echo "MySQL clientFoundRows=$found"
             export STARFIRE_CHAT_TEST_MYSQL_DSN="${TEST_MYSQL_DSN}&clientFoundRows=$found"
-            go test -race -count=1 -timeout=5m -json -run '^Test(ChatGatewayIdentityIndexes|ChatPriceCap|ChatRoutingMetrics|ChatScoringIncomeWindow|ChatMembershipCapacity|ChatReservationRechecksAfterMemberRead|Failover(SharedProbeLease|ProbeReleaseAndFailure|DiscoveryKeepsInferenceIsolation)|SettleChatOnce|ChatSettlement)' ./internal/models |
+            go test -race -count=1 -timeout=5m -json -run '^Test(ChatGatewayIdentityIndexes|ChatPriceCap|ChatRoutingMetrics|ChatScoringIncomeWindow|ChatFingerprintWrites|ChatIncomeAggregation|ChatMembershipCapacity|ChatReservationRechecksAfterMemberRead|Failover(SharedProbeLease|ProbeReleaseAndFailure|DiscoveryKeepsInferenceIsolation)|SettleChatOnce|ChatSettlement)' ./internal/models |
               python3 .github/scripts/check-chat-tests.py mysql
           done

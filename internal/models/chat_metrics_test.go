@@ -1,17 +1,101 @@
 package models
 
 import (
+	"context"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 	configs "star-fire/config"
 	"star-fire/pkg/public"
 )
+
+type chatSQLCounter struct {
+	logger.Interface
+	statements int
+}
+
+func (c *chatSQLCounter) Trace(context.Context, time.Time, func() (string, int64), error) {
+	c.statements++
+}
+
+func TestChatFingerprintWrites(t *testing.T) {
+	db := openChatTestDB(t)
+	counter := &chatSQLCounter{Interface: db.Logger}
+	store := NewClientFingerprintDB(db.Session(&gorm.Session{Logger: counter}))
+	check := func(write func(string, string, string) error, client, status, owner string) {
+		t.Helper()
+		counter.statements = 0
+		if err := write("attempt", client, status); err != nil {
+			t.Fatal(err)
+		}
+		if counter.statements != 1 {
+			t.Errorf("%s: %d SQL statements, want one", status, counter.statements)
+		}
+		var got ClientFingerprint
+		if err := db.Where("fingerprint = ?", "attempt").Take(&got).Error; err != nil || got.ClientID != owner || got.Status != status {
+			t.Fatalf("%s: got %+v, want owner %q, err=%v", status, got, owner, err)
+		}
+	}
+	check(store.SaveFingerprint, "a", "preparing", "a")
+	check(store.UpdateFingerprint, "a", "transmitting", "a")
+	check(store.UpdateFingerprint, "b", "completed", "a")
+	check(store.UpdateFingerprint, "b", "completed", "a")
+	check(store.SaveFingerprint, "b", "preparing", "b")
+	if err := store.DeleteFingerprint("attempt"); err != nil {
+		t.Fatal(err)
+	}
+	check(store.UpdateFingerprint, "c", "transmitting", "c")
+}
+
+func TestChatIncomeAggregation(t *testing.T) {
+	db := openChatTestDB(t)
+	if err := db.AutoMigrate(&Client{}, &TokenUsage{}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for _, id := range []string{"a", "b", "direct:a", "", "other"} {
+		owner := "owner"
+		if id == "other" {
+			owner = "someone-else"
+		}
+		if err := db.Create(&Client{ID: id, UserID: owner, RegisterTime: now}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Create(&TokenUsage{ClientID: id, Timestamp: now, IPPM: 2, CIPPM: .5, OPPM: 6,
+			InputTokens: 1000, CachedTokens: 400, OutputTokens: 200, TotalTokens: 1200}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	counter := &chatSQLCounter{Interface: db.Logger}
+	shared := db.Session(&gorm.Session{Logger: counter})
+	store := &TokenUsageDB{shared}
+	check := func(clients *ClientDB, owner string, want float64) {
+		t.Helper()
+		counter.statements = 0
+		got, err := store.GetTotalIncomeByUserID(owner, clients)
+		amount, ok := got.(float64)
+		if err != nil || !ok || math.Abs(amount-want) > 1e-12 {
+			t.Fatalf("%s: income=%v, want %v, err=%v", owner, got, want, err)
+		}
+		if clients.db == shared && counter.statements != 1 {
+			t.Errorf("%s: %d SQL statements for income, want one", owner, counter.statements)
+		}
+	}
+	check(&ClientDB{shared}, "owner", .0052)
+	check(&ClientDB{shared}, "absent", 0)
+	separate := NewClientDB(openChatTestDB(t))
+	if err := separate.SaveClient(&Client{ID: "b", UserID: "owner", RegisterTime: now}); err != nil {
+		t.Fatal(err)
+	}
+	check(separate, "owner", .0026)
+}
 
 func TestChatRoutingMetrics(t *testing.T) {
 	old := configs.Config

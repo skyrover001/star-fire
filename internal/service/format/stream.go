@@ -51,7 +51,7 @@ type UserStreamWriter interface {
 	Flush() ([][]byte, error)
 }
 
-// UserStreamWriterConverter 表示需要状态化用户流式输出的转换器（OpenAI Responses）。
+// UserStreamWriterConverter 为每条转换后的用户流提供独立的输出状态。
 type UserStreamWriterConverter interface {
 	Converter
 	NewUserStreamWriter() UserStreamWriter

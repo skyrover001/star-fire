@@ -17,6 +17,7 @@ import (
 	"star-fire/client/internal/config"
 	"star-fire/client/internal/inference"
 	"star-fire/client/internal/inference/anthropic"
+	"star-fire/client/internal/inference/ollama"
 	"star-fire/client/internal/inference/responses"
 	"star-fire/pkg/public"
 )
@@ -49,6 +50,49 @@ func upstreamTestEngine(t *testing.T, path, endpoint string, stream bool) (infer
 		t.Fatal(err)
 	}
 	return engine, req
+}
+
+func TestTypedChatToolSchemaPrecision(t *testing.T) {
+	const body = `{"model":"M","enable_thinking":true,"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"integer","enum":[9007199254740993]}}}]}`
+	var req public.ExtendedChatRequest
+	if err := json.Unmarshal([]byte(body), &req); err != nil {
+		t.Fatal(err)
+	}
+	got, err := rawChatBody(&req, false)
+	if err != nil || !strings.Contains(string(got), `"enum":[9007199254740993]`) {
+		t.Fatalf("typed chat request changed numeric enum: %s, %v", got, err)
+	}
+}
+
+func TestOllamaRejectsUnsupportedChatToolsBeforeDispatch(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected Ollama request: %s %s", r.Method, r.URL.Path)
+		http.Error(w, "unexpected request", http.StatusBadRequest)
+	}))
+	defer upstream.Close()
+	engine, err := ollama.NewEngine(t.Context(), upstream.URL, &config.Config{DesktopInventory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{
+		`{"type":"function","function":{"name":"lookup","parameters":[]}}`,
+		`{"type":"function","function":{"name":"lookup","parameters":{"properties":[]}}}`,
+		`{"type":"function","function":{"name":"lookup","parameters":{"required":[42]}}}`,
+		`{"type":"function","function":{"name":" "}}`,
+		`{"type":"custom","custom":{"name":"lookup"}}`,
+		`{"type":"function"}`,
+	} {
+		body := `{"model":"M","messages":[{"role":"user","content":"hello"}],"tools":[` + tool + `]}`
+		var req public.ExtendedChatRequest
+		if err := json.Unmarshal([]byte(body), &req); err != nil {
+			t.Fatal(err)
+		}
+		frames, err := collectInferenceFrames(t, t.Context(), "ollama", engine, req)
+		if err == nil || len(frames) != 1 || frames[0].Type != public.MODEL_ERROR || frames[0].ErrorInfo == nil ||
+			frames[0].ErrorInfo.Origin != public.OriginNode || frames[0].ErrorInfo.Code != "invalid_request" {
+			t.Errorf("tool %s: want one invalid_request frame, got %+v, err=%v", tool, frames, err)
+		}
+	}
 }
 
 func TestEngineRequiresExplicitEndpoint(t *testing.T) {
@@ -126,6 +170,11 @@ func TestEngineProtocolEvents(t *testing.T) {
 		{"responses failed nested payload", "responses", resPart, "event: response.failed\ndata: {\"response\":{\"error\":{\"code\":\"server_error\"}}}", "server_error", "", "", false},
 		{"messages success", "anthropic", msgPart, "data:" + msgEnd, "", "", "", true},
 		{"responses incomplete", "responses", resPart, "data:" + resEnd, "", "", "", true},
+		{"responses done", "responses", resPart, `data:{"type":"response.done","response":{"status":"completed","error":null}}`, "", "", "", true},
+		{"responses done incomplete", "responses", resPart, `data:{"type":"response.done","response":{"status":"incomplete"}}`, "", "", "", true},
+		{"responses done failed", "responses", resPart, `data:{"type":"response.done","response":{"status":"failed","error":{"code":"server_error"}}}`, "server_error", "", "", false},
+		{"responses done error", "responses", resPart, `data:{"type":"response.done","response":{"status":"completed","error":{}}}`, "invalid_stream", "", "", false},
+		{"responses done pending", "responses", resPart, `data:{"type":"response.done","response":{"status":"in_progress"}}`, "invalid_stream", "", "", false},
 		{"responses truncated", "responses", resPart, "", "incomplete_stream", "", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -152,9 +201,9 @@ func TestEngineProtocolEvents(t *testing.T) {
 			if info == nil || info.Code != tc.code || info.ErrorType != tc.kind || info.QuotaBucket != tc.bucket {
 				t.Fatalf("event evidence = %+v", info)
 			}
-			if tc.tail == "" {
-				if !errors.Is(err, io.ErrUnexpectedEOF) || info.Origin != public.OriginTransport || info.HTTPStatus != 0 {
-					t.Fatalf("truncation: %v, %+v", err, info)
+			if tc.tail == "" || tc.code == "invalid_stream" {
+				if errors.Is(err, io.ErrUnexpectedEOF) != (tc.tail == "") || info.Origin != public.OriginTransport || info.HTTPStatus != 0 {
+					t.Fatalf("invalid stream: %v, %+v", err, info)
 				}
 			} else if info.Origin != public.OriginUpstreamEvent || info.HTTPStatus != 200 || info.RetryAfter != "7" {
 				t.Fatalf("HTTP evidence = %+v", info)

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"encoding/json"
 	"strconv"
 	"strings"
 
@@ -40,19 +41,46 @@ func normalizeRouting(v string) string {
 	}
 }
 
-// resolveTolerance 从 header 解析容忍度参数（多格式路径无 body 字段时使用）。
+// resolveTolerance 从 header 解析容忍度参数，供缺失或非法的 body 字段回退。
 // header：X-SF-Max-Latency-Ms（int ms）、X-SF-Min-Stability（float [0,1]）。
 // 解析失败或非法返回 0（不限制）。
 func resolveTolerance(c *gin.Context) (maxLatencyMs int, minStability float64) {
-	if v := c.GetHeader("X-SF-Max-Latency-Ms"); v != "" {
-		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
-			maxLatencyMs = n
+	return toleranceFromValues(c.GetHeader("X-SF-Max-Latency-Ms"), c.GetHeader("X-SF-Min-Stability"))
+}
+
+// bodyRoutingFields extracts gateway-only routing controls from every supported
+// request format. Each field is validated independently so one malformed control
+// does not discard valid controls from the same body.
+func bodyRoutingFields(fields map[string]json.RawMessage) (routing string, maxLatencyMs int, minStability float64) {
+	if value, ok := fields["routing"]; ok {
+		var candidate string
+		if json.Unmarshal(value, &candidate) == nil {
+			routing = normalizeRouting(candidate)
 		}
 	}
-	if v := c.GetHeader("X-SF-Min-Stability"); v != "" {
-		if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && f > 0 && f <= 1 {
-			minStability = f
+	if value, ok := fields["max_latency_ms"]; ok {
+		var candidate int
+		if json.Unmarshal(value, &candidate) == nil && candidate > 0 {
+			maxLatencyMs = candidate
 		}
 	}
-	return
+	if value, ok := fields["min_stability"]; ok {
+		var candidate float64
+		if json.Unmarshal(value, &candidate) == nil && candidate > 0 && candidate <= 1 {
+			minStability = candidate
+		}
+	}
+	return routing, maxLatencyMs, minStability
+}
+
+func toleranceFromValues(maxLatency, minStability string) (int, float64) {
+	var latency int
+	if n, err := strconv.Atoi(strings.TrimSpace(maxLatency)); err == nil && n > 0 {
+		latency = n
+	}
+	var stability float64
+	if f, err := strconv.ParseFloat(strings.TrimSpace(minStability), 64); err == nil && f > 0 && f <= 1 {
+		stability = f
+	}
+	return latency, stability
 }

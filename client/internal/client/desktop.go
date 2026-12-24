@@ -8,7 +8,6 @@ import (
 	"log"
 	"net"
 	"net/url"
-	"slices"
 	"strings"
 	"time"
 
@@ -59,6 +58,10 @@ func (c *Client) applyRegistrationInventory(update registrationInventory) error 
 		names = append(names, row.Model)
 		prices[row.Model] = config.ModelPrice{Engine: row.Engine, InputPrice: row.InputPrice, OutputPrice: row.OutputPrice, CachedInputPrice: row.CachedInputPrice}
 	}
+	backends, err := config.NormalizeProxyBackends(update.ProxyBackends)
+	if err != nil {
+		return err
+	}
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
 	// runClient reuses cfg on a gateway reconnect, including changes received over desktop TCP.
@@ -67,7 +70,7 @@ func (c *Client) applyRegistrationInventory(update registrationInventory) error 
 	c.modelsMu.Lock()
 	c.cfg.RegisteredModels, c.cfg.ModelPrices = names, prices
 	c.modelsMu.Unlock()
-	c.cfg.ProxyBackends = slices.Clone(update.ProxyBackends)
+	c.cfg.ProxyBackends = backends
 	if _, err := c.refreshModelsLocked(c.ctx, false); err != nil {
 		return err
 	}
@@ -102,17 +105,15 @@ func (c *Client) reconcileDesktopEngines(selectedOwners map[string]string) {
 	} else {
 		c.desktopOllama, c.desktopHost = nil, ""
 	}
-	proxies := make(map[config.ProxyBackend]inference.Engine)
+	proxies := make(map[proxyBackendKey]inference.Engine)
 	if cfg.LocalInferenceType != "ollama" {
 		for _, backend := range cfg.ConfiguredProxyBackends() {
-			if backend.Format == "" {
-				backend.Format = "openai"
-			}
-			if !backend.Usable() || proxies[backend] != nil || (!owners[backend.Format] && !owners[""]) {
+			key := makeProxyBackendKey(backend)
+			if !backend.Usable() || proxies[key] != nil || (!owners[key.primary] && !owners[""]) {
 				continue
 			}
-			engine := c.desktopProxies[backend]
-			if engine == nil {
+			engine := c.desktopProxies[key]
+			if !reusableProxy(engine, backend) {
 				var err error
 				engine, err = c.newProxyEngine(cfg, backend)
 				if err != nil {
@@ -121,7 +122,7 @@ func (c *Client) reconcileDesktopEngines(selectedOwners map[string]string) {
 				}
 			}
 			engines = append(engines, engine)
-			proxies[backend] = engine
+			proxies[key] = engine
 		}
 	}
 	c.engines, c.desktopProxies = engines, proxies
