@@ -29,6 +29,58 @@ const goldenRequestResponses = `{
   ]
 }`
 
+func TestResponsesUsageCacheDetails(t *testing.T) {
+	conv := &ResponsesConverter{}
+	for _, tc := range []struct{ details, want string }{
+		{"", ""},
+		{`{}`, ""},
+		{`{"cached_tokens":null}`, ""},
+		{`{"cached_tokens":0}`, `{"cached_tokens":0}`},
+		{`{"cached_tokens":5}`, `{"cached_tokens":5}`},
+	} {
+		extra := ""
+		if tc.details != "" {
+			extra = `,"input_tokens_details":` + tc.details
+		}
+		resp, err := conv.ParseUpstreamResponse([]byte(`{"status":"completed","usage":{"input_tokens":8,"output_tokens":1,"total_tokens":9` + extra + `}}`))
+		if err != nil || resp.Usage.CacheReadMissing != (tc.want == "") {
+			t.Fatalf("unexpected cache measurement for %q: %+v (%v)", tc.details, resp, err)
+		}
+		for _, finish := range []string{"stop", "length"} {
+			resp.FinishReason = finish
+			body, err := conv.BuildResponse(resp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := &public.CanonicalStreamEvent{Type: public.StreamEventDone, Usage: &resp.Usage, FinishReason: finish}
+			single, err := conv.BuildUserStreamEvent(done)
+			if err != nil {
+				t.Fatal(err)
+			}
+			frames, err := conv.NewUserStreamWriter().Write(done)
+			if err != nil || len(frames) == 0 {
+				t.Fatalf("missing terminal frame: %v", err)
+			}
+			for _, raw := range [][]byte{body, single, frames[len(frames)-1]} {
+				type response struct{ Usage map[string]json.RawMessage }
+				var wire struct {
+					response
+					Response *response
+				}
+				if err := json.Unmarshal(raw, &wire); err != nil {
+					t.Fatal(err)
+				}
+				if wire.Response != nil {
+					wire.response = *wire.Response
+				}
+				if string(wire.Usage["total_tokens"]) != "9" || string(wire.Usage["input_tokens_details"]) != tc.want {
+					t.Errorf("details %q: want %q, got %s", tc.details, tc.want, raw)
+				}
+			}
+		}
+	}
+}
+
 const goldenResponseResponses = `{
   "id": "resp_123",
   "object": "response",

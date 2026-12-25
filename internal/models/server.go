@@ -559,22 +559,64 @@ func hrwSubset(userID string, eligible []*Client, n int) []*Client {
 	return out
 }
 
+// A tier-bound request can rank a mixed-price Personal pool twice: first to
+// establish the price, then within that price. Reuse the same turn or lottery.
+type chatNodeDraw struct {
+	turn    *int
+	samples map[*Client]float64
+}
+
+func (d *chatNodeDraw) sample(c *Client) float64 {
+	if d == nil {
+		return rand.Float64()
+	}
+	if d.samples == nil {
+		d.samples = make(map[*Client]float64)
+	}
+	if v, ok := d.samples[c]; ok {
+		return v
+	}
+	v := rand.Float64()
+	d.samples[c] = v // nil is the final lottery, other keys are per-node jitter.
+	return v
+}
+
 // pick selects one client from eligible using the configured load-balance algorithm.
 func (s *Server) pick(model string, eligible []*Client, metrics *chatMetrics) *Client {
+	return s.pickWithDraw(model, eligible, metrics, nil)
+}
+
+func (s *Server) pickRoundRobin(model string, eligible []*Client, preview bool, draw *chatNodeDraw) *Client {
+	sort.Slice(eligible, func(i, j int) bool { return eligible[i].ID < eligible[j].ID })
+	if draw != nil && draw.turn != nil {
+		return eligible[*draw.turn%len(eligible)]
+	}
+	var index int
+	if preview {
+		s.clientRBMu.RLock()
+		index = s.clientRoundRobinIndex[model] % len(eligible)
+		s.clientRBMu.RUnlock()
+	} else {
+		s.clientRBMu.Lock()
+		index = s.clientRoundRobinIndex[model] % len(eligible)
+		s.clientRoundRobinIndex[model] = index + 1
+		s.clientRBMu.Unlock()
+	}
+	if draw != nil {
+		draw.turn = &index
+	}
+	return eligible[index]
+}
+
+func (s *Server) pickWithDraw(model string, eligible []*Client, metrics *chatMetrics, draw *chatNodeDraw) *Client {
 	switch s.LoadBalanceAlgorithm {
 	case "round-robin":
-		// Sort by ID for a stable, deterministic order across goroutines.
-		sort.Slice(eligible, func(i, j int) bool { return eligible[i].ID < eligible[j].ID })
-		s.clientRBMu.Lock()
-		defer s.clientRBMu.Unlock()
-		if _, exists := s.clientRoundRobinIndex[model]; !exists {
-			s.clientRoundRobinIndex[model] = 0
-		}
-		index := s.clientRoundRobinIndex[model] % len(eligible)
-		s.clientRoundRobinIndex[model] = index + 1
-		return eligible[index]
+		return s.pickRoundRobin(model, eligible, false, draw)
 
 	case "random":
+		if draw != nil {
+			return eligible[int(draw.sample(nil)*float64(len(eligible)))]
+		}
 		return eligible[rand.Intn(len(eligible))]
 
 	case "min-conn":
@@ -589,7 +631,7 @@ func (s *Server) pick(model string, eligible []*Client, metrics *chatMetrics) *C
 		return best
 
 	case "smart":
-		return s.pickSmartWithMetrics(model, eligible, metrics)
+		return s.pickSmartWithDraw(model, eligible, metrics, draw)
 	}
 	log.Println("unknown load balance algorithm:", s.LoadBalanceAlgorithm)
 	return nil
@@ -802,6 +844,10 @@ func (s *Server) pickSmart(model string, eligible []*Client) *Client {
 }
 
 func (s *Server) pickSmartWithMetrics(model string, eligible []*Client, metrics *chatMetrics) *Client {
+	return s.pickSmartWithDraw(model, eligible, metrics, nil)
+}
+
+func (s *Server) pickSmartWithDraw(model string, eligible []*Client, metrics *chatMetrics, draw *chatNodeDraw) *Client {
 	if len(eligible) == 0 {
 		return nil
 	}
@@ -824,7 +870,7 @@ func (s *Server) pickSmartWithMetrics(model string, eligible []*Client, metrics 
 	scoredClients := make([]scored, 0, len(eligible))
 	for _, c := range eligible {
 		score := metrics.score(s, c)
-		score *= 1 + (rand.Float64()*2-1)*jitter
+		score *= 1 + (draw.sample(c)*2-1)*jitter
 		scoredClients = append(scoredClients, scored{c: c, score: score})
 	}
 
@@ -852,7 +898,7 @@ func (s *Server) pickSmartWithMetrics(model string, eligible []*Client, metrics 
 	if totalWeight <= 0 {
 		return candidates[0].c
 	}
-	r := rand.Float64() * totalWeight
+	r := draw.sample(nil) * totalWeight
 	for _, sc := range candidates {
 		r -= s.membershipWeight(metrics.membership(sc.c))
 		if r <= 0 {
@@ -1368,6 +1414,8 @@ func (s *Server) pickDirect(p ChatSelection, exclude map[string]bool) *DirectBac
 	return best
 }
 
+const chatPriceTolerance = 1e-9
+
 // costPrice 使用输入和输出报价分层。缓存价帽单独校验，亲和与实测命中率不能跨层。
 func costPrice(ippm, oppm float64) float64 {
 	return ippm*0.7 + oppm*0.3
@@ -1431,7 +1479,7 @@ func (s *Server) pickCheapest(p ChatSelection, exclude map[string]bool, affinity
 	minPrice := cands[0].price
 	var layer []cand
 	for _, cd := range cands {
-		if cd.price-minPrice <= 1e-9 {
+		if cd.price-minPrice <= chatPriceTolerance {
 			layer = append(layer, cd)
 		} else {
 			break

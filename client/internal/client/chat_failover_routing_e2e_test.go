@@ -366,6 +366,77 @@ func (f *failoverFixture) checkMembershipDowngrade(receipted bool) {
 	}
 }
 
+func TestFailoverE2EEncryptedReservedPrice(t *testing.T) {
+	for _, mode := range []string{"off", "shadow", "enforce"} {
+		for _, tc := range []struct{ first, backup string }{
+			{"responses", ""}, {"openai", ""}, {"responses", "openai"},
+		} {
+			t.Run(mode+"/"+tc.first+"-to-"+tc.backup, func(t *testing.T) {
+				f := newFailoverFixture(t)
+				gwconfig.Config.ChatFailoverMode = mode
+				f.backend("personal", "A", quoteA, formatSuccess(tc.first), tc.first)
+				other := quoteB
+				other.CIPPM = .1
+				f.backend("direct", "B", other, formatSuccess("responses"), "responses")
+				backup := quoteA
+				backup.CIPPM = .1
+				if tc.backup != "" {
+					f.backend("direct", "C", backup, formatSuccess(tc.backup), tc.backup)
+				}
+				// A fails the second cap check. Only a compatible peer at A's price may take over.
+				var reads atomic.Int32
+				if err := f.s.DB.Callback().Query().After("gorm:query").Register("test:encrypted-cap", func(db *gorm.DB) {
+					if cap, ok := db.Statement.Dest.(*models.UserModelPriceCap); ok && reads.Add(1) > 1 {
+						cap.MaxCIPPM = .2
+					}
+				}); err != nil {
+					t.Fatal(err)
+				}
+				body := fmt.Sprintf(encryptedHistory, false)
+				if tc.backup == "" {
+					f.post("responses", body, http.StatusServiceUnavailable)
+					f.sequence()
+					f.expectBills()
+				} else {
+					assertAnswer(t, "responses", false, f.post("responses", body, http.StatusOK))
+					f.sequence("C")
+					f.expectLedger("", mode == "enforce", chatBill{"direct:C", backup, 1})
+				}
+				f.waitHandlers(1)
+				if reads.Load() < 2 || len(f.responseSockets()) != 0 {
+					t.Fatalf("expected a rejected reservation before dispatch, cap reads=%d", reads.Load())
+				}
+				f.released()
+			})
+		}
+	}
+}
+
+func TestFailoverE2EEncryptedEngine(t *testing.T) {
+	for _, mode := range []string{"off", "shadow", "enforce"} {
+		for _, tc := range []struct{ other, preferred string }{{"openai", "responses"}, {"anthropic", "openai"}} {
+			t.Run(mode+"/"+tc.preferred, func(t *testing.T) {
+				f := newFailoverFixture(t)
+				gwconfig.Config.ChatFailoverMode = mode
+				f.node("node", quoteA, []config.ProxyBackend{
+					{Name: "a", Format: tc.other, Enabled: true, BaseURL: f.upstream("A", formatSuccess(tc.other)), APIKey: "fixture"},
+					{Name: "b", Format: tc.preferred, Enabled: true, BaseURL: f.upstream("B", formatSuccess(tc.preferred)), APIKey: "fixture"},
+					{Name: "c", Format: tc.other, ModelFormats: map[string][]string{"M": {tc.other, tc.preferred}}, Enabled: true, BaseURL: f.upstream("C", formatSuccess(tc.preferred)), APIKey: "fixture"},
+				})
+				for _, stream := range []bool{false, true} {
+					assertAnswer(t, "responses", stream, f.post("responses", fmt.Sprintf(encryptedHistory, stream), 200))
+				}
+				if picks := f.waitHandlers(2); mode == "shadow" && !slices.Equal(picks, []string{"personal:node/b", "personal:node/c"}) {
+					t.Fatalf("shadow did not preview the eligible engine turns: %v", picks)
+				}
+				f.sequence("B", "C")
+				f.expectLedger("", mode == "enforce", chatBill{"node", quoteA, 2})
+				f.released()
+			})
+		}
+	}
+}
+
 func TestFailoverE2EEngineAffinity(t *testing.T) {
 	const path = "chat/completions"
 	f := newFailoverFixture(t)

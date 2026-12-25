@@ -19,9 +19,6 @@ import (
 var errChatConversion = errors.New("request cannot be represented in the selected backend's formats")
 
 func (p *chatPlan) writeConversionError(c *gin.Context) {
-	if c.Request.Context().Err() != nil || c.Writer.Written() {
-		return
-	}
 	field, reason := p.conversionParam, p.conversionReason
 	if field == "" {
 		field = "messages"
@@ -32,8 +29,33 @@ func (p *chatPlan) writeConversionError(c *gin.Context) {
 	if reason == "" {
 		reason = "unsupported option or invalid content for cross-protocol conversion"
 	}
-	log.Printf("[chat-conversion] source=%s param=%s reason=%s", p.userFormat, field, reason)
-	message := errChatConversion.Error() + ": " + field + ": " + reason
+	p.writeFormatError(c, field, errChatConversion.Error()+": "+field+": "+reason)
+}
+
+func (p *chatPlan) writeTierError(c *gin.Context) {
+	field := p.canonical.EncryptedReasoningParam
+	reason := "no eligible backend in the selected price tier supports native Responses or Chat"
+	if !p.supportsFormat(public.FormatOpenAI) {
+		param, blocker := p.conversionParam, p.conversionReason
+		if p.translate {
+			param, blocker = p.formatRestriction(public.FormatOpenAI)
+		}
+		if param != "" {
+			field = param
+		}
+		reason = "no eligible native Responses backend in the selected price tier; cannot convert this history to Chat"
+		if blocker != "" {
+			reason += ": " + blocker
+		}
+	}
+	p.writeFormatError(c, field, field+": "+reason)
+}
+
+func (p *chatPlan) writeFormatError(c *gin.Context, field, message string) {
+	if c.Request.Context().Err() != nil || c.Writer.Written() {
+		return
+	}
+	log.Printf("[chat-conversion] source=%s param=%s reason=%s", p.userFormat, field, message)
 	writeAPIErrorParam(c, http.StatusBadRequest, p.userFormat == public.FormatAnthropic, "invalid_request_error", message, &field)
 }
 
@@ -93,8 +115,9 @@ func (p *chatPlan) prepare() error {
 			break
 		}
 	}
-	// An empty MCP list is portable but must not broaden post-dispatch retries.
-	p.replay = !stateful && !emptyJSONArray(fields["mcp_servers"])
+	// Neither omitting ciphertext for Chat nor an empty MCP list makes a
+	// request safe to replay after dispatch.
+	p.replay = !stateful && !p.encryptedHistory() && !emptyJSONArray(fields["mcp_servers"])
 	if p.conversionParam == "" {
 		p.conversionParam, p.conversionReason = p.canonical.ConversionParam, p.canonical.ConversionReason
 	}
@@ -334,6 +357,11 @@ func (p *chatPlan) portableMessages() bool {
 			return false
 		}
 	}
+	if p.encryptedHistory() && !slices.ContainsFunc(p.canonical.Messages, visibleConversation) {
+		p.conversionParam = p.canonical.EncryptedReasoningParam
+		p.conversionReason = "encrypted reasoning without visible conversation history requires native Responses"
+		return false
+	}
 	if len(p.canonical.Messages) == 0 {
 		p.conversionReason = "expected at least one conversation message"
 		return false
@@ -457,6 +485,27 @@ func convertedOutputFormat(source string, fields map[string]json.RawMessage) (js
 	return out, err == nil
 }
 
+func visibleConversation(m public.CanonicalMessage) bool {
+	if m.Role != "user" && m.Role != "assistant" {
+		return false
+	}
+	return slices.ContainsFunc(m.Content, func(b public.CanonicalContent) bool {
+		return b.Type == "text" && strings.TrimSpace(b.Text) != "" || b.Type == "image" || b.Type == "video" || b.Type == "tool_use"
+	})
+}
+
+func (p *chatPlan) encryptedHistory() bool {
+	return p.userFormat == public.FormatResponses && p.canonical.EncryptedReasoningParam != ""
+}
+
+func (p *chatPlan) encryptedHistoryFormats() public.ChatFormats {
+	formats := public.ChatFormats{public.FormatResponses}
+	if p.supportsFormat(public.FormatOpenAI) {
+		formats[1] = public.FormatOpenAI
+	}
+	return formats
+}
+
 func (p *chatPlan) selectFormat(c models.ChatCandidate) (models.ChatCandidate, bool) {
 	formats := c.Formats
 	if formats[0] == "" {
@@ -522,6 +571,9 @@ func (p *chatPlan) formatRestriction(target string) (string, string) {
 			return p.stopParam(), "Chat accepts at most four stop sequences"
 		}
 	case public.FormatAnthropic:
+		if p.encryptedHistory() {
+			return p.canonical.EncryptedReasoningParam, "encrypted reasoning history can only fall back to Chat"
+		}
 		if p.orderedSystem {
 			return p.canonical.OrderedRoleParam, "Messages cannot preserve mid-conversation instructions"
 		}

@@ -134,7 +134,7 @@ func serveFailoverChat(c *gin.Context, s *models.Server, mode string, p chatPlan
 	if mode == "shadow" {
 		list, err := state.eligible(c.Request.Context(), "")
 		key := "none"
-		if b := s.PickChat(p.selection, list, true); b != nil {
+		if b, _ := state.pick(list, "", true); b != nil {
 			key = b.Key
 		}
 		c.Set("chat_shadow_pick", key)
@@ -221,6 +221,18 @@ next:
 	return r.server.FilterChatHealth(ctx, eligible, p.Model, time.Now())
 }
 
+func (r *chatRetry) pick(list []models.ChatCandidate, again string, preview bool) (*models.ChatCandidate, bool) {
+	p := r.plan
+	if p.encryptedHistory() {
+		// These requests cannot be replayed, so there is no post-dispatch retry pin.
+		return r.server.PickTierChat(&p.selection, list, p.encryptedHistoryFormats(), preview)
+	}
+	if preview {
+		return r.server.PickChat(p.selection, list, true), false
+	}
+	return r.server.PickChatRetry(p.selection, list, again, r.migrate), false
+}
+
 func (r *chatRetry) serve(c *gin.Context) {
 	ctx := c.Request.Context()
 	p := r.plan
@@ -248,7 +260,11 @@ func (r *chatRetry) serve(c *gin.Context) {
 		}
 		// Keep the retry pin until a reservation succeeds. Another request may
 		// claim the probe or the last slot after the read-only eligibility check.
-		b := s.PickChatRetry(p.selection, list, again, r.migrate)
+		b, incompatible := r.pick(list, again, false)
+		if incompatible {
+			p.writeTierError(c)
+			return
+		}
 		if attempts == 0 && p.selection.AffinityID != "" && s.Affinity != nil {
 			if p.selection.UnifiedAffinity {
 				// A soft-limit diversion also needs a lease, even if A is still in the list.

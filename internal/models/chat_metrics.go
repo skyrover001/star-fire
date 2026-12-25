@@ -65,6 +65,12 @@ func (m *chatMetrics) loadMembers(s *Server, nodes []*Client) {
 }
 
 func (m *chatMetrics) available(s *Server, nodes []*Client, minScore float64) []*Client {
+	return m.availableWithAffinity(s, nodes, minScore, nil)
+}
+
+// Legacy honors the resolved Personal binding before the balanced score floor,
+// but it still has to pass the same capacity check as every other node.
+func (m *chatMetrics) availableWithAffinity(s *Server, nodes []*Client, minScore float64, legacyAffinity *Client) []*Client {
 	m.loadMembers(s, nodes)
 	out := nodes[:0]
 	for _, n := range nodes {
@@ -78,7 +84,7 @@ func (m *chatMetrics) available(s *Server, nodes []*Client, minScore float64) []
 	m.loadHistory(s, out)
 	qualified := out[:0]
 	for _, n := range out {
-		if m.score(s, n) >= minScore {
+		if n == legacyAffinity || m.score(s, n) >= minScore {
 			qualified = append(qualified, n)
 		}
 	}

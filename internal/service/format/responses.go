@@ -150,12 +150,13 @@ type responsesIncompleteDetails struct {
 }
 
 type responsesUsage struct {
-	InputTokens        int  `json:"input_tokens"`
-	OutputTokens       int  `json:"output_tokens"`
-	TotalTokens        *int `json:"total_tokens"`
+	InputTokens  int  `json:"input_tokens"`
+	OutputTokens int  `json:"output_tokens"`
+	TotalTokens  *int `json:"total_tokens"`
+	// Codex requires an integer cached_tokens whenever the details object is present.
 	InputTokensDetails struct {
 		CachedTokens *int `json:"cached_tokens,omitempty"`
-	} `json:"input_tokens_details"`
+	} `json:"input_tokens_details,omitzero"`
 }
 
 const defaultResponsesMaxOutputTokens = 4096
@@ -228,6 +229,9 @@ func (c *ResponsesConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 	// 把它作为 thinking 块合并进同一条 assistant 消息。
 	var pendingThinking string
 	var searchIDs map[string]bool
+	// Encryption may appear after a guessed result ID or a deduplicated call.
+	var inferredResults []int
+	var incompleteTools bool
 	var inlineResults []public.CanonicalMessage
 	items := parseResponsesInput(req.Input)
 	if items == nil && len(req.Input) != 0 {
@@ -249,7 +253,7 @@ func (c *ResponsesConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 		case "item_reference":
 			cr.StatefulInput = true
 		case "reasoning":
-			text := responsesReasoningInput(cr, "", item.Summary, item.Content, item.EncryptedContent)
+			text := responsesReasoningInput(cr, fmt.Sprintf("input[%d]", i), "", item.Summary, item.Content, item.EncryptedContent)
 			pendingThinking += text
 		case "function_call_output", "custom_tool_call_output":
 			// function_call_output / custom_tool_call_output 结构相同（call_id + output），
@@ -259,6 +263,12 @@ func (c *ResponsesConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 			// assistant 工具调用；output 为空 / 无法识别时也要产出空 text 块，
 			// 否则下游会收到没有 content 的 tool 消息而被 400 拒绝。
 			result := responsesToolResult(cr.Messages, i, item)
+			if !hasResponsesValue(item.Output) {
+				incompleteTools = true
+			}
+			if item.CallID == "" && (item.ID == "" || item.ID != result.ToolCallID) {
+				inferredResults = append(inferredResults, len(cr.Messages))
+			}
 			// A guessed ID can repair ordinary function history, but cannot prove a hosted search completed.
 			if searchIDs[result.ToolCallID] && (item.Type != "function_call_output" || firstNonEmpty(item.CallID, item.ID) != result.ToolCallID || !hasResponsesValue(item.Output)) {
 				cr.StatefulInput = true
@@ -315,8 +325,11 @@ func (c *ResponsesConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 			if item.Type != "custom_tool_call" || !hasToolCallID(last.ToolCalls, callID) {
 				last.ToolCalls = append(last.ToolCalls, tc)
 				last.Content = append(last.Content, toolUse)
-			} else if searchIDs[callID] {
-				cr.StatefulInput = true
+			} else {
+				incompleteTools = true
+				if searchIDs[callID] {
+					cr.StatefulInput = true
+				}
 			}
 			if item.Type != "function_call" && hasResponsesValue(item.Output) {
 				inlineResults = append(inlineResults, responsesToolResult(cr.Messages, i, item))
@@ -348,9 +361,17 @@ func (c *ResponsesConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 				break
 			}
 			// type 缺省（如 {"role":"user","content":[...]}）视作 message。
-			msg := responsesMessageToCanonical(item, cr, i)
-			if msg.Role == "tool" && searchIDs[msg.ToolCallID] && !hasResponsesValue(item.Content) {
-				cr.StatefulInput = true
+			msg, skippedReasoning := responsesMessageToCanonical(item, cr, i)
+			if msg.Role == "tool" {
+				if !hasResponsesValue(item.Content) {
+					if searchIDs[msg.ToolCallID] {
+						cr.StatefulInput = true
+					}
+					incompleteTools = true
+				}
+				if msg.ToolCallID == "" {
+					inferredResults = append(inferredResults, len(cr.Messages))
+				}
 			}
 			if pendingThinking != "" && msg.Role == "assistant" {
 				msg.Content = append([]public.CanonicalContent{{Type: "thinking", Text: pendingThinking}}, msg.Content...)
@@ -359,7 +380,9 @@ func (c *ResponsesConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 			// 防护：跳过既无 content 又无 tool_calls 的消息（避免下游收到
 			// {"role":"user","content":null} 之类的畸形消息触发 400）。
 			if len(msg.Content) == 0 && len(msg.ToolCalls) == 0 {
-				cr.UnmappedInput = true
+				if !skippedReasoning {
+					cr.UnmappedInput = true
+				}
 				break
 			}
 			cr.Messages = append(cr.Messages, msg)
@@ -388,9 +411,23 @@ func (c *ResponsesConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 		}
 	}
 	cr.Messages = append(cr.Messages, inlineResults...)
-	if len(searchIDs) != 0 && !completeSearchTurns(cr.Messages, searchIDs) {
+	encrypted := cr.EncryptedReasoningParam != ""
+	if encrypted {
+		// Resolve in order: earlier turns can reuse IDs, and each result consumes
+		// one call. Never guess between parallel calls or infer a hosted search.
+		for _, i := range inferredResults {
+			id := resolveToolResultCallID(cr.Messages[:i], responsesItem{}, true)
+			if id == "" || searchIDs[id] {
+				incompleteTools = true
+				break
+			}
+			result := &cr.Messages[i]
+			result.ToolCallID, result.Content[0].ID = id, id
+		}
+	}
+	if (encrypted || len(searchIDs) != 0) && (encrypted && incompleteTools || !completeToolTurns(cr.Messages, searchIDs, encrypted)) {
 		cr.StatefulInput = true
-		unmapped(cr, "input", "incomplete or ambiguous hosted search history")
+		unmapped(cr, "input", "incomplete or ambiguous tool history")
 	}
 	if pendingThinking != "" {
 		unmapped(cr, fmt.Sprintf("input[%d]", len(items)-1), "reasoning has no following assistant reply or tool call")
@@ -399,13 +436,13 @@ func (c *ResponsesConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 	return cr, nil
 }
 
-// Only turns involving hosted searches require explicit, complete results.
-// Ordinary function histories retain their existing call ID repair behavior.
-func completeSearchTurns(messages []public.CanonicalMessage, searchIDs map[string]bool) bool {
+// Check all turns for encrypted-history fallback and only hosted search turns
+// otherwise. Ordinary function histories retain their existing ID repair behavior.
+func completeToolTurns(messages []public.CanonicalMessage, searchIDs map[string]bool, all bool) bool {
 	var pending map[string]bool
 	for _, msg := range messages {
 		if msg.Role == "tool" {
-			if pending != nil || searchIDs[msg.ToolCallID] {
+			if all || pending != nil || searchIDs[msg.ToolCallID] {
 				if !pending[msg.ToolCallID] {
 					return false
 				}
@@ -417,14 +454,15 @@ func completeSearchTurns(messages []public.CanonicalMessage, searchIDs map[strin
 			return false
 		}
 		pending = nil
-		if slices.ContainsFunc(msg.ToolCalls, func(call public.CanonicalToolCall) bool { return searchIDs[call.ID] }) {
-			pending = make(map[string]bool, len(msg.ToolCalls))
-			for _, call := range msg.ToolCalls {
-				if pending[call.ID] || searchIDs[call.ID] && call.ToolType != "web_search" {
-					return false
-				}
-				pending[call.ID] = true
+		if len(msg.ToolCalls) == 0 || !all && !slices.ContainsFunc(msg.ToolCalls, func(call public.CanonicalToolCall) bool { return searchIDs[call.ID] }) {
+			continue
+		}
+		pending = make(map[string]bool, len(msg.ToolCalls))
+		for _, call := range msg.ToolCalls {
+			if all && strings.TrimSpace(call.ID) == "" || pending[call.ID] || searchIDs[call.ID] && call.ToolType != "web_search" {
+				return false
 			}
+			pending[call.ID] = true
 		}
 	}
 	return len(pending) == 0
@@ -1828,8 +1866,9 @@ func resolveToolResultCallID(messages []public.CanonicalMessage, item responsesI
 	return ""
 }
 
-func responsesMessageToCanonical(item responsesItem, cr *public.CanonicalRequest, index int) public.CanonicalMessage {
+func responsesMessageToCanonical(item responsesItem, cr *public.CanonicalRequest, index int) (public.CanonicalMessage, bool) {
 	cm := public.CanonicalMessage{Role: item.Role}
+	skippedReasoning := false
 	if cm.Role == "" {
 		cm.Role = "user"
 	}
@@ -1838,10 +1877,10 @@ func responsesMessageToCanonical(item responsesItem, cr *public.CanonicalRequest
 	// 即使 tool_call_id 为空（如 Codex CLI 对不支持的调用生成的 "unsupported call"
 	// 结果），也保留为 tool 消息，由下游 BuildUpstreamRequest 兜底关联 ID。
 	if item.Role == "tool" {
-		return responsesToolResult(cr.Messages, index, item)
+		return responsesToolResult(cr.Messages, index, item), false
 	}
 
-	for _, p := range parseResponsesContentParts(item.Content) {
+	for j, p := range parseResponsesContentParts(item.Content) {
 		switch p.Type {
 		case "input_text", "output_text", "text", "":
 			if p.Text != "" {
@@ -1855,9 +1894,11 @@ func responsesMessageToCanonical(item responsesItem, cr *public.CanonicalRequest
 			cm.Content = append(cm.Content, public.CanonicalContent{Type: "video", VideoURL: p.VideoURL})
 		case "reasoning", "summary_text":
 			// 思考内容 → thinking 块（reasoning 模型要求回传 reasoning_content）。
-			text := responsesReasoningInput(cr, p.Text, p.Summary, p.Content, p.EncryptedContent)
+			text := responsesReasoningInput(cr, fmt.Sprintf("input[%d].content[%d]", index, j), p.Text, p.Summary, p.Content, p.EncryptedContent)
 			if text != "" {
 				cm.Content = append(cm.Content, public.CanonicalContent{Type: "thinking", Text: text})
+			} else if cm.Role == "assistant" {
+				skippedReasoning = true
 			}
 		default:
 			cr.UnmappedInput = true
@@ -1887,7 +1928,7 @@ func responsesMessageToCanonical(item responsesItem, cr *public.CanonicalRequest
 		}
 	}
 
-	return cm
+	return cm, skippedReasoning
 }
 
 func canonicalMessageToResponsesItem(cm public.CanonicalMessage) []responsesItem {
@@ -2054,27 +2095,52 @@ func hasEncryptedReasoning(raw json.RawMessage) bool {
 	return hasResponsesValue(raw) && string(raw) != `""`
 }
 
-func responsesReasoningInput(cr *public.CanonicalRequest, text string, summary, content, encrypted json.RawMessage) string {
-	// A readable summary cannot substitute for provider-managed reasoning state.
-	if hasEncryptedReasoning(encrypted) || hasResponsesValue(content) && string(compactJSON(content)) != "[]" {
+func responsesReasoningInput(cr *public.CanonicalRequest, field, text string, summary, content, encrypted json.RawMessage) string {
+	// Only this item's ciphertext may be omitted. A different opaque item or
+	// provider-managed operation still requires the original Responses request.
+	encryptedParam := ""
+	if hasEncryptedReasoning(encrypted) {
+		encryptedParam = field + ".encrypted_content"
+		if encrypted[0] != '"' {
+			cr.StatefulInput = true
+		}
+	}
+	if hasResponsesValue(content) && string(compactJSON(content)) != "[]" {
 		cr.StatefulInput = true
 	}
 	if hasResponsesValue(summary) {
 		parts := parseResponsesContentParts(summary)
-		for _, p := range parts {
+		if parts == nil {
+			cr.StatefulInput = true
+		}
+		for i, p := range parts {
 			switch p.Type {
 			case "summary_text", "text", "output_text", "":
 				text += p.Text
 			default:
 				cr.StatefulInput = true
 			}
-			if hasEncryptedReasoning(p.EncryptedContent) || hasResponsesValue(p.Content) {
+			if hasEncryptedReasoning(p.EncryptedContent) {
+				if encryptedParam == "" {
+					encryptedParam = fmt.Sprintf("%s.summary[%d].encrypted_content", field, i)
+				}
+				if p.EncryptedContent[0] != '"' {
+					cr.StatefulInput = true
+				}
+			}
+			if hasResponsesValue(p.Content) || hasResponsesValue(p.Summary) {
 				cr.StatefulInput = true
 			}
 		}
 	}
+	if cr.EncryptedReasoningParam == "" {
+		cr.EncryptedReasoningParam = encryptedParam
+	}
 	if strings.TrimSpace(text) == "" {
-		cr.StatefulInput = true
+		if encryptedParam == "" {
+			cr.StatefulInput = true
+		}
+		return ""
 	}
 	return text
 }

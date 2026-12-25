@@ -258,6 +258,28 @@ func TestFailoverE2EReplaySafety(t *testing.T) {
 			f.released()
 		})
 	}
+	for _, mode := range []string{"off", "shadow", "enforce"} {
+		for _, protocol := range []string{"responses", "openai"} {
+			t.Run("encrypted-"+mode+"/"+protocol, func(t *testing.T) {
+				f := newFailoverFixture(t)
+				gwconfig.Config.ChatFailoverMode = mode
+				f.backend("direct", "A", quoteA, cutUpstream, protocol)
+				f.backend("direct", "B", quoteA, formatSuccess(protocol), protocol)
+				status := http.StatusServiceUnavailable
+				if mode == "enforce" {
+					status = http.StatusBadGateway
+				}
+				body := f.post("responses", fmt.Sprintf(encryptedHistory, true), status)
+				if mode == "enforce" {
+					assertPublicError(t, body, "responses", "upstream_result_unknown")
+				}
+				f.waitHandlers(1)
+				f.sequence("A")
+				f.expectBills()
+				f.released()
+			})
+		}
+	}
 	t.Run("lossless-replay", func(t *testing.T) {
 		f := newFailoverFixture(t)
 		f.backend("personal", "A", quoteA, cutUpstream)

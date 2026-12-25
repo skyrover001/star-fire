@@ -178,6 +178,41 @@ func TestTranslatedChatStreamUsage(t *testing.T) {
 	}
 }
 
+func TestTranslatedResponsesStreamUsage(t *testing.T) {
+	for _, tc := range []struct {
+		from, usage string
+		billable    int
+	}{
+		{"openai", `{"prompt_tokens":8,"completion_tokens":1,"total_tokens":9,"prompt_tokens_details":{"cached_tokens":null}}`, 0},
+		{"anthropic", `{"input_tokens":6,"cache_creation_input_tokens":2,"output_tokens":1}`, 2},
+	} {
+		t.Run(tc.from, func(t *testing.T) {
+			up, err := format.GetConverter(tc.from)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := chatPlan{canonical: &public.CanonicalRequest{Model: "M", Stream: true}, userFormat: public.FormatResponses, userConv: &format.ResponsesConverter{}}
+			x := chatExchange{plan: &p, upstream: up, target: models.ChatCandidate{Format: tc.from}}
+			c, w := newDirectGin()
+			x.initStream(c)
+			var res chatResult
+			if tc.from == "openai" {
+				x.chunk(c, []byte(`{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`), false, false)
+				x.chunk(c, []byte(`{"choices":[],"usage":`+tc.usage+`}`), false, false)
+				res = x.chunk(c, nil, true, true)
+			} else {
+				x.chunk(c, []byte(`{"type":"message_start","message":{"usage":`+tc.usage+`}}`), false, false)
+				x.chunk(c, []byte(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`), false, false)
+				res = x.chunk(c, []byte(`{"type":"message_stop"}`), false, false)
+			}
+			body := w.Body.String()
+			if !res.completed || !res.usage.CacheReadMissing || res.usage.billableCache != tc.billable || !strings.Contains(body, `"total_tokens":9`) || strings.Contains(body, `"input_tokens_details"`) {
+				t.Errorf("unexpected cache details or billing: %+v, %s", res.usage, body)
+			}
+		})
+	}
+}
+
 func TestTranslatedInvalidUsage(t *testing.T) {
 	const chat = `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":1,"total_tokens":9,"prompt_tokens_details":{"cached_tokens":10}}}`
 	const responses = `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":8,"output_tokens":1,"total_tokens":7}}`

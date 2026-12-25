@@ -32,10 +32,11 @@ type CanonicalRequest struct {
 	UnmappedInput bool `json:"-"`
 	StatefulInput bool `json:"-"`
 	// Only fixed field names and array indexes, never request values.
-	ConversionParam  string          `json:"-"`
-	ConversionReason string          `json:"-"`
-	OrderedRoleParam string          `json:"-"`
-	OutputSchema     json.RawMessage `json:"-"`
+	EncryptedReasoningParam string          `json:"-"`
+	ConversionParam         string          `json:"-"`
+	ConversionReason        string          `json:"-"`
+	OrderedRoleParam        string          `json:"-"`
+	OutputSchema            json.RawMessage `json:"-"`
 }
 
 // CanonicalMessage 是统一后的消息。

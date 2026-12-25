@@ -42,18 +42,33 @@ func (p *chatPlan) serveLegacy(c *gin.Context, s *models.Server) {
 	excluded := make(map[string]bool)
 	attempts := 0
 	for scans := 0; scans < maxChatScans && attempts < public.MAX_CHAT_RETRY && ctx.Err() == nil && time.Now().Before(launchEnd); scans++ {
-		n, b := s.PickLegacyChat(p.selection, excluded, affinity)
-		if n == nil && b == nil {
-			break
-		}
-		hit := n != nil && n == affinity
-		affinity = nil
-		if b != nil {
-			excluded["direct:"+b.ID] = true
+		var target *models.ChatCandidate
+		var err error
+		if p.encryptedHistory() {
+			candidate, incompatible := s.PickLegacyTierChat(&p.selection, excluded, affinity, p.encryptedHistoryFormats())
+			if incompatible {
+				p.writeTierError(c)
+				return
+			}
+			if candidate == nil {
+				break
+			}
+			excluded[candidate.BackendID] = true
+			target, err = p.reserveLegacyCandidate(ctx, s, *candidate)
 		} else {
-			excluded[n.ID] = true
+			n, b := s.PickLegacyChat(p.selection, excluded, affinity)
+			if n == nil && b == nil {
+				break
+			}
+			if b != nil {
+				excluded["direct:"+b.ID] = true
+			} else {
+				excluded[n.ID] = true
+			}
+			target, err = p.reserveLegacy(ctx, s, n, b)
 		}
-		target, err := p.reserveLegacy(ctx, s, n, b)
+		hit := target != nil && affinity != nil && target.Node == affinity
+		affinity = nil
 		if err == errChatConversion {
 			p.writeConversionError(c)
 			return
@@ -66,7 +81,7 @@ func (p *chatPlan) serveLegacy(c *gin.Context, s *models.Server) {
 			continue
 		}
 		deadline := end
-		if b != nil {
+		if target.Direct != nil {
 			deadline = time.Now().Add(chatMaxDuration())
 		}
 		x := chatExchange{plan: p, target: *target, fp: uuid.NewString(), legacy: true}
@@ -105,6 +120,25 @@ func (p *chatPlan) serveLegacy(c *gin.Context, s *models.Server) {
 }
 
 // Only a successful reservation transfers slot ownership to chatExchange.run.
+func (p *chatPlan) reserveLegacyCandidate(ctx context.Context, s *models.Server, candidate models.ChatCandidate) (*models.ChatCandidate, error) {
+	target, ok := p.selectFormat(candidate)
+	if !ok {
+		return nil, errChatConversion
+	}
+	if !s.ReserveChat(p.selection, target) {
+		return nil, nil
+	}
+	if allowed, err := p.selection.CheckReservedPrice(ctx, s, target.Quote, true); !allowed {
+		if target.Direct != nil {
+			target.Direct.DecrActive()
+		} else {
+			target.Node.ReleaseConnection()
+		}
+		return nil, err
+	}
+	return &target, nil
+}
+
 func (p *chatPlan) reserveLegacy(ctx context.Context, s *models.Server, n *models.Client, b *models.DirectBackend) (*models.ChatCandidate, error) {
 	if b != nil {
 		candidate, ok := b.ChatCandidate(p.selection.Model)

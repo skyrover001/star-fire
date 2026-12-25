@@ -34,6 +34,7 @@ type ChatSelection struct {
 	UnifiedAffinity, AffinityDirect    bool
 	Ambiguous                          bool
 	metrics                            *chatMetrics
+	tierPrice                          *float64 // fixed across pre-dispatch rescans after a compatible pick
 	Cap                                ChatPrice
 	MaxLatency                         int
 	MinStability                       float64
@@ -132,6 +133,12 @@ func (s *Server) PickLegacyChat(p ChatSelection, exclude map[string]bool, affini
 // ChatCandidates snapshots only eligible identities. Repeated calls can tighten
 // the initial set; a newly connected supplier cannot join a request in flight.
 func (s *Server) ChatCandidates(p ChatSelection) []ChatCandidate {
+	out := s.chatCandidates(p, nil)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out
+}
+
+func (s *Server) chatCandidates(p ChatSelection, legacyAffinity *Client) []ChatCandidate {
 	var out []ChatCandidate
 	if p.Direct && configs.Config.DirectBackendsEnabled {
 		s.directBackendsMu.RLock()
@@ -165,10 +172,9 @@ func (s *Server) ChatCandidates(p ChatSelection) []ChatCandidate {
 	if p.Routing == "balanced" {
 		minScore = configs.Config.LBBalancedMinScore
 	}
-	for _, n := range p.metrics.available(s, nodes, minScore) {
+	for _, n := range p.metrics.availableWithAffinity(s, nodes, minScore, legacyAffinity) {
 		out = p.appendChatRoutes(out, n, inventory[n], p.metrics.limit(n))
 	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Key < out[j].Key })
 	return out
 }
 
@@ -239,18 +245,116 @@ func (p ChatSelection) PickLegacyChatRoute(n *Client, m *public.Model) *ChatCand
 // PickChat preserves the existing pool order and same-price quality contest.
 // Preview uses deterministic scoring without advancing RR, RNG or affinity.
 func (s *Server) PickChat(p ChatSelection, candidates []ChatCandidate, preview bool) *ChatCandidate {
-	return s.pickChat(p, candidates, preview, "", true)
+	return s.pickChat(p, candidates, chatPick{preview: preview})
 }
 
 // PickChatRetry applies the normal cost layer before preferring the route we waited for.
 func (s *Server) PickChatRetry(p ChatSelection, candidates []ChatCandidate, again string, migrate bool) *ChatCandidate {
-	return s.pickChat(p, candidates, false, again, migrate)
+	return s.pickChat(p, candidates, chatPick{again: again, migrate: migrate})
 }
 
-func (s *Server) pickChat(p ChatSelection, candidates []ChatCandidate, preview bool, again string, migrate bool) *ChatCandidate {
+type chatPick struct {
+	preview, migrate bool
+	again            string
+	anchorFor        public.ChatFormats
+	draw             *chatNodeDraw
+}
+
+func (c ChatCandidate) supports(format string) bool {
+	return c.Formats.WithDefault(c.Format).Supports(format)
+}
+
+func (c ChatCandidate) price() float64 {
+	return costPrice(c.Quote.IPPM, c.Quote.OPPM)
+}
+
+func preferredTierFormat(candidates []ChatCandidate, price float64, preferred public.ChatFormats) string {
+	for _, format := range preferred.List() {
+		for _, c := range candidates {
+			if math.Abs(c.price()-price) <= chatPriceTolerance && c.supports(format) {
+				return format
+			}
+		}
+	}
+	return ""
+}
+
+// PickTierChat applies protocol preferences within the ordinary router's price.
+// Only an initial mismatch is a bad request; losing a slot or quote after a
+// compatible pick is an availability failure, not a new price decision.
+func (s *Server) PickTierChat(p *ChatSelection, candidates []ChatCandidate, preferred public.ChatFormats, preview bool) (winner *ChatCandidate, incompatible bool) {
+	if len(candidates) == 0 {
+		return nil, false
+	}
+	anchor := p.tierPrice
+	pick := chatPick{preview: preview}
+	if anchor == nil {
+		low, high := math.Inf(1), 0.0
+		for _, c := range candidates {
+			price := c.price()
+			low, high = min(low, price), max(high, price)
+		}
+		price := low
+		if p.Routing != "cost" && high-low > chatPriceTolerance {
+			// A mixed-price pool may be decided by affinity, priority or node LB.
+			// Keep a compatible winner rather than drawing again from a smaller pool.
+			pick.anchorFor, pick.draw = preferred, new(chatNodeDraw)
+			winner = s.pickChat(*p, candidates, pick)
+			if winner == nil {
+				return nil, false
+			}
+			price = winner.price()
+			pick.anchorFor = public.ChatFormats{}
+		}
+		anchor = &price
+	}
+	format := preferredTierFormat(candidates, *anchor, preferred)
+	if format == "" {
+		return nil, p.tierPrice == nil
+	}
+	if winner == nil || !winner.supports(format) {
+		var compatible []ChatCandidate
+		for _, c := range candidates {
+			if math.Abs(c.price()-*anchor) <= chatPriceTolerance && c.supports(format) {
+				compatible = append(compatible, c)
+			}
+		}
+		winner = s.pickChat(*p, compatible, pick)
+	}
+	if !preview && winner != nil {
+		p.tierPrice = anchor
+	}
+	return winner, false
+}
+
+// Legacy uses registry order for ties, excludes whole nodes and has no Direct affinity.
+func (s *Server) PickLegacyTierChat(p *ChatSelection, exclude map[string]bool, affinity *Client, preferred public.ChatFormats) (*ChatCandidate, bool) {
+	p.Direct = configs.Config.DirectBackendsEnabled
+	p.AffinityID = ""
+	if affinity != nil {
+		p.AffinityID = affinity.ID
+	}
+	list := s.chatCandidates(*p, affinity)
+	eligible := list[:0]
+	for _, c := range list {
+		if !exclude[c.BackendID] {
+			eligible = append(eligible, c)
+		}
+	}
+	return s.PickTierChat(p, eligible, preferred, false)
+}
+
+func (s *Server) pickChat(p ChatSelection, candidates []ChatCandidate, pick chatPick) *ChatCandidate {
+	preview := pick.preview
 	minPrice := math.Inf(1)
-	for _, c := range candidates {
-		minPrice = math.Min(minPrice, costPrice(c.Quote.IPPM, c.Quote.OPPM))
+	if p.Routing == "cost" {
+		if p.tierPrice != nil {
+			minPrice = *p.tierPrice
+		} else {
+			for _, c := range candidates {
+				minPrice = math.Min(minPrice, c.price())
+			}
+		}
 	}
 	var direct, sticky, fallback, rendezvous *ChatCandidate
 	var bestHash uint64
@@ -265,14 +369,14 @@ func (s *Server) pickChat(p ChatSelection, candidates []ChatCandidate, preview b
 	load := math.Inf(1)
 	for i := range candidates {
 		c := &candidates[i]
-		if p.Routing == "cost" && costPrice(c.Quote.IPPM, c.Quote.OPPM)-minPrice > 1e-9 {
+		if p.Routing == "cost" && c.price()-minPrice > chatPriceTolerance {
 			continue
 		}
-		if again != "" {
-			if c.Key == again {
+		if pick.again != "" {
+			if c.Key == pick.again {
 				return c
 			}
-			if !migrate {
+			if !pick.migrate {
 				continue
 			}
 		}
@@ -335,7 +439,24 @@ func (s *Server) pickChat(p ChatSelection, candidates []ChatCandidate, preview b
 		return direct
 	}
 	choose := func(n *Client) *ChatCandidate {
-		return pickChatEngine(p.Model, byNode[n], preview)
+		routes := byNode[n]
+		if pick.anchorFor[0] != "" && len(routes) > 0 {
+			// Engines share the node's price. Don't advance its Chat cursor
+			// when another node at this price can handle native Responses.
+			first := routes[0]
+			format := preferredTierFormat(candidates, first.price(), pick.anchorFor)
+			eligible := routes[:0]
+			for _, c := range routes {
+				if c.supports(format) {
+					eligible = append(eligible, c)
+				}
+			}
+			if len(eligible) == 0 {
+				return first
+			}
+			routes = eligible
+		}
+		return pickChatEngine(p.Model, routes, preview)
 	}
 	if affinity != nil {
 		if p.AffinityRoute != "" && p.AffinityGeneration != "" {
@@ -383,12 +504,12 @@ func (s *Server) pickChat(p ChatSelection, candidates []ChatCandidate, preview b
 		return choose(nodes[0])
 	}
 	if preview {
-		return choose(s.previewChatNode(p, nodes, score))
+		return choose(s.previewChatNode(p, nodes, score, pick.draw))
 	}
 	if p.Routing == "cost" {
 		return choose(s.pickSmartWithMetrics(p.Model, nodes, p.metrics))
 	}
-	return choose(s.pick(p.Model, nodes, p.metrics))
+	return choose(s.pickWithDraw(p.Model, nodes, p.metrics, pick.draw))
 }
 
 // Only the winning node spends a turn. ChatCandidates supplies stable key order,
@@ -418,15 +539,11 @@ func pickChatEngine(model string, routes []*ChatCandidate, preview bool) *ChatCa
 	return routes[turn%uint64(len(routes))]
 }
 
-func (s *Server) previewChatNode(p ChatSelection, nodes []*Client, score func(*Client) float64) *Client {
+func (s *Server) previewChatNode(p ChatSelection, nodes []*Client, score func(*Client) float64, draw *chatNodeDraw) *Client {
 	if p.Routing != "cost" {
 		switch s.LoadBalanceAlgorithm {
 		case "round-robin":
-			sort.Slice(nodes, func(i, j int) bool { return nodes[i].ID < nodes[j].ID })
-			s.clientRBMu.RLock()
-			index := s.clientRoundRobinIndex[p.Model]
-			s.clientRBMu.RUnlock()
-			return nodes[index%len(nodes)]
+			return s.pickRoundRobin(p.Model, nodes, true, draw)
 		case "min-conn":
 			return s.pick(p.Model, nodes, p.metrics)
 		case "random":

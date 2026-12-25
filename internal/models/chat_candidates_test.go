@@ -250,6 +250,114 @@ func TestChatEngineTurnsAndPreview(t *testing.T) {
 	}
 }
 
+func TestChatNativePriceAndAffinity(t *testing.T) {
+	s := &Server{}
+	cs := []ChatCandidate{
+		{Key: "direct:A", BackendID: "direct:A", Direct: &DirectBackend{}, Quote: ChatPrice{1, 4, .25}, Format: "responses"},
+		{Key: "direct:B", BackendID: "direct:B", Direct: &DirectBackend{Priority: 2}, Quote: ChatPrice{2, 6, .5}, Format: "openai"},
+		{Key: "direct:C", BackendID: "direct:C", Direct: &DirectBackend{Priority: 3}, Quote: ChatPrice{2.3, 5.3, .25}, Formats: public.ChatFormats{"openai", "responses"}},
+	}
+	// B and C have the same weighted input/output price, not identical quotes.
+	for _, routing := range []string{"cost", "stability", "balanced"} {
+		p := ChatSelection{Routing: routing, UnifiedAffinity: true, SessionKey: "session", AffinityID: "direct:B", AffinityDirect: true, AffinityFallback: cs[0].AffinityTarget().target()}
+		want := "direct:C"
+		if routing == "cost" {
+			want = "direct:A"
+		}
+		for _, preview := range []bool{true, false} {
+			got, mismatch := s.PickTierChat(&p, cs, public.ChatFormats{public.FormatResponses, public.FormatOpenAI}, preview)
+			if mismatch || got == nil || got.Key != want {
+				t.Fatalf("%s preview=%t: want %s, got %+v, mismatch=%t", routing, preview, want, got, mismatch)
+			}
+		}
+		remaining := slices.DeleteFunc(slices.Clone(cs), func(c ChatCandidate) bool { return c.Key == want })
+		if got, mismatch := s.PickTierChat(&p, remaining, public.ChatFormats{public.FormatResponses}, false); got != nil || mismatch {
+			t.Fatalf("%s lost slot: changed price or reported conversion failure: %+v, %t", routing, got, mismatch)
+		}
+		preferred := public.ChatFormats{public.FormatResponses, public.FormatOpenAI}
+		got, mismatch := s.PickTierChat(&p, remaining, preferred, false)
+		if mismatch || routing == "cost" && got != nil || routing != "cost" && (got == nil || got.Key != "direct:B") {
+			t.Fatalf("%s: only a same-price Chat fallback is eligible: %+v, %t", routing, got, mismatch)
+		}
+		if routing != "cost" {
+			// Even on the first pick, a cheaper native backend cannot override B's affinity tier.
+			fresh := ChatSelection{Routing: routing, UnifiedAffinity: true, AffinityID: "direct:B", AffinityDirect: true}
+			if got, mismatch := s.PickTierChat(&fresh, remaining, preferred, false); mismatch || got == nil || got.Key != "direct:B" {
+				t.Fatalf("%s: changed the selected tier for a cheaper native route: %+v, %t", routing, got, mismatch)
+			}
+		}
+	}
+}
+
+func TestChatNativeLegacyBalancedAffinity(t *testing.T) {
+	old := configs.Config
+	t.Cleanup(func() { configs.Config = old })
+	configs.Config.LBScoreOffline, configs.Config.LBBalancedMinScore = true, .9
+	s := newM2Server(t)
+	a, b := m2Client("a", 1, 1), m2Client("b", 2, 2)
+	a.ControlConn, b.ControlConn = &websocket.Conn{}, &websocket.Conn{}
+	a.SetCachedScores(0, 0)
+	b.SetCachedScores(1, 1)
+	b.BandwidthMbps = 100
+	b.Models[0].UpstreamFormat = public.FormatResponses
+	s.clients.Store(map[string]map[string]*Client{"m1": {a.ID: a, b.ID: b}})
+	p := ChatSelection{Model: "m1", Routing: "balanced", Cap: ChatPrice{2, 2, 0}}
+	// Legacy resolves a prior binding before applying the community score floor.
+	bound := s.ResolveChatAffinity(AffinityEntry{ClientID: a.ID}, p)
+	if got, _ := s.PickLegacyChat(p, nil, bound); bound != a || got != a {
+		t.Fatal("expected the original route to keep A")
+	}
+	strict := public.ChatFormats{public.FormatResponses}
+	if got, mismatch := s.PickLegacyTierChat(&p, nil, bound, strict); got != nil || !mismatch {
+		t.Fatalf("lost A's price and upgraded to B: %+v, mismatch=%t", got, mismatch)
+	}
+	if got, mismatch := s.PickLegacyTierChat(&p, map[string]bool{b.ID: true}, nil, strict); got != nil || mismatch {
+		t.Fatalf("unbound low-score A should be ineligible: %+v, mismatch=%t", got, mismatch)
+	}
+	if got, mismatch := s.PickLegacyTierChat(&p, nil, nil, strict); got == nil || got.Node != b || mismatch {
+		t.Fatalf("without the binding only B qualifies: %+v, mismatch=%t", got, mismatch)
+	}
+}
+
+func TestChatNativeTurnsAndPreview(t *testing.T) {
+	old := configs.Config.LBHRWSubsetSize
+	configs.Config.LBHRWSubsetSize = 0
+	t.Cleanup(func() { configs.Config.LBHRWSubsetSize = old })
+	s := &Server{LoadBalanceAlgorithm: "round-robin", clientRoundRobinIndex: map[string]int{}}
+	a, b, c := &Client{ID: "a"}, &Client{ID: "b"}, &Client{ID: "c"}
+	cs := []ChatCandidate{
+		{Key: "a/1", Node: a, Format: "openai"},
+		{Key: "a/2", Node: a, Format: "anthropic"},
+		{Key: "a/3", Node: a, Format: "openai"},
+		{Key: "a/4", Node: a, Format: "openai"},
+		{Key: "b/1", Node: b, Format: "openai"},
+		{Key: "b/2", Node: b, Format: "responses"},
+		{Key: "b/3", Node: b, Format: "responses"},
+		{Key: "c", Node: c, Format: "responses"},
+		{Key: "d", Node: &Client{ID: "d"}, Format: "responses", Quote: ChatPrice{IPPM: 1}},
+		{Key: "e", Node: &Client{ID: "e"}, Format: "responses", Quote: ChatPrice{IPPM: 2}},
+	}
+	check := func(routing string, pool []ChatCandidate, want string) {
+		t.Helper()
+		p := ChatSelection{Model: "m", Routing: routing}
+		for _, preview := range []bool{true, true, false} {
+			if got, mismatch := s.PickTierChat(&p, pool, public.ChatFormats{public.FormatResponses, public.FormatOpenAI}, preview); mismatch || got == nil || got.Key != want {
+				t.Fatalf("preview=%t want %s, got %+v, mismatch=%t", preview, want, got, mismatch)
+			}
+		}
+	}
+	// Each new request consumes one node turn, including the wrap back to A.
+	// A's turn is redirected to B, where only native engines may rotate.
+	for _, want := range []string{"b/2", "b/3", "c", "d", "e", "b/2"} {
+		check("balanced", cs, want)
+	}
+	// Neither redirect spent A's Chat turn. Only higher-priced native routes remain.
+	remaining := slices.DeleteFunc(slices.Clone(cs), func(route ChatCandidate) bool { return route.Node == b || route.Node == c })
+	for _, want := range []string{"a/1", "a/3", "a/4", "a/1"} {
+		check("cost", remaining, want)
+	}
+}
+
 func TestChatAffinityRequiresEligibleGeneration(t *testing.T) {
 	s := &Server{}
 	n := &Client{ID: "node"}

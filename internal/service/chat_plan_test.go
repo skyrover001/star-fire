@@ -815,7 +815,7 @@ func TestChatPlanResponsesConversionError(t *testing.T) {
 	for _, tc := range []struct{ fields, param string }{
 		{`"previous_response_id":"private","input":"next"`, "previous_response_id"},
 		{`"input":[{"type":"item_reference","id":"private"}]`, "input[0].id"},
-		{`"input":[{"role":"user","content":"first"},{"type":"reasoning","encrypted_content":"private"}]`, "input[1].encrypted_content"},
+		{`"input":[{"role":"system","content":"rules"},{"type":"reasoning","encrypted_content":"private"}]`, "input[1].encrypted_content"},
 		{`"input":"next","tools":[{"type":"private","name":"private"}]`, "tools[0].type"},
 		{`"input":"next","tools":[{"type":"web_search"}],"tool_choice":"required"`, "tool_choice"},
 		{`"input":"next","tools":[{"type":"web_search"}],"tool_choice":{"type":"web_search"}`, "tool_choice"},
@@ -857,25 +857,155 @@ func TestChatPlanResponsesReasoningBoundaries(t *testing.T) {
 func TestChatPlanResponsesReasoningState(t *testing.T) {
 	const summary = `"summary":[{"type":"summary_text","text":"plan"}]`
 	for _, tc := range []struct {
-		item     string
-		portable bool
+		item           string
+		chat           bool
+		encryptedParam string
 	}{
-		{`{"type":"reasoning","id":"rs","summary":[]}`, false},
-		{`{"type":"reasoning","id":"rs"}`, false},
-		{`{"type":"reasoning","encrypted_content":"opaque",` + summary + `}`, false},
-		{`{"type":"reasoning","content":[{"type":"vendor_state"}],` + summary + `}`, false},
-		{`{"role":"assistant","content":[{"type":"reasoning","encrypted_content":"opaque",` + summary + `}]}`, false},
-		{`{"type":"reasoning","id":"rs","encrypted_content":null,` + summary + `}`, true},
-		{`{"type":"reasoning","encrypted_content":"",` + summary + `}`, true},
-		{`{"type":"reasoning","id":"rs","encrypted_content":"","summary":[]}`, false},
+		{`{"type":"reasoning","id":"rs","summary":[]}`, false, ""},
+		{`{"type":"reasoning","id":"rs"}`, false, ""},
+		{`{"type":"reasoning","encrypted_content":"opaque",` + summary + `}`, true, "input[1].encrypted_content"},
+		{`{"type":"reasoning","encrypted_content":"opaque","summary":[]}`, true, "input[1].encrypted_content"},
+		{`{"type":"reasoning","encrypted_content":"opaque","summary":[{"type":"summary_text","text":"  "}]}`, true, "input[1].encrypted_content"},
+		{`{"type":"reasoning","content":[{"type":"vendor_state"}],` + summary + `}`, false, ""},
+		{`{"role":"assistant","content":[{"type":"reasoning","encrypted_content":"opaque",` + summary + `}]}`, true, "input[1].content[0].encrypted_content"},
+		{`{"role":"assistant","content":[{"type":"reasoning","encrypted_content":"opaque","summary":[]}]}`, true, "input[1].content[0].encrypted_content"},
+		{`{"type":"reasoning","summary":[{"type":"summary_text","text":"plan","encrypted_content":"opaque"}]}`, true, "input[1].summary[0].encrypted_content"},
+		{`{"type":"reasoning","id":"rs","encrypted_content":null,` + summary + `}`, true, ""},
+		{`{"type":"reasoning","encrypted_content":"",` + summary + `}`, true, ""},
+		{`{"type":"reasoning","id":"rs","encrypted_content":"","summary":[]}`, false, ""},
 	} {
 		body := `{"model":"M","input":[{"role":"user","content":"hi"},` + tc.item + `,{"role":"assistant","content":"reply"}]}`
 		p := preparedTextPlan(t, "responses", body)
-		if p.replay != tc.portable || p.supportsFormat("openai") != tc.portable || p.supportsFormat("anthropic") != tc.portable || !p.supportsFormat("responses") {
-			t.Errorf("reasoning %s: replay=%t translate=%t", tc.item, p.replay, p.translate)
+		portable := tc.chat && tc.encryptedParam == ""
+		if p.canonical.EncryptedReasoningParam != tc.encryptedParam || p.replay != portable || p.supportsFormat("openai") != tc.chat || p.supportsFormat("anthropic") != portable || !p.supportsFormat("responses") {
+			t.Errorf("reasoning %s: encrypted=%q replay=%t translate=%t", tc.item, p.canonical.EncryptedReasoningParam, p.replay, p.translate)
 		}
 		if !strings.Contains(string(p.raw), tc.item) {
 			t.Errorf("lost native item %s: %s", tc.item, p.raw)
+		}
+	}
+}
+
+func TestChatPlanEncryptedHistoryBody(t *testing.T) {
+	const body = `{"model":"M","stream":true,"store":false,"include":["reasoning.encrypted_content"],
+		"tools":[{"type":"web_search"},{"type":"function","name":"lookup","parameters":{"type":"object"}}],"input":[
+		{"role":"developer","content":"rules"},{"role":"user","content":"start"},
+		{"type":"reasoning","encrypted_content":"opaque-1","summary":[{"type":"summary_text","text":"plan"}]},
+		{"type":"function_call","name":"lookup","call_id":"a","arguments":"{}"},
+		{"type":"function_call","name":"lookup","call_id":"b","arguments":"{}"},
+		{"type":"function_call_output","call_id":"b","output":[{"type":"input_image","image_url":"data:image/png;base64,QUJD"}]},
+		{"type":"function_call_output","call_id":"a","output":"found"},
+		{"type":"reasoning","encrypted_content":"opaque-2","summary":[]},
+		{"role":"assistant","content":"answer"},{"role":"user","content":"continue"}]}`
+	p := preparedTextPlan(t, "responses", body)
+	chat, ok := p.selectFormat(models.ChatCandidate{Node: &models.Client{}, Model: &public.Model{Engine: "openai"}, Formats: public.ChatFormats{"anthropic", "openai"}})
+	if !ok || chat.Format != "openai" || p.replay {
+		t.Fatalf("expected non-replayable Chat fallback: %s: %s", p.conversionParam, p.conversionReason)
+	}
+	up, _ := format.GetConverter(chat.Format)
+	raw, err := p.requestBody(chat, up)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sent map[string]json.RawMessage
+	if json.Unmarshal(raw, &sent) != nil || strings.Contains(string(raw), "encrypted_content") || strings.Contains(string(raw), "opaque-") || strings.Contains(string(raw), "QUJD") || strings.Contains(string(raw), "web_search") {
+		t.Fatal("invalid Chat envelope or private/unsupported data forwarded")
+	}
+	nodeBody := sent["raw_body"]
+	delete(sent, "raw_body")
+	if want, err := json.Marshal(sent); err != nil || string(nodeBody) != string(want) {
+		t.Fatal("Personal raw_body must contain exactly the converted Chat request")
+	}
+	var tools []struct{ Function struct{ Name string } }
+	if json.Unmarshal(sent["tools"], &tools) != nil || len(tools) != 1 || tools[0].Function.Name != "lookup" {
+		t.Fatalf("lost callable tool: %s", sent["tools"])
+	}
+	var messages []struct {
+		Role     string
+		Content  json.RawMessage
+		Thinking string                `json:"reasoning_content"`
+		Calls    []struct{ ID string } `json:"tool_calls"`
+		ID       string                `json:"tool_call_id"`
+	}
+	if json.Unmarshal(sent["messages"], &messages) != nil || len(messages) != 7 {
+		t.Fatalf("unexpected Chat turns: %s", sent["messages"])
+	}
+	for i, want := range []struct{ role, text, thinking string }{
+		{"system", "rules", ""}, {"user", "start", ""}, {"assistant", "", "plan"},
+		{"tool", "[image omitted: Chat tool results are text-only]", ""}, {"tool", "found", ""},
+		{"assistant", "answer", ""}, {"user", "continue", ""},
+	} {
+		m := messages[i]
+		if m.Role != want.role || !strings.Contains(string(m.Content), `"`+want.text+`"`) || m.Thinking != want.thinking {
+			t.Fatalf("changed visible history at turn %d: %s", i, sent["messages"])
+		}
+	}
+	if calls := messages[2].Calls; len(calls) != 2 || calls[0].ID != "a" || calls[1].ID != "b" || messages[3].ID != "b" || messages[4].ID != "a" {
+		t.Fatal("lost parallel call/result associations")
+	}
+	if !strings.Contains(string(p.raw), "opaque-1") || !strings.Contains(string(p.raw), "opaque-2") || !strings.Contains(string(p.raw), "web_search") {
+		t.Fatal("conversion mutated native Responses history")
+	}
+}
+
+func TestChatPlanEncryptedHistoryToolIDs(t *testing.T) {
+	const body = `{"model":"M","input":[{"role":"user","content":"start"},
+		{"type":"function_call","name":"lookup","call_id":"a","arguments":"{}"},
+		{"type":"function_call_output","call_id":"a","output":"first"},
+		{"type":"function_call","name":"lookup","call_id":"a","arguments":"{}"},
+		{"type":"function_call_output","id":"fco_2","output":"second"},
+		{"type":"function_call","name":"lookup","arguments":"{}"},
+		{"type":"function_call_output","output":"third"},
+		{"role":"assistant","tool_calls":[{"id":"b","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+		{"role":"tool","content":"fourth"},
+		{"type":"reasoning","encrypted_content":"opaque","summary":[]},{"role":"user","content":"next"}]}`
+	raw := translatedRequest(t, "responses", "openai", body)["messages"]
+	var turns []struct {
+		Calls []struct{ ID string } `json:"tool_calls"`
+		ID    string                `json:"tool_call_id"`
+	}
+	if json.Unmarshal(raw, &turns) != nil || len(turns) != 10 {
+		t.Fatalf("lost turns: %s", raw)
+	}
+	for i, want := range []string{"a", "a", "", "b"} {
+		calls, id := turns[2*i+1].Calls, turns[2*i+2].ID
+		if len(calls) != 1 || id == "" || calls[0].ID != id || want != "" && id != want {
+			t.Fatalf("mismatched tool result in turn %d: %s", i, raw)
+		}
+	}
+}
+
+func TestChatPlanEncryptedHistoryRestrictions(t *testing.T) {
+	const encrypted = `{"type":"reasoning","encrypted_content":"opaque","summary":[]}`
+	const call = `{"type":"function_call","name":"lookup","call_id":"a","arguments":"{}"}`
+	const result = `{"type":"function_call_output","call_id":"a","output":"ok"}`
+	const user = `{"role":"user","content":"next"}`
+	for _, tc := range []struct{ items, extra string }{
+		{encrypted, ""},
+		{encrypted + `,` + user, `,"previous_response_id":"prev"`},
+		{encrypted + `,` + user, `,"conversation":"conv"`},
+		{encrypted + `,` + user, `,"store":true`},
+		{encrypted + `,` + user, `,"mcp_servers":[{"name":"tools"}]`},
+		{encrypted + `,` + user, `,"tools":[{"type":"web_search"}],"tool_choice":"required"`},
+		{`{"type":"item_reference","id":"ref"},` + encrypted + `,` + user, ""},
+		{encrypted + `,{"type":"reasoning","id":"rs"},` + user, ""},
+		{encrypted + `,{"type":"reasoning","encrypted_content":"other","content":[{"type":"vendor_state"}]},` + user, ""},
+		{encrypted + `,{"type":"mcp_call","id":"m"},` + user, ""},
+		{encrypted + `,{"type":"web_search_call","id":"s"},` + user, ""},
+		{encrypted + `,{"type":"web_search_call","id":"s"},{"role":"tool","content":"guess"},` + user, ""},
+		{encrypted + `,{"type":"function_call","name":"lookup","call_id":" "},{"type":"function_call_output","call_id":" ","output":"ok"},` + user, ""},
+		{encrypted + `,` + result + `,` + user, ""},
+		{encrypted + `,` + call + `,` + user + `,` + result, ""},
+		{encrypted + `,` + call + `,` + result + `,` + result, ""},
+		{`{"type":"custom_tool_call","call_id":"a","name":"edit","input":"first"},{"type":"custom_tool_call","call_id":"a","name":"edit","input":"second"},{"type":"custom_tool_call_output","call_id":"a","output":"ok"},` + encrypted + `,` + user, ""},
+		{encrypted + `,` + call + `,{"type":"custom_tool_call","call_id":"a","name":"edit","input":"x","output":"ok"},` + user, ""},
+		{encrypted + `,` + call + `,{"type":"function_call_output","call_id":"a"},` + user, ""},
+		{encrypted + `,` + user + `,` + call, ""},
+		{call + `,{"type":"function_call","name":"lookup","call_id":"b"},{"type":"function_call_output","output":"ambiguous"},` + result + `,` + encrypted + `,` + user, ""},
+	} {
+		p := preparedTextPlan(t, "responses", `{"model":"M","input":[`+tc.items+`]`+tc.extra+`}`)
+		if p.replay || p.supportsFormat("openai") || p.supportsFormat("anthropic") || !p.supportsFormat("responses") {
+			t.Errorf("expected native only: %s %s", tc.items, tc.extra)
 		}
 	}
 }

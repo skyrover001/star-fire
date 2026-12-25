@@ -389,6 +389,171 @@ func TestFailoverE2EFormatSafety(t *testing.T) {
 	}
 }
 
+const encryptedHistory = `{"model":"M","stream":%t,"input":[{"role":"user","content":"start"},{"type":"reasoning","encrypted_content":"fixture-private"},{"role":"assistant","content":"answer"},{"role":"user","content":"continue"}]}`
+
+func TestFailoverE2EEncryptedHistory(t *testing.T) {
+	for _, mode := range []string{"off", "shadow", "enforce"} {
+		for _, tc := range []struct{ from, to, routing string }{
+			{"direct", "direct", "cost"},
+			{"direct", "personal", "stability"},
+			{"personal", "personal", "balanced"},
+			{"personal", "direct", "cost"},
+		} {
+			t.Run(mode+"/"+tc.from+"-"+tc.to, func(t *testing.T) {
+				f := newFailoverFixture(t)
+				gwconfig.Config.ChatFailoverMode = mode
+				f.headers = http.Header{"X-Sf-Routing": {tc.routing}}
+				f.backend(tc.from, "A", quoteA, formatSuccess("openai"), "openai")
+				winner := f.backend(tc.to, "B", quoteA, formatSuccess("responses"), "openai", "responses")
+				for _, stream := range []bool{false, true} {
+					assertAnswer(t, "responses", stream, f.post("responses", fmt.Sprintf(encryptedHistory, stream), 200))
+				}
+				picks := f.waitHandlers(2)
+				f.sequence("B", "B")
+				for _, body := range f.bodies {
+					if !bytes.Contains(body, []byte(`"encrypted_content":"fixture-private"`)) {
+						t.Fatal("lost encrypted history on native dispatch")
+					}
+				}
+				key, sockets := "direct:B", 0
+				if tc.to == "personal" {
+					key, sockets = "personal:B/proxy", 2
+				}
+				if mode == "shadow" && !slices.Equal(picks, []string{key, key}) || len(f.responseSockets()) != sockets {
+					t.Fatalf("shadow picks=%v, response sockets=%v", picks, f.responseSockets())
+				}
+				f.expectLedger("", mode == "enforce", chatBill{winner, quoteA, 2})
+				f.released()
+			})
+		}
+	}
+}
+
+func TestFailoverE2EEncryptedChatFallback(t *testing.T) {
+	const toolHistory = `{"model":"M","stream":%t,"store":false,"include":["reasoning.encrypted_content"],"input":[
+		{"role":"user","content":"start"},{"type":"reasoning","summary":[{"type":"summary_text","text":"plan"}],"encrypted_content":"fixture-private"},
+		` + responsesLookup + `,{"type":"function_call_output","call_id":"call_1","output":"found"},
+		{"type":"reasoning","summary":[],"encrypted_content":"fixture-private"},{"role":"assistant","content":"answer"},{"role":"user","content":"continue"}]}`
+	for _, kind := range []string{"direct", "personal"} {
+		for _, mode := range []string{"off", "shadow", "enforce"} {
+			t.Run(kind+"/"+mode, func(t *testing.T) {
+				f := newFailoverFixture(t)
+				gwconfig.Config.ChatFailoverMode = mode
+				winner := f.backend(kind, "A", quoteA, formatSuccess("openai"), "openai")
+				for i, history := range []string{encryptedHistory, toolHistory} {
+					if i == 1 {
+						f.backend("direct", "B", quoteB, formatSuccess("responses"), "responses")
+					}
+					for _, stream := range []bool{false, true} {
+						answer := f.post("responses", fmt.Sprintf(history, stream), http.StatusOK)
+						assertAnswer(t, "responses", stream, answer)
+						if !stream && !strings.Contains(answer, `"output_text"`) || stream && !strings.Contains(answer, `"response.completed"`) {
+							t.Fatalf("expected Responses output: %s", answer)
+						}
+					}
+					f.waitHandlers((i + 1) * 2)
+				}
+				f.sequence("A", "A", "A", "A")
+				key, sockets := "direct:A", 0
+				if kind == "personal" {
+					key, sockets = "personal:A/proxy", 4
+				}
+				if picks := f.waitHandlers(4); mode == "shadow" && !slices.Equal(picks, []string{key, key, key, key}) || len(f.responseSockets()) != sockets {
+					t.Fatalf("shadow picks=%v, response sockets=%v", picks, f.responseSockets())
+				}
+				for i, raw := range f.bodies {
+					var req struct {
+						Stream   bool
+						Messages []struct {
+							Role     string
+							Content  json.RawMessage
+							Thinking string                `json:"reasoning_content"`
+							Calls    []struct{ ID string } `json:"tool_calls"`
+							ID       string                `json:"tool_call_id"`
+						}
+					}
+					if json.Unmarshal(raw, &req) != nil || req.Stream != (i%2 == 1) || bytes.Contains(raw, []byte("fixture-private")) || bytes.Contains(raw, []byte("encrypted_content")) || bytes.Contains(raw, []byte(`"raw_body"`)) {
+						t.Fatal("invalid Chat payload or leaked private/internal fields")
+					}
+					m := req.Messages
+					if len(m) != 3+2*(i/2) || m[0].Role != "user" || !bytes.Contains(m[0].Content, []byte("start")) {
+						t.Fatalf("lost initial history: %s", raw)
+					}
+					if i >= 2 && (m[1].Role != "assistant" || m[1].Thinking != "plan" || len(m[1].Calls) != 1 || m[1].Calls[0].ID != "call_1" || m[2].Role != "tool" || m[2].ID != "call_1" || string(m[2].Content) != `"found"`) {
+						t.Fatalf("lost summary or tool history: %s", raw)
+					}
+					a, u := m[len(m)-2], m[len(m)-1]
+					if a.Role != "assistant" || !bytes.Contains(a.Content, []byte("answer")) || a.Thinking != "" || u.Role != "user" || !bytes.Contains(u.Content, []byte("continue")) {
+						t.Fatalf("changed visible follow-up: %s", raw)
+					}
+				}
+				f.expectLedger("", mode == "enforce", chatBill{winner, quoteA, 4})
+				f.released()
+			})
+		}
+	}
+}
+
+func TestFailoverE2EEncryptedNativeRequired(t *testing.T) {
+	const encrypted = `{"type":"reasoning","summary":[],"encrypted_content":"fixture-private"}`
+	const user = `{"role":"user","content":"continue"}`
+	for _, mode := range []string{"off", "shadow", "enforce"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFailoverFixture(t)
+			gwconfig.Config.ChatFailoverMode = mode
+			f.backend("personal", "A", quoteA, formatSuccess("openai"), "openai")
+			cases := []struct{ items, extra, param string }{
+				{encrypted, "", "input[0].encrypted_content"},
+				{encrypted + `,` + user, `,"previous_response_id":"fixture-private"`, "previous_response_id"},
+				{encrypted + `,` + user, `,"store":true`, "store"},
+				{encrypted + `,` + responsesLookup + `,` + user, "", "input"},
+			}
+			for _, tc := range cases {
+				body := `{"model":"M","stream":true,"input":[` + tc.items + `]` + tc.extra + `}`
+				reply := f.post("responses", body, http.StatusBadRequest)
+				assertPublicError(t, reply, "responses", "invalid_request_error")
+				if !strings.Contains(reply, `"param":"`+tc.param+`"`) || !strings.Contains(reply, "selected price tier") {
+					t.Fatalf("expected safe diagnostic for %s: %s", tc.param, reply)
+				}
+			}
+			f.waitHandlers(len(cases))
+			f.sequence()
+			if len(f.responseSockets()) != 0 {
+				t.Fatal("opened a socket for an incompatible history")
+			}
+			f.expectBills()
+			f.released()
+		})
+	}
+}
+
+func TestFailoverE2EEncryptedPriceBoundary(t *testing.T) {
+	for _, mode := range []string{"off", "shadow", "enforce"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFailoverFixture(t)
+			gwconfig.Config.ChatFailoverMode = mode
+			f.backend("personal", "A", quoteA, formatSuccess("anthropic"), "anthropic")
+			f.backend("direct", "B", quoteB, formatSuccess("responses"), "responses")
+			overCap := quoteA
+			overCap.CIPPM = 1.01
+			f.backend("direct", "C", overCap, formatSuccess("responses"), "responses")
+			for _, stream := range []bool{false, true} {
+				body := f.post("responses", fmt.Sprintf(encryptedHistory, stream), 400)
+				assertPublicError(t, body, "responses", "invalid_request_error")
+				if !strings.Contains(body, `"param":"input[1].encrypted_content"`) || !strings.Contains(body, "selected price tier") {
+					t.Fatalf("missing encrypted history diagnostic: %s", body)
+				}
+			}
+			if picks := f.waitHandlers(2); mode == "shadow" && !slices.Equal(picks, []string{"none", "none"}) {
+				t.Fatalf("incompatible shadow picks: %v", picks)
+			}
+			f.sequence()
+			f.expectBills()
+			f.released()
+		})
+	}
+}
+
 func TestFailoverE2EModelFormats(t *testing.T) {
 	for _, kind := range []string{"direct", "personal"} {
 		for _, mode := range []string{"off", "shadow", "enforce"} {
