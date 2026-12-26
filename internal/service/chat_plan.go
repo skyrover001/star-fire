@@ -117,7 +117,7 @@ func (p *chatPlan) prepare() error {
 	}
 	// Neither omitting ciphertext for Chat nor an empty MCP list makes a
 	// request safe to replay after dispatch.
-	p.replay = !stateful && !p.encryptedHistory() && !emptyJSONArray(fields["mcp_servers"])
+	p.replay = !stateful && !p.encryptedHistory() && p.canonical.HostedSearchNotes == 0 && !emptyJSONArray(fields["mcp_servers"])
 	if p.conversionParam == "" {
 		p.conversionParam, p.conversionReason = p.canonical.ConversionParam, p.canonical.ConversionReason
 	}
@@ -368,7 +368,8 @@ func (p *chatPlan) portableMessages() bool {
 	}
 	// Only the current assistant turn can supply IDs for the following tool results.
 	pending := make(map[string]int)
-	for _, m := range p.canonical.Messages {
+	messages := p.canonical.Messages
+	for i, m := range messages {
 		if m.Role != "tool" {
 			clear(pending)
 		}
@@ -421,7 +422,15 @@ func (p *chatPlan) portableMessages() bool {
 					}
 					p.mediaToolResult = true
 				}
+				if p.userFormat == public.FormatResponses && (pending[m.ToolCallID] != 1 || strings.TrimSpace(m.ToolCallID) == "") {
+					p.conversionParam, p.conversionReason = "input", "tool result requires a unique pending call"
+					return false
+				}
 				delete(pending, m.ToolCallID)
+				if p.userFormat == public.FormatResponses && len(pending) > 0 && (i+1 == len(messages) || messages[i+1].Role != "tool") {
+					p.conversionParam, p.conversionReason = "input", "missing result for a parallel tool call"
+					return false
+				}
 			default:
 				p.conversionReason = "unsupported message content block"
 				return false
@@ -574,6 +583,9 @@ func (p *chatPlan) formatRestriction(target string) (string, string) {
 		if p.encryptedHistory() {
 			return p.canonical.EncryptedReasoningParam, "encrypted reasoning history can only fall back to Chat"
 		}
+		if p.canonical.HostedSearchNotes != 0 {
+			return "input", "completed web search history without results can only fall back to Chat"
+		}
 		if p.orderedSystem {
 			return p.canonical.OrderedRoleParam, "Messages cannot preserve mid-conversation instructions"
 		}
@@ -628,6 +640,9 @@ func (p *chatPlan) requestBody(c models.ChatCandidate, up format.Converter) (jso
 		body, err = up.BuildUpstreamRequest(cr)
 		if err != nil {
 			return nil, err
+		}
+		if cr.HostedSearchNotes > 0 {
+			log.Printf("[chat-conversion] source=%s target=%s hosted_search_notes=%d", p.userFormat, c.Format, cr.HostedSearchNotes)
 		}
 	}
 	restoreControls := c.Format != p.userFormat && (p.temperature != nil || p.topP != nil || p.outputFormat != nil || p.canonical.OutputSchema != nil)

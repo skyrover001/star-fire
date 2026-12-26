@@ -458,6 +458,8 @@ _NODE_MESSAGES = {
     'stream_error': ('无法读取或解析上游响应流。', 'Could not read or decode the upstream response stream.', 'red'),
     'request_error': ('节点处理请求失败。', 'Node could not process the request.', 'red'),
     'read_error': ('读取节点日志失败。', 'Could not read node output.', 'red'),
+    'config_error': ('节点未能更新代理或模型配置，请检查配置后重新注册。',
+                     'The node could not update proxy or model settings. Check the configuration and register again.', 'red'),
 }
 
 _INFERENCE_ERRORS = {
@@ -483,6 +485,9 @@ _INFERENCE_ERRORS = {
 def node_log_event(line):
     # Only project known events. Debug traces, URLs and upstream errors can contain request data.
     text = _GO_TIMESTAMP.sub('', line, count=1)
+    if text.startswith(('apply proxy backends error:', 'unmarshal proxy backends error:', 'init proxy backend ',
+                        'refresh selected models error:', '❌ Push model update error:')):
+        return 'config_error', ''
     if text == 'client register success':
         return 'sent', ''
     if text == 'gateway registration confirmed by heartbeat':
@@ -1022,8 +1027,12 @@ class StarFireAPP:
             
             # 更新原始配置备份
             self.original_config = self.config.copy()
+            return True
         except Exception as e:
             self.starfire_log(f"保存配置失败: {e}", "red")
+            if backup:
+                self._message('showerror', '保存失败', 'Save Failed', '无法写入配置文件。', 'Could not write the configuration file.')
+            return False
     
     def auto_save_config(self, field_name):
         """自动检测配置修改并保存"""
@@ -1175,6 +1184,7 @@ class StarFireAPP:
             self._proxy_status_icons[tag] = dot
             tree.tag_configure(tag, image=dot)
         tree.bind('<<TreeviewSelect>>', self.on_proxy_backend_select)
+        self._remember_proxy_editor(None)
         self.refresh_proxy_backend_tree()
         if tree.get_children():
             tree.selection_set('0')
@@ -1241,6 +1251,25 @@ class StarFireAPP:
         for fmt, var in self.proxy_format_vars.items():
             var.set(fmt in formats)
         self._show_proxy_model_formats(backend)
+        self._remember_proxy_editor(index)
+
+    def _proxy_editor_values(self):
+        return {
+            'name': self.proxy_name_entry.get().strip(),
+            'base_url': self.proxy_base_url_entry.get().strip(),
+            'api_key': self.proxy_api_key_entry.get().strip(),
+            'enabled': self.proxy_enabled_var.get(),
+            'formats': tuple(fmt for fmt, var in self.proxy_format_vars.items() if var.get()),
+            'primary': self.proxy_primary_var.get(),
+            'model_formats': self.proxy_model_formats_var.get().strip(),
+        }
+
+    def _remember_proxy_editor(self, index):
+        self._proxy_edit_index = index
+        self._proxy_edit_original = self._proxy_editor_values()
+
+    def _pending_proxy_edit(self):
+        return self.config['model_mode'] == 'proxy' and self._proxy_editor_values() != self._proxy_edit_original
 
     def _show_proxy_model_formats(self, backend):
         text = json.dumps(backend['model_formats'], ensure_ascii=False) if 'model_formats' in backend else ''
@@ -1360,57 +1389,117 @@ class StarFireAPP:
         ttk.Button(bar, text=text('添加模型 ID', 'Add model ID'), command=add_manual).pack(side=tk.LEFT, padx=5)
         fetch = ttk.Button(bar, text=text('获取模型', 'Load models'), command=discover)
         fetch.pack(side=tk.LEFT)
-        ttk.Label(footer, text=text('确定后点击「新增/更新」保存。', 'Click Add/Update after OK to save.')).pack(side=tk.LEFT)
+        ttk.Label(footer, text=text('确定后保存配置；新代理请点「新增/更新」。', 'Save after OK. Use Add/Update for a new proxy.')).pack(side=tk.LEFT)
         ttk.Button(footer, text=text('确定', 'OK'), command=apply).pack(side=tk.RIGHT)
         ttk.Button(footer, text=text('取消', 'Cancel'), command=dialog.destroy).pack(side=tk.RIGHT, padx=5)
         discover()
 
+    @staticmethod
+    def _migrate_proxy_owner(config, backends, index, updated):
+        # Registration uses the discovery engine, not per-model transport overrides.
+        previous = backends[index]
+        if (not previous['enabled'] or not updated['enabled'] or
+                any(previous[k] != updated[k] for k in ('name', 'base_url', 'api_key'))):
+            return
+        try:
+            old, new = proxy_formats(previous)[0], updated['format']
+            if old == new or any(i != index and b['enabled'] and proxy_formats(b)[0] in (old, new)
+                                 for i, b in enumerate(backends)):
+                return  # An engine shared by multiple proxies cannot identify the owner.
+        except ValueError:
+            return
+        moved = {name: new for name in config.get('registered_models', []) if model_engine(config, name) == old}
+        if moved:
+            StarFireAPP._set_model_owners(config, moved, update_prices=True)
+
+    @staticmethod
+    def _set_model_owners(config, owners, *, update_prices):
+        config['model_engines'] = {**config.get('model_engines', {}), **owners}
+        if update_prices:
+            prices = dict(config.get('model_prices', {}))
+            for name, engine in owners.items():
+                if name in prices:
+                    prices[name] = {**prices[name], 'engine': engine}
+            config['model_prices'] = prices
+
     def add_or_update_proxy_backend(self):
-        name = self.proxy_name_entry.get().strip()
-        base_url = self.proxy_base_url_entry.get().strip()
-        api_key = self.proxy_api_key_entry.get().strip()
+        edit = self._prepare_proxy_edit(explicit=True)
+        if edit:
+            self._save_proxy_edit(edit)
+
+    def _prepare_proxy_edit(self, *, explicit=False):
+        values = self._proxy_editor_values()
+        name, base_url, api_key = values['name'], values['base_url'], values['api_key']
         if not name or not base_url or not api_key:
             self._message('showwarning', "配置不完整", "Incomplete Configuration", "请填写名称、Base URL 和 API Key！", "Enter a name, Base URL, and API Key.")
-            return
+            return None
         is_valid, error = validate_url(base_url)
         if not is_valid:
             self._message('showwarning', "提示", "Notice", "Base URL格式错误: {error}", "Invalid Base URL: {error}", error=error)
-            return
+            return None
 
         formats = self._sync_proxy_formats()
         if not formats:
             self._message('showwarning', '配置不完整', 'Incomplete Configuration',
                           '请至少选择一种 API 格式。', 'Select at least one API format.')
-            return
+            return None
         backends = self._proxy_backend_rows()
-        index = next((i for i, backend in enumerate(backends) if backend['name'] == name), len(backends))
+        index = self._proxy_edit_index
+        if index is None or index >= len(backends) or backends[index]['name'] != name:
+            if not explicit:
+                self._message('showwarning', '请确认后端', 'Confirm Proxy',
+                              '新增代理或更改名称时，请先点击「新增/更新」。',
+                              'Use Add/Update first when adding a proxy or changing its name.')
+                return None
+            index = next((i for i, backend in enumerate(backends) if backend['name'] == name), len(backends))
         current = backends[index] if index < len(backends) else {}
         try:
-            raw = self.proxy_model_formats_var.get().strip()
             backend = normalized_proxy_backend({
                 **current,
                 'name': name,
                 'base_url': base_url,
                 'api_key': api_key,
-                'enabled': self.proxy_enabled_var.get(),
+                'enabled': values['enabled'],
                 'formats': formats,
-                'model_formats': json.loads(raw or '{}'),
+                'model_formats': json.loads(values['model_formats'] or '{}'),
             })
         except ValueError as error:
             self._message('showwarning', '模型格式无效', 'Invalid Model Formats',
                           '请按模型 ID 填写非空协议列表，或留空清除覆盖。\n{error}',
                           'Use a non-empty format list per model ID, or leave blank to clear overrides.\n{error}',
                           error=error)
-            return
+            return None
+        config = {**self.config, 'proxy_backends': backends, 'proxy_base_url': base_url, 'proxy_api_key': api_key}
+        # Read pending prices before migrating their discovery engine, without publishing the old engine.
+        if self.model_price_tree is not None and self._model_price_rows:
+            result = self._collect_model_prices(self.model_price_tree, self.model_price_window)
+            if not result:
+                return None
+            config.update(result[0])
         if index < len(backends):
+            self._migrate_proxy_owner(config, backends, index, backend)
             backends[index] = backend
         else:
             backends.append(backend)
-        self._show_proxy_model_formats(backend)
-        self.config['proxy_backends'] = backends
-        self.config['proxy_base_url'] = base_url
-        self.config['proxy_api_key'] = api_key
-        self._proxy_backends_changed()
+        return config, index
+
+    def _save_proxy_config(self, config, *, backup=True):
+        previous, self.config = self.config, config
+        if not self.save_config(backup=backup):
+            self.config = previous
+            return False
+        self.refresh_proxy_backend_tree()
+        return True
+
+    def _save_proxy_edit(self, edit, *, starting=False):
+        config, index = edit
+        if not self._save_proxy_config(config, backup=not starting):
+            return False
+        if self.model_price_tree is not None:
+            self._discard_model_price_rows()
+        self._show_proxy_model_formats(config['proxy_backends'][index])
+        self._remember_proxy_editor(index)
+        return starting or self._proxy_backends_changed()
 
     def remove_proxy_backend(self):
         selection = self.proxy_backend_tree.selection()
@@ -1419,10 +1508,12 @@ class StarFireAPP:
             return
         index = int(selection[0])
         backends = self._proxy_backend_rows()
-        if index < len(backends):
-            del backends[index]
-        self.config['proxy_backends'] = backends
-        self._proxy_backends_changed()
+        if index >= len(backends):
+            return
+        del backends[index]
+        if self._save_proxy_config({**self.config, 'proxy_backends': backends}):
+            self._remember_proxy_editor(None)
+            self._proxy_backends_changed()
 
     def set_selected_proxy_backends_enabled(self, enabled):
         selections = self.proxy_backend_tree.selection()
@@ -1442,15 +1533,26 @@ class StarFireAPP:
                                   '请先修正后端格式：{error}', 'Correct the backend formats first: {error}', error=error)
                     return
             backends[index]['enabled'] = enabled
-        self.config['proxy_backends'] = backends
+        if not self._save_proxy_config({**self.config, 'proxy_backends': backends}):
+            return
+        if str(self._proxy_edit_index) in selections:
+            self.proxy_enabled_var.set(enabled)
+            self._proxy_edit_original['enabled'] = enabled
         self._proxy_backends_changed()
 
     def _proxy_backends_changed(self):
-        self.save_config()
-        self.refresh_proxy_backend_tree()
+        sent = True
         if (applied := self._editable_registration()) is not None and applied.mode == 'proxy':
-            self._apply_live_configuration(applied, ('proxy_backends',), 'proxy_backends')
+            fields = ('proxy_backends', 'registered_models', 'model_engines', 'model_prices')
+            sent = self._apply_live_configuration(applied, fields, 'proxy_backends')
+        elif self._applied is not None and self._applied.mode == 'proxy':
+            sent = False
         self.load_models(refresh_prices=True)
+        if not sent:
+            self._message('showwarning', '配置已保存，节点未同步', 'Saved, Node Not Updated',
+                          '配置已保存到本地，但未能发送给运行中的节点。请检查连接或重新注册。',
+                          'Saved locally, but not sent to the running node. Check the connection or register again.')
+        return sent
     
     def create_widgets(self):
         log_frame = ttk.LabelFrame(self.root, text="📋 运行日志", padding=(8, 4))
@@ -2226,7 +2328,12 @@ class StarFireAPP:
     
     def save_config_action(self):
         self._sync_form_to_config()
-        self.save_config()
+        if self._pending_proxy_edit():
+            edit = self._prepare_proxy_edit()
+            if not edit or not self._save_proxy_edit(edit):
+                return
+        elif not self.save_config():
+            return
         self.starfire_log("✓ 配置已保存", "green")
         self._message('showinfo', "成功", "Success", "配置已保存！", "Configuration saved.")
     
@@ -2670,9 +2777,14 @@ class StarFireAPP:
 
     def _apply_live_configuration(self, applied, fields, kind):
         config = {**applied.config, **{field: deepcopy(self.config[field]) for field in fields}}
+        kinds = [kind]
         try:
             if kind == 'proxy_backends':
                 config['proxy_backends'] = self.get_proxy_backends(enabled_only=True, config=config)
+                if 'registered_models' in fields:
+                    self._select_registration_models(config)
+                    if model_price_payload(config) != model_price_payload(applied.config):
+                        kinds.append('model_prices')
             elif kind == 'model_prices' and applied.parallel:
                 # A managed node keeps its warmed selection until the next start.
                 config['registered_models'] = applied.config['registered_models']
@@ -2681,13 +2793,15 @@ class StarFireAPP:
                 self._select_registration_models(config)
             settings = replace(applied, config=config)
             if settings == applied:
-                return 0
+                return True
             self._cache_node_configuration(settings)
         except ValueError as error:
             self._report_service_error(error)
-            return 0
+            return False
         self._applied = settings
-        return self.tcp_server.send_to_all_clients(self._node_messages[kind], self._process_generation)
+        # Cache the complete snapshot first so a reconnect can replay even a partial send.
+        return all(self.tcp_server.send_to_all_clients(self._node_messages[k], self._process_generation)
+                   for k in kinds)
 
     @staticmethod
     def _request_token(request: Request) -> str:
@@ -2944,14 +3058,18 @@ class StarFireAPP:
         tree = self.model_price_tree
         if tree is None:
             return True
+        if self._model_price_rows and not self.save_all_model_prices(tree, self.model_price_window, auto=True, sync=sync):
+            return False
+        self._discard_model_price_rows()
+        return True
+
+    def _discard_model_price_rows(self):
+        tree = self.model_price_tree
         if self._model_price_rows:
-            if not self.save_all_model_prices(tree, self.model_price_window, auto=True, sync=sync):
-                return False
             tree.delete(*self._model_price_rows)
             self._model_price_rows = []
         for widget in tree.winfo_children():
             widget.destroy()  # Inline editors belong to rows that have just been replaced.
-        return True
 
     def _render_model_price_list(self, revision, request, tree, config, models, errors):
         if (self.quitting or revision != self._inventory_revision or request is not self._price_request
@@ -3090,7 +3208,7 @@ class StarFireAPP:
         edit_entry.bind('<Return>', save_edit)
         edit_entry.bind('<Escape>', cancel_edit)
     
-    def save_all_model_prices(self, tree, window, auto=False, *, sync=True):
+    def _collect_model_prices(self, tree, window):
         prices = dict(self.config.get('model_prices', {}))
         engines = dict(self.config.get('model_engines', {}))
         selected = dict.fromkeys(self.config.get('registered_models', []))
@@ -3104,8 +3222,8 @@ class StarFireAPP:
                 if not all(map(valid_model_price, (ippm, oppm, cippm))):
                     self._message('showerror', '错误', 'Error', '{model} 的价格必须为有限非负数。',
                                   '{model} requires finite, non-negative prices.', parent=window, model=name)
-                    return False
-                prices[name] = {'engine': engine, 'ippm': ippm, 'oppm': oppm, 'cippm': cippm}
+                    return None
+                prices[name] = {**prices.get(name, {}), 'engine': engine, 'ippm': ippm, 'oppm': oppm, 'cippm': cippm}
             elif registered and prices.get(name, {}).get('engine', engine) != engine:
                 prices.pop(name)
             if registered:
@@ -3115,7 +3233,13 @@ class StarFireAPP:
             elif saved_engine == engine:
                 selected.pop(name, None)
 
-        fields = {'registered_models': list(selected), 'model_prices': prices, 'model_engines': engines}
+        return {'registered_models': list(selected), 'model_prices': prices, 'model_engines': engines}, selected_count
+
+    def save_all_model_prices(self, tree, window, auto=False, *, sync=True):
+        result = self._collect_model_prices(tree, window)
+        if not result:
+            return False
+        fields, selected_count = result
         changed = any(self.config.get(key) != value for key, value in fields.items())
         if changed:
             self.config.update(fields)
@@ -3277,7 +3401,12 @@ class StarFireAPP:
             return
         try:
             self._sync_form_to_config()
-            config = deepcopy(self.config)
+            edit = None
+            if self._pending_proxy_edit():
+                edit = self._prepare_proxy_edit()
+                if not edit:
+                    return
+            config = deepcopy(edit[0] if edit else self.config)
             config['host'], config['username'] = self._account_key(config)
             valid, error = validate_host(config['host'])
             if not valid:
@@ -3310,7 +3439,10 @@ class StarFireAPP:
         except (OSError, RuntimeError, ValueError) as error:
             self._report_service_error(error)
             return
-        self.save_config(backup=False)
+        saved = self._save_proxy_edit(edit, starting=True) if edit else self.save_config(backup=False)
+        if not saved:
+            self._report_service_error(self._text('无法写入配置文件。', 'Could not write the configuration file.'))
+            return
         self._applied = replace(settings, executable=executable)
         self.user_stopped = False
         self.restart_attempt = 0
@@ -3907,20 +4039,14 @@ class StarFireAPP:
             sources = [engine for engine, items in models.items() if name in items]
             if not owner and sources:
                 resolved[name] = sources[0]
-            elif not errors and owner in PROXY_FORMATS and owner not in sources:
-                # A protocol change must not transfer ownership to a different proxy or to Ollama.
-                matches = [formats for formats in proxies if owner in formats]
-                if len(matches) == 1 and matches[0][0] in sources and sum(p[0] == matches[0][0] for p in proxies) == 1:
-                    resolved[name] = matches[0][0]
+            elif len(proxies) == 1 and owner not in sources:
+                # Without the pre-edit configuration, a secondary format cannot identify one of several proxies.
+                formats = proxies[0]
+                if owner in formats and formats[0] in sources:
+                    resolved[name] = formats[0]
                     changed_primary = True
         if resolved:
-            self.config['model_engines'] = {**self.config.get('model_engines', {}), **resolved}
-            if changed_primary:
-                prices = dict(self.config.get('model_prices', {}))
-                for name, engine in resolved.items():
-                    if name in prices:
-                        prices[name] = {**prices[name], 'engine': engine}
-                self.config['model_prices'] = prices
+            self._set_model_owners(self.config, resolved, update_prices=changed_primary)
             self.save_config(backup=False)
             if changed_primary and (applied := self._editable_registration()) is not None:
                 self._apply_live_configuration(applied, ('model_engines', 'model_prices'), 'model_prices')

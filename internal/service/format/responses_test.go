@@ -2168,10 +2168,6 @@ func TestResponsesToChat_EmptyContentUserFiltered(t *testing.T) {
 	}
 }
 
-// TestResponsesToChat_ToolMessageMissingToolCallID 验证当 tool 消息缺少
-// tool_call_id 时（如 Codex CLI 对不支持的调用生成的 "unsupported call" 结果），
-// BuildUpstreamRequest 能从前面的 assistant 消息中找到未匹配的 tool_call.id
-// 来关联，避免 vLLM 因 tool 消息缺少 tool_call_id 而返回 400。
 func TestResponsesToChat_ToolMessageMissingToolCallID(t *testing.T) {
 	rc := &ResponsesConverter{}
 	// 模拟 Codex 发送的内嵌 Chat 风格 tool 消息，缺少 tool_call_id。
@@ -2188,7 +2184,6 @@ func TestResponsesToChat_ToolMessageMissingToolCallID(t *testing.T) {
 		t.Fatalf("ParseRequest error: %v", err)
 	}
 
-	// canonical 层：tool 消息应存在，ToolCallID 为空。
 	var toolMsg *public.CanonicalMessage
 	for i := range cr.Messages {
 		if cr.Messages[i].Role == "tool" {
@@ -2199,8 +2194,8 @@ func TestResponsesToChat_ToolMessageMissingToolCallID(t *testing.T) {
 	if toolMsg == nil {
 		t.Fatal("no tool message found in canonical")
 	}
-	if toolMsg.ToolCallID != "" {
-		t.Errorf("ToolCallID = %q, want empty (missing in source)", toolMsg.ToolCallID)
+	if toolMsg.ToolCallID != "fc_abc" || len(toolMsg.Content) != 1 || toolMsg.Content[0].ID != "fc_abc" {
+		t.Errorf("missing unique call association before route selection: %+v", toolMsg)
 	}
 
 	oc := &OpenAIConverter{}
@@ -2214,7 +2209,7 @@ func TestResponsesToChat_ToolMessageMissingToolCallID(t *testing.T) {
 	}
 
 	msgs := obj["messages"].([]any)
-	// 找到 tool 消息，验证 tool_call_id 已被兜底填充。
+	// Chat 请求应沿用解析阶段补齐的调用 ID。
 	var chatToolMsg map[string]any
 	for _, m := range msgs {
 		mm := m.(map[string]any)
@@ -2232,6 +2227,24 @@ func TestResponsesToChat_ToolMessageMissingToolCallID(t *testing.T) {
 	}
 	if tcid != "fc_abc" {
 		t.Errorf("tool_call_id = %v, want fc_abc (from preceding assistant)", tcid)
+	}
+}
+
+func TestResponsesToChat_AmbiguousToolResults(t *testing.T) {
+	const body = `{"model":"M","input":[
+		{"type":"function_call","name":"lookup","call_id":"a"},
+		{"type":"function_call","name":"lookup","call_id":"b"},
+		{"type":"function_call_output","output":"one"},
+		{"type":"function_call_output","output":"two"}]}`
+	cr, err := (&ResponsesConverter{}).ParseRequest([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cr.Messages) != 3 || cr.Messages[1].ToolCallID != "" || cr.Messages[2].ToolCallID != "" {
+		t.Fatalf("guessed ambiguous result IDs: %+v", cr.Messages)
+	}
+	if raw, err := (&OpenAIConverter{}).BuildUpstreamRequest(cr); err == nil {
+		t.Fatalf("Chat serialization guessed associations: %s", raw)
 	}
 }
 

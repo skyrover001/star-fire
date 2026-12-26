@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"log"
 	"reflect"
 	"strings"
 	"testing"
@@ -327,6 +328,113 @@ func TestChatPlanResponsesSearchHistory(t *testing.T) {
 	}
 }
 
+func TestChatPlanCompletedHostedSearch(t *testing.T) {
+	const search = `{"type":"web_search_call","id":"private-id","status":"completed","encrypted_content":"private-state","action":{"type":"search","query":"Go releases","metadata":"private-meta"}}`
+	const summary = `{"type":"reasoning","encrypted_content":"private-reasoning","summary":[{"type":"summary_text","text":"plan"}]},`
+	for _, tc := range []struct{ name, items, action string }{
+		{"codex", summary + search, "Go releases"},
+		{"plain", search, "Go releases"},
+		{"no-id", `{"type":"web_search_call","status":"completed","action":{"type":"search","queries":["one","two"]}}`, "two"},
+		{"open-page", `{"type":"web_search_call","status":"completed","action":{"type":"open_page","url":"https://example.org"}}`, "example.org"},
+		{"find-in-page", `{"type":"web_search_call","status":"completed","action":{"type":"find_in_page","url":"https://example.org","pattern":"needle"}}`, "needle"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := `[{"role":"user","content":"start"},` + tc.items + `,{"role":"assistant","content":"answer"},{"role":"user","content":"continue"}]`
+			body := `{"model":"M","input":` + input + `}`
+			p := preparedTextPlan(t, "responses", body)
+			if !p.supportsFormat("openai") || p.supportsFormat("anthropic") || p.replay || !p.supportsFormat("responses") {
+				t.Fatalf("expected non-replayable Chat fallback: %s: %s", p.conversionParam, p.conversionReason)
+			}
+			if !strings.Contains(string(p.raw), input) {
+				t.Fatal("native history changed")
+			}
+			raw := translatedRequest(t, "responses", "openai", body)["messages"]
+			var messages []struct {
+				Role     string
+				Content  json.RawMessage
+				Thinking string `json:"reasoning_content"`
+			}
+			if json.Unmarshal(raw, &messages) != nil || len(messages) != 4 || messages[1].Role != "assistant" ||
+				!strings.Contains(string(messages[1].Content), tc.action) || !strings.Contains(string(messages[1].Content), "no visible result") ||
+				!strings.Contains(string(messages[2].Content), "answer") || !strings.Contains(string(messages[3].Content), "continue") ||
+				strings.Contains(string(raw), "private") || strings.Contains(string(raw), "tool_call") || tc.name == "codex" && messages[1].Thinking != "plan" {
+				t.Fatalf("invalid search history: %s", raw)
+			}
+		})
+	}
+}
+
+func TestChatPlanHostedSearchWithTools(t *testing.T) {
+	const prefix = `{"model":"M","input":[{"role":"user","content":"start"},{"type":"reasoning","encrypted_content":"private"},`
+	const search = `{"type":"web_search_call","id":"ws","status":"completed","action":{"type":"search","query":"weather"}}`
+	const call = `{"type":"function_call","call_id":"f","name":"lookup"}`
+	const result = `{"type":"function_call_output","call_id":"f","output":"found"}`
+	const other = `{"type":"web_search_call","id":"s","status":"completed","action":{"type":"search","query":"news"}}`
+	for _, items := range []string{
+		call + `,` + search + `,` + other + `,{"type":"function_call_output","call_id":"s","output":"actual"},` + result,
+		call + `,` + search + `,` + other + `,{"type":"function_call_output","id":"s","output":"actual"},` + result,
+		call + `,` + search + `,` + other + `,{"role":"tool","tool_call_id":"s","content":"actual"},` + result,
+		call + `,` + search + `,` + strings.TrimSuffix(other, "}") + `,"output":"actual"},` + result,
+	} {
+		raw := translatedRequest(t, "responses", "openai", prefix+items+`]}`)["messages"]
+		var messages []struct {
+			Content json.RawMessage
+			Calls   []struct{ ID string } `json:"tool_calls"`
+			ID      string                `json:"tool_call_id"`
+		}
+		if json.Unmarshal(raw, &messages) != nil || len(messages) != 4 || !strings.Contains(string(messages[1].Content), "weather") ||
+			len(messages[1].Calls) != 2 || messages[1].Calls[0].ID != "f" || messages[1].Calls[1].ID != "s" ||
+			messages[2].ID != "s" || string(messages[2].Content) != `"actual"` || messages[3].ID != "f" || string(messages[3].Content) != `"found"` {
+			t.Fatalf("changed parallel tool associations: %s", raw)
+		}
+	}
+	for _, items := range []string{
+		strings.Replace(search, "completed", "in_progress", 1), strings.Replace(search, "completed", "failed", 1),
+		strings.Replace(search, "weather", " ", 1), `{"type":"web_search_call","id":"ws","status":"completed"}`,
+		search + `,` + search, search + `,` + call, search + `,` + result,
+		search + `,{"type":"function_call_output","output":"guess"}`,
+		search + `,{"type":"function_call_output","call_id":"ws","output":null}`,
+		search + `,{"type":"custom_tool_call_output","id":"ws","output":"wrong kind"}`,
+		search + `,{"role":"user","content":"next"},{"role":"tool","tool_call_id":"ws","content":"late"}`,
+		search + `,` + strings.ReplaceAll(call+`,`+result, `"f"`, `"ws"`),
+	} {
+		p := preparedTextPlan(t, "responses", prefix+items+`]}`)
+		if p.translate || p.replay || !p.supportsFormat("responses") {
+			t.Errorf("unsafe hosted history accepted: %s", items)
+		}
+	}
+}
+
+func TestChatPlanToolHistoryDiagnostics(t *testing.T) {
+	const prefix = `{"model":"M","input":[{"type":"reasoning","encrypted_content":"private"},{"role":"user","content":"private"},`
+	const call = `{"type":"function_call","call_id":"private-id","name":"private-name"}`
+	const result = `{"type":"function_call_output","call_id":"private-id","output":"private-result"}`
+	const unknown = `{"type":"function_call_output","output":"private-result"}`
+	for _, tc := range []struct{ items, field, reason string }{
+		{call, "input[2]", "missing tool result"},
+		{call + `,` + call, "input[3]", "duplicate tool call ID"},
+		{call + `,` + result + `,` + result, "input[4]", "duplicate tool result"},
+		{result, "input[2]", "unmatched tool result"},
+		{call + `,{"type":"function_call_output","call_id":"private-id","output":null}`, "input[3].output", "missing tool output"},
+		{call + `,{"role":"tool","tool_call_id":"private-id","content":null}`, "input[3].content", "missing tool output"},
+		{call + `,{"type":"function_call","call_id":"b","name":"lookup"},` + unknown + `,` + unknown, "input[4]", "ambiguous tool result"},
+		{`{"type":"web_search_call","id":"private-id","status":"in_progress"}`, "input[2]", "web_search_call"},
+	} {
+		p := preparedTextPlan(t, "responses", prefix+tc.items+`]}`)
+		c, w := newDirectGin()
+		var logged strings.Builder
+		func() {
+			previous := log.Writer()
+			log.SetOutput(&logged)
+			defer log.SetOutput(previous)
+			p.writeTierError(c)
+		}()
+		if p.translate || w.Code != 400 || p.conversionParam != tc.field || !strings.Contains(w.Body.String(), tc.reason) || strings.Contains(w.Body.String(), "private") || !strings.Contains(logged.String(), tc.field) || !strings.Contains(logged.String(), tc.reason) || strings.Contains(logged.String(), "private") {
+			t.Errorf("expected redacted %s diagnostic: %s, log=%s", tc.field, tc.reason, logged.String())
+		}
+	}
+}
+
 func TestChatPlanParallelSearchHistory(t *testing.T) {
 	const a = `{"type":"web_search_call","id":"a","action":{"query":"one"}}`
 	const b = `{"type":"web_search_call","id":"b","action":{"query":"two"}}`
@@ -369,6 +477,8 @@ func TestChatPlanParallelSearchHistory(t *testing.T) {
 		a + `,` + b + `,` + resultB + `,{"type":"function_call_output","output":"guess"}`,
 		a + `,{"type":"custom_tool_call","call_id":"a","name":"edit","input":"x","output":"edited"}`,
 		a + `,{"type":"custom_tool_call_output","call_id":"a","output":"edited"}`,
+		a + `,{"type":"custom_tool_call_output","id":"a","output":"edited"}`,
+		a + `,{"type":"function_call_output","id":"a","output":null}`,
 		a + `,` + resultA + `,{"type":"function_call","call_id":"a","name":"lookup","arguments":"{}"},` + resultA,
 		`{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"lookup","arguments":"{}"}}]},` + resultA + `,` + a + `,` + resultA,
 	} {
@@ -975,6 +1085,107 @@ func TestChatPlanEncryptedHistoryToolIDs(t *testing.T) {
 	}
 }
 
+func TestChatPlanResponsesToolTurnRepair(t *testing.T) {
+	const encrypted = `{"type":"reasoning","encrypted_content":"opaque","summary":[]}`
+	const a = `{"type":"function_call","name":"lookup","call_id":"a","arguments":"{}"}`
+	const b = `{"type":"function_call","name":"lookup","call_id":"b","arguments":"{}"}`
+	const resultA = `{"type":"function_call_output","call_id":"a","output":"first"}`
+	const missing = `{"type":"function_call_output","id":"fco_1","output":"second"}`
+	const user = `{"role":"user","content":"wait"}`
+	const next = `{"role":"user","content":"next"}`
+	for _, tc := range []struct {
+		name, items string
+		want        []string
+	}{
+		{"late-encryption", a + `,` + b + `,` + missing + `,` + resultA + `,` + encrypted, []string{"b:second", "a:first"}},
+		{"interrupted", encrypted + `,` + a + `,` + b + `,` + user + `,` + missing + `,` + next + `,` + resultA, []string{"b:second", "a:first", "user:wait", "user:next"}},
+		{"explicit", a + `,` + user + `,` + resultA, []string{"a:first", "user:wait"}},
+		{"item-id", encrypted + `,` + a + `,` + b + `,` + missing + `,{"type":"function_call_output","id":"b","output":"first"}`, []string{"a:second", "b:first"}},
+		{"embedded", encrypted + `,` + a + `,` + user + `,{"role":"tool","content":"second"}`, []string{"a:second", "user:wait"}},
+		{"plain-reserve-last", a + `,` + b + `,` + missing + `,{"type":"function_call_output","call_id":"b","output":"first"}`, []string{"a:second", "b:first"}},
+		{"inline-custom", encrypted + `,` + a + `,{"type":"custom_tool_call","call_id":"c","name":"edit","input":"literal","output":"edited"},` + user + `,` + missing, []string{"c:edited", "a:second", "user:wait"}},
+		{"reserve-search", encrypted + `,` + b + `,{"type":"web_search_call","id":"a"},` + missing + `,` + resultA + `,` + next, []string{"b:second", "a:first", "user:next"}},
+		{"media", a + `,` + b + `,{"type":"function_call_output","output":[{"type":"input_image","image_url":"img"}]},` + user + `,` + resultA, []string{"b:[image omitted: Chat tool results are text-only]", "a:first", "user:wait"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"model":"M","input":[` + tc.items + `]}`
+			p := preparedTextPlan(t, "responses", body)
+			if !p.supportsFormat("openai") || p.encryptedHistory() && (p.replay || p.supportsFormat("anthropic")) {
+				t.Fatalf("unexpected Chat eligibility: %s: %s", p.conversionParam, p.conversionReason)
+			}
+			up, _ := format.GetConverter("openai")
+			raw, err := p.requestBody(models.ChatCandidate{Format: "openai"}, up)
+			var req struct {
+				Messages []struct {
+					Role    string
+					ID      string `json:"tool_call_id"`
+					Content json.RawMessage
+				}
+			}
+			if err != nil || json.Unmarshal(raw, &req) != nil || len(req.Messages) != 1+len(tc.want) || req.Messages[0].Role != "assistant" || strings.Contains(string(raw), "opaque") {
+				t.Fatalf("unexpected Chat body: %s (%v)", raw, err)
+			}
+			for i, want := range tc.want {
+				m := req.Messages[i+1]
+				id, text, _ := strings.Cut(want, ":")
+				if id == "user" {
+					if m.Role != "user" || !strings.Contains(string(m.Content), `"`+text+`"`) {
+						t.Fatalf("lost user message %d: %s", i, raw)
+					}
+				} else if m.Role != "tool" || m.ID != id || string(m.Content) != `"`+text+`"` || p.canonical.Messages[i+1].Content[0].ID != id {
+					t.Fatalf("expected %s at %d: %s", want, i, raw)
+				}
+			}
+			var original struct{ Input json.RawMessage }
+			native, err := p.requestBody(models.ChatCandidate{Format: "responses"}, nil)
+			if err != nil || json.Unmarshal(native, &original) != nil || string(original.Input) != `[`+tc.items+`]` {
+				t.Fatalf("changed native history: %s (%v)", native, err)
+			}
+		})
+	}
+}
+
+func TestChatPlanResponsesToolTurnBoundaries(t *testing.T) {
+	const a = `{"type":"function_call","name":"lookup","call_id":"a","arguments":"{}"}`
+	const b = `{"type":"function_call","name":"lookup","call_id":"b","arguments":"{}"}`
+	const resultA = `{"type":"function_call_output","call_id":"a","output":"first"}`
+	const missing = `{"type":"function_call_output","output":"unknown"}`
+	const wait = `{"role":"user","content":"wait"}`
+	for _, items := range []string{
+		a + `,` + b + `,` + wait + `,` + missing + `,` + missing,
+		a + `,` + b + `,` + wait + `,` + resultA,
+		a + `,` + b + `,` + wait + `,` + resultA + `,` + resultA,
+		a + `,` + b + `,` + wait + `,` + resultA + `,{"type":"function_call_output","id":"a","output":"duplicate"}`,
+		a + `,` + b + `,` + wait + `,{"type":"function_call_output","id":"a","output":"duplicate"},` + resultA,
+		a + `,{"type":"custom_tool_call","name":"edit","call_id":"a","input":"x"},` + wait + `,` + resultA,
+		a + `,` + b + `,` + wait + `,{"role":"assistant","content":"new turn"},` + resultA,
+	} {
+		p := preparedTextPlan(t, "responses", `{"model":"M","input":[`+items+`]}`)
+		if p.translate || !p.supportsFormat("responses") || p.canonical.Messages[1].Role != "user" {
+			t.Errorf("ambiguous or incomplete turn was translated or reordered: %s", items)
+		}
+	}
+
+	for _, items := range []string{a + `,` + b + `,` + resultA, a + `,` + b + `,` + resultA + `,` + wait} {
+		p := preparedTextPlan(t, "responses", `{"model":"M","input":[`+items+`]}`)
+		if p.translate || !p.supportsFormat("responses") {
+			t.Errorf("partial parallel results should stay native: %s", items)
+		}
+	}
+
+	// An output's item ID coincides with an earlier turn's call, not the current one.
+	for _, items := range []string{
+		a + `,` + wait + `,` + resultA + `,` + b + `,{"type":"function_call_output","id":"a","output":"second"}`,
+		`{"type":"web_search_call","id":"a","output":"found"},` + wait + `,{"type":"custom_tool_call","name":"edit","call_id":"b","input":"x"},{"type":"custom_tool_call_output","id":"a","output":"second"}`,
+	} {
+		p := preparedTextPlan(t, "responses", `{"model":"M","input":[`+items+`]}`)
+		m := p.canonical.Messages
+		if !p.supportsFormat("openai") || len(m) != 5 || m[1].ToolCallID != "a" || m[2].Role != "user" || m[4].ToolCallID != "b" || m[4].Content[0].ID != "b" {
+			t.Fatalf("cross-turn ID leak: %+v", m)
+		}
+	}
+}
+
 func TestChatPlanEncryptedHistoryRestrictions(t *testing.T) {
 	const encrypted = `{"type":"reasoning","encrypted_content":"opaque","summary":[]}`
 	const call = `{"type":"function_call","name":"lookup","call_id":"a","arguments":"{}"}`
@@ -995,13 +1206,17 @@ func TestChatPlanEncryptedHistoryRestrictions(t *testing.T) {
 		{encrypted + `,{"type":"web_search_call","id":"s"},{"role":"tool","content":"guess"},` + user, ""},
 		{encrypted + `,{"type":"function_call","name":"lookup","call_id":" "},{"type":"function_call_output","call_id":" ","output":"ok"},` + user, ""},
 		{encrypted + `,` + result + `,` + user, ""},
-		{encrypted + `,` + call + `,` + user + `,` + result, ""},
+		{encrypted + `,` + call + `,{"role":"developer","content":"rules"},` + result, ""},
+		{encrypted + `,` + call + `,{"role":"system","content":"rules"},` + result, ""},
+		{encrypted + `,` + call + `,{"role":"assistant","content":"reply"},` + result, ""},
+		{encrypted + `,` + call + `,` + user + `,` + call + `,` + result + `,` + result, ""},
+		{encrypted + `,` + call + `,` + user + `,{"type":"function_call_output","call_id":"other","output":"wrong"}`, ""},
 		{encrypted + `,` + call + `,` + result + `,` + result, ""},
 		{`{"type":"custom_tool_call","call_id":"a","name":"edit","input":"first"},{"type":"custom_tool_call","call_id":"a","name":"edit","input":"second"},{"type":"custom_tool_call_output","call_id":"a","output":"ok"},` + encrypted + `,` + user, ""},
 		{encrypted + `,` + call + `,{"type":"custom_tool_call","call_id":"a","name":"edit","input":"x","output":"ok"},` + user, ""},
 		{encrypted + `,` + call + `,{"type":"function_call_output","call_id":"a"},` + user, ""},
 		{encrypted + `,` + user + `,` + call, ""},
-		{call + `,{"type":"function_call","name":"lookup","call_id":"b"},{"type":"function_call_output","output":"ambiguous"},` + result + `,` + encrypted + `,` + user, ""},
+		{call + `,{"type":"function_call","name":"lookup","call_id":"b"},{"type":"function_call_output","output":"ambiguous"},` + user + `,{"type":"function_call_output","output":"also ambiguous"},` + encrypted, ""},
 	} {
 		p := preparedTextPlan(t, "responses", `{"model":"M","input":[`+tc.items+`]`+tc.extra+`}`)
 		if p.replay || p.supportsFormat("openai") || p.supportsFormat("anthropic") || !p.supportsFormat("responses") {

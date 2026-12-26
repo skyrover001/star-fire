@@ -31,6 +31,8 @@ type CanonicalRequest struct {
 	// The raw request remains usable even when its input cannot be reconstructed.
 	UnmappedInput bool `json:"-"`
 	StatefulInput bool `json:"-"`
+	// Completed server-side searches represented as assistant history for Chat only.
+	HostedSearchNotes int `json:"-"`
 	// Only fixed field names and array indexes, never request values.
 	EncryptedReasoningParam string          `json:"-"`
 	ConversionParam         string          `json:"-"`

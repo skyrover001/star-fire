@@ -228,12 +228,23 @@ func (c *ResponsesConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 	// reasoning_content 随工具调用回传）。在遇到 function_call / assistant 消息时，
 	// 把它作为 thinking 块合并进同一条 assistant 消息。
 	var pendingThinking string
-	var searchIDs map[string]bool
-	// Encryption may appear after a guessed result ID or a deduplicated call.
-	var inferredResults []int
-	var incompleteTools bool
-	var inlineResults []public.CanonicalMessage
+	var inlineResults []int
 	items := parseResponsesInput(req.Input)
+	history := responsesToolHistory{
+		items: items, results: make(map[int]int), searchIDs: make(map[string]bool), noteTurns: make(map[int]bool),
+	}
+	searchNotes := completedSearchNotes(items)
+	appendResult := func(i int) {
+		history.results[len(cr.Messages)] = i
+		cr.Messages = append(cr.Messages, responsesToolResult(i, items[i]))
+	}
+	flushInline := func() {
+		for _, i := range inlineResults {
+			appendResult(i)
+		}
+		inlineResults = inlineResults[:0]
+	}
+
 	if items == nil && len(req.Input) != 0 {
 		cr.StatefulInput = true
 	}
@@ -242,9 +253,9 @@ func (c *ResponsesConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 		// calls in the previous one already have inline results.
 		if len(inlineResults) != 0 && !isResponsesToolCall(item.Type) &&
 			(item.Type != "reasoning" || len(inlineResults) == len(cr.Messages[len(cr.Messages)-1].ToolCalls)) {
-			cr.Messages = append(cr.Messages, inlineResults...)
-			inlineResults = inlineResults[:0]
+			flushInline()
 		}
+
 		if pendingThinking != "" && item.Type != "reasoning" && !isResponsesToolCall(item.Type) && item.Role != "assistant" {
 			unmapped(cr, fmt.Sprintf("input[%d]", i-1), "reasoning must precede its assistant reply or tool call")
 			pendingThinking = ""
@@ -256,26 +267,38 @@ func (c *ResponsesConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 			text := responsesReasoningInput(cr, fmt.Sprintf("input[%d]", i), "", item.Summary, item.Content, item.EncryptedContent)
 			pendingThinking += text
 		case "function_call_output", "custom_tool_call_output":
-			// function_call_output / custom_tool_call_output 结构相同（call_id + output），
-			// 统一转成 tool 结果消息。custom_tool_call_output 若落入 default 分支会因
-			// 无 role/content 被误转成 {"role":"user","content":null}，导致后端 400。
-			// tool_call_id 与 content 都必须落到实值：call_id 缺失时关联最近的
-			// assistant 工具调用；output 为空 / 无法识别时也要产出空 text 块，
-			// 否则下游会收到没有 content 的 tool 消息而被 400 拒绝。
-			result := responsesToolResult(cr.Messages, i, item)
-			if !hasResponsesValue(item.Output) {
-				incompleteTools = true
-			}
-			if item.CallID == "" && (item.ID == "" || item.ID != result.ToolCallID) {
-				inferredResults = append(inferredResults, len(cr.Messages))
-			}
-			// A guessed ID can repair ordinary function history, but cannot prove a hosted search completed.
-			if searchIDs[result.ToolCallID] && (item.Type != "function_call_output" || firstNonEmpty(item.CallID, item.ID) != result.ToolCallID || !hasResponsesValue(item.Output)) {
-				cr.StatefulInput = true
-			}
-			cr.Messages = append(cr.Messages, result)
+			appendResult(i)
 		case "function_call", "web_search_call", "custom_tool_call":
+			if n := len(cr.Messages); n == 0 || cr.Messages[n-1].Role != "assistant" {
+				cr.Messages = append(cr.Messages, public.CanonicalMessage{Role: "assistant"})
+			}
+
+			turn := len(cr.Messages) - 1
+			last := &cr.Messages[turn]
+			if pendingThinking != "" {
+				last.Content = append(last.Content, public.CanonicalContent{Type: "thinking", Text: pendingThinking})
+				pendingThinking = ""
+			}
 			callID := firstNonEmpty(item.CallID, item.ID)
+			if item.Type == "web_search_call" {
+				note := searchNotes[i]
+				if strings.TrimSpace(callID) == "" && note == "" {
+					history.block(cr, i, "", "web_search_call requires an ID or a completed visible action")
+				}
+				if callID != "" {
+					if history.searchIDs[callID] {
+						history.block(cr, i, "", "duplicate web_search_call ID")
+					}
+					history.searchIDs[callID] = true
+				}
+				if note != "" {
+					// Keep notes on the assistant turn, never between a call and its result.
+					last.Content = append(last.Content, public.CanonicalContent{Type: "text", Text: note})
+					history.noteTurns[turn] = true
+					cr.HostedSearchNotes++
+					break
+				}
+			}
 			args := item.Arguments
 			if item.Type == "function_call" {
 				if callID == "" {
@@ -284,15 +307,7 @@ func (c *ResponsesConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 			} else {
 				args = extractToolCallArgs(item)
 			}
-			if item.Type == "web_search_call" {
-				if searchIDs == nil {
-					searchIDs = make(map[string]bool)
-				}
-				if strings.TrimSpace(callID) == "" || searchIDs[callID] {
-					cr.StatefulInput = true
-				}
-				searchIDs[callID] = true
-			}
+
 			toolName := item.Name
 			if toolName == "" {
 				toolName = lookupToolName(cr.Tools, callID, item.Type)
@@ -313,26 +328,11 @@ func (c *ResponsesConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 			} else {
 				toolUse.Input = parseArgsToInput(args)
 			}
-
-			if n := len(cr.Messages); n == 0 || cr.Messages[n-1].Role != "assistant" {
-				cr.Messages = append(cr.Messages, public.CanonicalMessage{Role: "assistant"})
-			}
-			last := &cr.Messages[len(cr.Messages)-1]
-			if pendingThinking != "" {
-				last.Content = append(last.Content, public.CanonicalContent{Type: "thinking", Text: pendingThinking})
-				pendingThinking = ""
-			}
-			if item.Type != "custom_tool_call" || !hasToolCallID(last.ToolCalls, callID) {
-				last.ToolCalls = append(last.ToolCalls, tc)
-				last.Content = append(last.Content, toolUse)
-			} else {
-				incompleteTools = true
-				if searchIDs[callID] {
-					cr.StatefulInput = true
-				}
-			}
+			history.calls = append(history.calls, i)
+			last.ToolCalls = append(last.ToolCalls, tc)
+			last.Content = append(last.Content, toolUse)
 			if item.Type != "function_call" && hasResponsesValue(item.Output) {
-				inlineResults = append(inlineResults, responsesToolResult(cr.Messages, i, item))
+				inlineResults = append(inlineResults, i)
 			}
 		case "message", "":
 			// Only leading instructions belong in System. Follow-up instructions
@@ -361,17 +361,13 @@ func (c *ResponsesConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 				break
 			}
 			// type 缺省（如 {"role":"user","content":[...]}）视作 message。
+			if item.Role == "tool" {
+				appendResult(i)
+				break
+			}
 			msg, skippedReasoning := responsesMessageToCanonical(item, cr, i)
-			if msg.Role == "tool" {
-				if !hasResponsesValue(item.Content) {
-					if searchIDs[msg.ToolCallID] {
-						cr.StatefulInput = true
-					}
-					incompleteTools = true
-				}
-				if msg.ToolCallID == "" {
-					inferredResults = append(inferredResults, len(cr.Messages))
-				}
+			for range msg.ToolCalls {
+				history.calls = append(history.calls, i)
 			}
 			if pendingThinking != "" && msg.Role == "assistant" {
 				msg.Content = append([]public.CanonicalContent{{Type: "thinking", Text: pendingThinking}}, msg.Content...)
@@ -410,25 +406,8 @@ func (c *ResponsesConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 			}
 		}
 	}
-	cr.Messages = append(cr.Messages, inlineResults...)
-	encrypted := cr.EncryptedReasoningParam != ""
-	if encrypted {
-		// Resolve in order: earlier turns can reuse IDs, and each result consumes
-		// one call. Never guess between parallel calls or infer a hosted search.
-		for _, i := range inferredResults {
-			id := resolveToolResultCallID(cr.Messages[:i], responsesItem{}, true)
-			if id == "" || searchIDs[id] {
-				incompleteTools = true
-				break
-			}
-			result := &cr.Messages[i]
-			result.ToolCallID, result.Content[0].ID = id, id
-		}
-	}
-	if (encrypted || len(searchIDs) != 0) && (encrypted && incompleteTools || !completeToolTurns(cr.Messages, searchIDs, encrypted)) {
-		cr.StatefulInput = true
-		unmapped(cr, "input", "incomplete or ambiguous tool history")
-	}
+	flushInline()
+	history.normalize(cr)
 	if pendingThinking != "" {
 		unmapped(cr, fmt.Sprintf("input[%d]", len(items)-1), "reasoning has no following assistant reply or tool call")
 	}
@@ -436,36 +415,239 @@ func (c *ResponsesConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 	return cr, nil
 }
 
-// Check all turns for encrypted-history fallback and only hosted search turns
-// otherwise. Ordinary function histories retain their existing ID repair behavior.
-func completeToolTurns(messages []public.CanonicalMessage, searchIDs map[string]bool, all bool) bool {
-	var pending map[string]bool
-	for _, msg := range messages {
-		if msg.Role == "tool" {
-			if all || pending != nil || searchIDs[msg.ToolCallID] {
-				if !pending[msg.ToolCallID] {
-					return false
-				}
-				delete(pending, msg.ToolCallID)
+// A completed server-side action is history, not a request for the client to
+// run a tool. Reserve any actual result in the same turn before making a note.
+func completedSearchNotes(items []responsesItem) map[int]string {
+	var notes map[int]string
+	var candidates map[string]int
+	for i := range items {
+		item := &items[i]
+		switch item.Type {
+		case "web_search_call":
+			if item.Status != "completed" || item.Output != nil {
+				continue
 			}
-			continue
-		}
-		if len(pending) != 0 {
-			return false
-		}
-		pending = nil
-		if len(msg.ToolCalls) == 0 || !all && !slices.ContainsFunc(msg.ToolCalls, func(call public.CanonicalToolCall) bool { return searchIDs[call.ID] }) {
-			continue
-		}
-		pending = make(map[string]bool, len(msg.ToolCalls))
-		for _, call := range msg.ToolCalls {
-			if all && strings.TrimSpace(call.ID) == "" || pending[call.ID] || searchIDs[call.ID] && call.ToolType != "web_search" {
-				return false
+			text := hostedSearchNote(item.Action)
+			if text == "" {
+				continue
 			}
-			pending[call.ID] = true
+			if notes == nil {
+				notes = make(map[int]string)
+				candidates = make(map[string]int)
+			}
+			notes[i] = text
+			if id := firstNonEmpty(item.CallID, item.ID); id != "" {
+				candidates[id] = i
+			}
+		case "reasoning", "function_call", "custom_tool_call":
+			continue
+		default:
+			if len(candidates) == 0 {
+				continue
+			}
+			var id string
+			switch {
+			case item.Type == "function_call_output" || item.Type == "custom_tool_call_output":
+				id = firstNonEmpty(item.CallID, item.ID)
+			case (item.Type == "message" || item.Type == "") && item.Role == "tool":
+				id = item.ToolCallID
+			default:
+				clear(candidates)
+				continue
+			}
+			if index, ok := candidates[id]; ok {
+				delete(notes, index)
+			}
 		}
 	}
-	return len(pending) == 0
+	return notes
+}
+
+func hostedSearchNote(raw json.RawMessage) string {
+	// Never serialize the original item: it can carry ciphertext and provider state.
+	var action struct {
+		Type    string   `json:"type"`
+		Query   string   `json:"query,omitempty"`
+		Queries []string `json:"queries,omitempty"`
+		URL     string   `json:"url,omitempty"`
+		Pattern string   `json:"pattern,omitempty"`
+	}
+	if json.Unmarshal(raw, &action) != nil {
+		return ""
+	}
+	switch action.Type {
+	case "search":
+		action.URL, action.Pattern = "", ""
+		if strings.TrimSpace(action.Query) == "" && !slices.ContainsFunc(action.Queries, func(q string) bool { return strings.TrimSpace(q) != "" }) {
+			return ""
+		}
+	case "open_page", "find_in_page":
+		action.Query, action.Queries = "", nil
+		if action.Type == "open_page" {
+			action.Pattern = ""
+		}
+		if strings.TrimSpace(action.URL) == "" || action.Type == "find_in_page" && strings.TrimSpace(action.Pattern) == "" {
+			return ""
+		}
+	default:
+		return ""
+	}
+	visible, _ := json.Marshal(action)
+	return "[Hosted web search completed; no visible result: " + string(visible) + "]"
+}
+
+// Calls are recorded in emission order; results are keyed by their position
+// before turn repair. Neither index is necessarily the original input index.
+type responsesToolHistory struct {
+	items     []responsesItem
+	calls     []int
+	results   map[int]int
+	searchIDs map[string]bool
+	noteTurns map[int]bool
+}
+
+func (h *responsesToolHistory) block(cr *public.CanonicalRequest, index int, suffix, reason string) {
+	cr.StatefulInput = true
+	unmapped(cr, fmt.Sprintf("input[%d]", index)+suffix, reason)
+}
+
+func (h *responsesToolHistory) normalize(cr *public.CanonicalRequest) {
+	strict := cr.EncryptedReasoningParam != "" || cr.HostedSearchNotes != 0
+	for i := 0; i < len(cr.Messages); i++ {
+		msg := &cr.Messages[i]
+		if msg.Role == "tool" && (strict || h.searchIDs[msg.ToolCallID]) {
+			h.block(cr, h.results[i], "", "unmatched tool result outside the current turn")
+			return
+		}
+		if msg.Role != "assistant" || len(msg.ToolCalls) == 0 {
+			continue
+		}
+		hosted := h.noteTurns[i] || slices.ContainsFunc(msg.ToolCalls, func(call public.CanonicalToolCall) bool { return h.searchIDs[call.ID] })
+		index, field, reason := h.matchTurn(cr.Messages, i, hosted, strict)
+		h.calls = h.calls[len(msg.ToolCalls):]
+		if reason != "" {
+			// Ordinary histories still use the planner's existing media and replay rules.
+			if strict || hosted {
+				h.block(cr, index, field, reason)
+				return
+			}
+			continue
+		}
+		i += len(msg.ToolCalls)
+	}
+}
+
+// Reserve explicit results across the whole turn before inferring a missing ID.
+func (h *responsesToolHistory) matchTurn(messages []public.CanonicalMessage, i int, hosted, strict bool) (int, string, string) {
+	calls := messages[i].ToolCalls
+	matches := make(map[string]int, len(calls))
+	for k, call := range calls {
+		if strings.TrimSpace(call.ID) == "" {
+			return h.calls[k], "", "missing tool call ID"
+		}
+		if _, duplicate := matches[call.ID]; duplicate {
+			return h.calls[k], "", "duplicate tool call ID"
+		}
+		if h.searchIDs[call.ID] && call.ToolType != "web_search" {
+			return h.calls[k], "", "tool call ID conflicts with web_search_call"
+		}
+		matches[call.ID] = -1
+	}
+
+	missing, results, last := -1, 0, i
+	for j := i + 1; j < len(messages); j++ {
+		result := &messages[j]
+		if result.Role == "user" && !hosted {
+			continue
+		}
+		if result.Role != "tool" {
+			break
+		}
+		results++
+		last = j
+		index := h.results[j]
+		item := &h.items[index]
+		id := result.ToolCallID
+		// An output item's own ID is only a fallback within the current turn.
+		if id == "" && (item.Type == "function_call_output" || item.Type == "custom_tool_call_output") {
+			if _, inTurn := matches[item.ID]; inTurn {
+				id = item.ID
+			}
+		}
+		if id == "" {
+			if missing >= 0 {
+				return h.results[missing], "", "ambiguous tool result: multiple results without matching IDs"
+			}
+			missing = j
+			continue
+		}
+		pos, known := matches[id]
+		if !known {
+			return index, "", "unmatched tool result in the current turn"
+		}
+		if pos != -1 {
+			return index, "", "duplicate tool result"
+		}
+		if h.searchIDs[id] && item.Type == "custom_tool_call_output" {
+			return index, "", "invalid result type for web_search_call"
+		}
+		matches[id] = j
+	}
+	if missing >= 0 {
+		if results != len(matches) || h.noteTurns[i] {
+			return h.results[missing], "", "ambiguous tool result: cannot determine a unique call"
+		}
+		for id, pos := range matches {
+			if pos == -1 {
+				if h.searchIDs[id] {
+					return h.results[missing], "", "web_search_call requires an explicitly linked result"
+				}
+				matches[id] = missing
+				break
+			}
+		}
+	}
+	for k, call := range calls {
+		pos := matches[call.ID]
+		if pos == -1 {
+			if h.searchIDs[call.ID] {
+				return h.calls[k], "", "web_search_call requires a linked result or a completed visible action"
+			}
+			return h.calls[k], "", "missing tool result before the next turn or end of input"
+		}
+		if strict || h.searchIDs[call.ID] {
+			item := &h.items[h.results[pos]]
+			output := item.Output
+			if item.Type == "message" || item.Type == "" {
+				output = item.Content
+			}
+			if !hasResponsesValue(output) {
+				field := ".output"
+				if item.Type == "message" || item.Type == "" {
+					field = ".content"
+				}
+				return h.results[pos], field, "missing tool output"
+			}
+		}
+	}
+	for id, pos := range matches {
+		messages[pos].ToolCallID, messages[pos].Content[0].ID = id, id
+	}
+	if last > i+results {
+		// Keep both relative orders; only buffer users interleaved with results.
+		group := messages[i+1 : last+1]
+		users := make([]public.CanonicalMessage, 0, len(group)-results)
+		tools := group[:0]
+		for _, m := range group {
+			if m.Role == "user" {
+				users = append(users, m)
+			} else {
+				tools = append(tools, m)
+			}
+		}
+		copy(group[len(tools):], users)
+	}
+	return 0, "", ""
 }
 
 // BuildUpstreamRequest 将 Canonical 请求 → Responses API 请求。
@@ -1762,7 +1944,7 @@ func parseResponsesTextContent(raw json.RawMessage) []public.CanonicalContent {
 	return out
 }
 
-func responsesToolResult(messages []public.CanonicalMessage, index int, item responsesItem) public.CanonicalMessage {
+func responsesToolResult(index int, item responsesItem) public.CanonicalMessage {
 	field, raw := "output", item.Output
 	if item.Type == "message" || item.Type == "" {
 		field, raw = "content", item.Content
@@ -1774,7 +1956,7 @@ func responsesToolResult(messages []public.CanonicalMessage, index int, item res
 	}
 	switch item.Type {
 	case "function_call_output", "custom_tool_call_output":
-		msg.ToolCallID = resolveToolResultCallID(messages, item, msg.MediaToolParam != "")
+		msg.ToolCallID = item.CallID
 	case "message", "":
 		msg.ToolCallID = item.ToolCallID
 	default: // Inline result belongs to the call itself.
@@ -1808,76 +1990,11 @@ func parseResponsesToolOutput(raw json.RawMessage) []public.CanonicalContent {
 	return []public.CanonicalContent{{Type: "text", Text: text}}
 }
 
-// resolveToolResultCallID 为工具结果消息确定 tool_call_id。
-//
-// 优先用 item 自带的 call_id；缺失时再尝试 item.id（部分客户端把 call_id 放在
-// id 里），但仅当该 id 确实对应前面的工具调用时才采用。纯文本可回退到最近的
-// 未匹配调用，媒体只能回退到本轮唯一的未匹配调用。
-func resolveToolResultCallID(messages []public.CanonicalMessage, item responsesItem, requireUnique bool) string {
-	if item.CallID != "" {
-		return item.CallID
-	}
-	if requireUnique {
-		// IDs can be reused across turns. Only results after this assistant consume its calls.
-		i := len(messages) - 1
-		for i >= 0 && messages[i].Role == "tool" {
-			i--
-		}
-		if i < 0 || messages[i].Role != "assistant" {
-			return ""
-		}
-		messages = messages[i:]
-	}
-	if item.ID != "" {
-		for _, m := range messages {
-			if m.Role == "assistant" && hasToolCallID(m.ToolCalls, item.ID) {
-				return item.ID
-			}
-		}
-	}
-	// Never guess which parallel call produced a media result.
-	matched := make(map[string]bool, len(messages))
-	for _, m := range messages {
-		if m.Role == "tool" && m.ToolCallID != "" {
-			matched[m.ToolCallID] = true
-		}
-	}
-	for i := len(messages) - 1; i >= 0; i-- {
-		if messages[i].Role != "assistant" {
-			continue
-		}
-		tcs := messages[i].ToolCalls
-		var candidate string
-		for j := len(tcs) - 1; j >= 0; j-- {
-			if id := tcs[j].ID; id != "" && !matched[id] {
-				if !requireUnique {
-					return id
-				}
-				if candidate != "" {
-					return ""
-				}
-				candidate = id
-			}
-		}
-		if requireUnique {
-			return candidate
-		}
-	}
-	return ""
-}
-
 func responsesMessageToCanonical(item responsesItem, cr *public.CanonicalRequest, index int) (public.CanonicalMessage, bool) {
 	cm := public.CanonicalMessage{Role: item.Role}
 	skippedReasoning := false
 	if cm.Role == "" {
 		cm.Role = "user"
-	}
-
-	// Chat 风格 tool 消息：{"role":"tool","tool_call_id":"...","content":"..."}。
-	// 即使 tool_call_id 为空（如 Codex CLI 对不支持的调用生成的 "unsupported call"
-	// 结果），也保留为 tool 消息，由下游 BuildUpstreamRequest 兜底关联 ID。
-	if item.Role == "tool" {
-		return responsesToolResult(cr.Messages, index, item), false
 	}
 
 	for j, p := range parseResponsesContentParts(item.Content) {
@@ -2160,16 +2277,6 @@ func extractResponsesReasoningText(summary json.RawMessage) string {
 func hasThinkingBlock(content []public.CanonicalContent) bool {
 	for _, b := range content {
 		if b.Type == "thinking" {
-			return true
-		}
-	}
-	return false
-}
-
-// hasToolCallID 判断工具调用列表里是否已存在指定 ID 的调用。
-func hasToolCallID(tcs []public.CanonicalToolCall, id string) bool {
-	for _, tc := range tcs {
-		if tc.ID == id {
 			return true
 		}
 	}

@@ -290,14 +290,11 @@ func (c *OpenAIConverter) BuildUpstreamRequest(cr *public.CanonicalRequest) ([]b
 		m := openai.ChatCompletionMessage{Role: role, Name: cm.Name}
 
 		if cm.Role == openai.ChatMessageRoleTool {
-			m.ToolCallID = cm.ToolCallID
-			// 兜底：tool 消息缺少 tool_call_id 时（如 Codex CLI 对不支持的
-			// 工具调用生成的 "unsupported call" 结果），从前面的 assistant
-			// 消息中找一个尚未被 tool 消息匹配的 tool_call.id 来关联。
-			// vLLM 等后端要求 tool 消息必须带 tool_call_id，否则返回 400。
-			if m.ToolCallID == "" {
-				m.ToolCallID = findUnmatchedToolCallID(req.Messages, cm.ToolCallID)
+			// Only the source parser sees the entire tool turn. Never guess from a serialized prefix.
+			if strings.TrimSpace(cm.ToolCallID) == "" {
+				return nil, errors.New("openai: tool result requires a matching call ID")
 			}
+			m.ToolCallID = cm.ToolCallID
 			parts := cm.Content
 			if len(parts) > 0 && parts[0].Type == "tool_result" {
 				parts = parts[0].Content
@@ -387,33 +384,6 @@ func (c *OpenAIConverter) BuildUpstreamRequest(cr *public.CanonicalRequest) ([]b
 	// 思考阶段，提前截断（stop_sequences/max_tokens）时返回空 content。
 	raw = injectExtraFields(raw, cr.Extra, []string{"chat_template_kwargs", "prompt_cache_key", "metadata", "store"})
 	return raw, nil
-}
-
-// findUnmatchedToolCallID 在已构建的消息列表中查找一个 assistant 消息的
-// tool_call.id，该 id 尚未被后续的 tool 消息（tool_call_id）匹配过。
-// 用于兜底处理 Codex CLI 产生的缺少 tool_call_id 的 tool 消息
-// （如 "unsupported call" 结果）。
-func findUnmatchedToolCallID(messages []openai.ChatCompletionMessage, _ string) string {
-	// 收集所有已被 tool 消息匹配的 tool_call_id。
-	matched := make(map[string]bool)
-	for _, m := range messages {
-		if m.Role == openai.ChatMessageRoleTool && m.ToolCallID != "" {
-			matched[m.ToolCallID] = true
-		}
-	}
-	// 从后往前找最近的 assistant 消息中未匹配的 tool_call.id。
-	for i := len(messages) - 1; i >= 0; i-- {
-		m := messages[i]
-		if m.Role != openai.ChatMessageRoleAssistant {
-			continue
-		}
-		for _, tc := range m.ToolCalls {
-			if tc.ID != "" && !matched[tc.ID] {
-				return tc.ID
-			}
-		}
-	}
-	return ""
 }
 
 // ensureRequiredMessageContent 在序列化后的 Chat 请求 JSON 中，为缺失或为 null
