@@ -1,75 +1,151 @@
-// api/user_handlers/register.go
 package user_handlers
 
 import (
+	"crypto/rand"
+	"crypto/subtle"
 	"fmt"
 	"log"
-	"math/rand"
+	"math/big"
 	"net/http"
-	"star-fire/internal/models"
-	"star-fire/pkg/utils"
+	"strings"
 	"sync"
 	"time"
+
+	"star-fire/internal/models"
+	"star-fire/pkg/utils"
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
 )
 
-// 存储验证码（生产环境建议使用Redis）
-var (
-	codeStore = make(map[string]codeInfo)
-	codeMutex sync.Mutex
+const (
+	registerCode = "register"
+	resetCode    = "reset-password"
+	codeLifetime = 10 * time.Minute
 )
+
+type codeKey struct {
+	email, purpose string
+}
 
 type codeInfo struct {
 	code      string
 	expiresAt time.Time
+	attempts  int
+	userID    string
+	email     string
+	version   uint64
 }
 
 type UserHandler struct {
-	server *models.Server
+	server    *models.Server
+	sendMail  func(to, subject, body string) error
+	codeMutex sync.Mutex
+	codes     map[codeKey]*codeInfo
 }
 
 func NewUserHandler(server *models.Server) *UserHandler {
 	return &UserHandler{
 		server: server,
+		codes:  make(map[codeKey]*codeInfo),
+		sendMail: func(to, subject, body string) error {
+			m := server.MailService
+			if m == nil {
+				return fmt.Errorf("mail service unavailable")
+			}
+			return utils.SendEmail(to, subject, body, m.FromAddress, m.SMTPServer, m.SMTPUsername, m.SMTPPassword, m.SMTPPort)
+		},
 	}
 }
 
-// SendVerificationCode 发送验证码
+func (uh *UserHandler) consumeCode(key codeKey, code string) *codeInfo {
+	uh.codeMutex.Lock()
+	defer uh.codeMutex.Unlock()
+	entry := uh.codes[key]
+	if entry == nil || entry.code == "" || entry.attempts >= 5 || !time.Now().Before(entry.expiresAt) {
+		return nil
+	}
+	if subtle.ConstantTimeCompare([]byte(entry.code), []byte(code)) != 1 {
+		entry.attempts++
+		return nil
+	}
+	delete(uh.codes, key)
+	return entry
+}
+
 func (uh *UserHandler) SendVerificationCode(c *gin.Context) {
 	var req struct {
-		Email string `json:"email" binding:"required,email"`
+		Email   string `json:"email" binding:"required,email"`
+		Purpose string `json:"purpose" binding:"omitempty,oneof=register reset-password"`
 	}
-
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "请提供有效的邮箱地址"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "邮箱地址或验证码用途无效"})
 		return
 	}
-
-	// 生成6位验证码
-	code := fmt.Sprintf("%06d", rand.Intn(1000000))
-
-	// 存储验证码(10分钟有效期)
-	codeMutex.Lock()
-	codeStore[req.Email] = codeInfo{
-		code:      code,
-		expiresAt: time.Now().Add(10 * time.Minute),
+	if req.Purpose == "" {
+		req.Purpose = registerCode
 	}
-	codeMutex.Unlock()
-
-	// 发送邮件
-	subject := "星火算力计划 - 注册验证码"
-	body := fmt.Sprintf("<p>您好，</p><p>您的注册验证码是：<strong>%s</strong></p><p>验证码有效期为10分钟。</p>", code)
-
-	if err := utils.SendEmail(req.Email, subject, body, uh.server.MailService.FromAddress,
-		uh.server.MailService.SMTPServer, uh.server.MailService.SMTPUsername, uh.server.MailService.SMTPPassword,
-		uh.server.MailService.SMTPPort); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "发送验证码失败:" + err.Error()})
+	key := codeKey{req.Email, req.Purpose}
+	label := "注册"
+	success := gin.H{"message": "验证码已发送"}
+	entry := &codeInfo{email: req.Email}
+	if req.Purpose == resetCode {
+		label = "重置密码"
+		success = gin.H{"message": "如该邮箱已注册，重置密码验证码将发送至您的邮箱"}
+		user, err := uh.server.UserDB.PasswordResetUser(req.Email)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "发送验证码失败"})
+			return
+		}
+		if user == nil {
+			c.JSON(http.StatusOK, success)
+			return
+		}
+		key.email = strings.ToLower(user.Email)
+		entry.userID, entry.email, entry.version = user.ID, user.Email, user.SessionVersion
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(1000000))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "生成验证码失败"})
 		return
 	}
+	code := fmt.Sprintf("%06d", n.Int64())
+	now := time.Now()
+	entry.expiresAt = now.Add(codeLifetime)
+	uh.codeMutex.Lock()
+	for k, previous := range uh.codes {
+		if !now.Before(previous.expiresAt) {
+			delete(uh.codes, k)
+		}
+	}
+	previous := uh.codes[key]
+	if req.Purpose == resetCode && previous != nil && previous.userID == entry.userID &&
+		previous.version == entry.version && previous.expiresAt.Sub(now) > codeLifetime-time.Minute {
+		uh.codeMutex.Unlock()
+		c.JSON(http.StatusOK, success)
+		return
+	}
+	// Reserve the slot during SMTP delivery, but only activate the latest successful send.
+	uh.codes[key] = entry
+	uh.codeMutex.Unlock()
 
-	c.JSON(http.StatusOK, gin.H{"message": "验证码已发送"})
+	subject := "星火算力计划 - " + label + "验证码"
+	body := fmt.Sprintf("<p>您好，</p><p>您的%s验证码是：<strong>%s</strong></p><p>验证码有效期为10分钟，请勿向他人透露。</p>", label, code)
+	err = uh.sendMail(entry.email, subject, body)
+	uh.codeMutex.Lock()
+	if uh.codes[key] == entry {
+		if err == nil {
+			entry.code = code
+		} else {
+			delete(uh.codes, key)
+		}
+	}
+	uh.codeMutex.Unlock()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "发送验证码失败"})
+		return
+	}
+	c.JSON(http.StatusOK, success)
 }
 
 // Register 用户注册
@@ -86,16 +162,7 @@ func (uh *UserHandler) Register(c *gin.Context, server *models.Server) {
 		return
 	}
 
-	// 验证码校验
-	codeMutex.Lock()
-	codeInfo, exists := codeStore[req.Email]
-	valid := exists && codeInfo.code == req.Code && time.Now().Before(codeInfo.expiresAt)
-	if valid {
-		delete(codeStore, req.Email) // 使用后删除验证码
-	}
-	codeMutex.Unlock()
-
-	if !valid {
+	if uh.consumeCode(codeKey{req.Email, registerCode}, req.Code) == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "验证码无效或已过期"})
 		return
 	}
@@ -113,7 +180,6 @@ func (uh *UserHandler) Register(c *gin.Context, server *models.Server) {
 	}
 
 	// 加密密码
-	fmt.Println("req===", req, "req.Password===", req.Password)
 	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "密码加密失败"})

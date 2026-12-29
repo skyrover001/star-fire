@@ -149,14 +149,8 @@ const buttonText = computed(() => {
 const sendEmailCode = async (email: string) => {
   sendingCode.value = true;
   try {
-    const response = await sendEmailCodeApi({ email });
+    await sendEmailCodeApi({ email });
     message.success($t('page.auth.verificationCodeSent'));
-    
-    // 开发环境可能会返回验证码，便于测试
-    if (import.meta.env.DEV && response.code) {
-      console.log('验证码:', response.code);
-      message.info(`${$t('page.auth.verificationCode')}: ${response.code}`);
-    }
   } catch (error: any) {
     message.error(error.message || $t('page.auth.sendCodeFailed'));
     throw error;
@@ -202,7 +196,7 @@ const completeRegistration = async (values: any) => {
     const emailParts = registrationData.email.split('@');
     const username = emailParts[0] || 'user'; // 使用邮箱前缀作为用户名
     
-    const response = await registerApi({
+    await registerApi({
       username,
       email: registrationData.email,
       password: values.password,
@@ -210,7 +204,6 @@ const completeRegistration = async (values: any) => {
     });
     
     message.success($t('page.auth.accountCreated'));
-    console.log('register success:', response);
     
     // 注册成功后跳转到登录页面
     setTimeout(() => {
@@ -218,7 +211,6 @@ const completeRegistration = async (values: any) => {
     }, 2000);
   } catch (error: any) {
     message.error(error.message || $t('page.auth.registrationFailed'));
-    console.error('register error:', error);
     throw error;
   }
 };

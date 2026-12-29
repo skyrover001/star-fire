@@ -1,12 +1,43 @@
 package models
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
+
+func TestPublicHomepageStatsEmptyListsAreJSONArrays(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	usageDB := NewTokenUsageDB(db)
+	stats, err := usageDB.GetPublicHomepageStats(NewClientDB(db), NewUserDB(db))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if stats.ModelStats == nil || stats.DailyTrend == nil || stats.ModelRank == nil || stats.ContributorRank == nil {
+		t.Fatalf("homepage lists must be non-nil: %+v", stats)
+	}
+
+	body, err := json.Marshal(stats)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"model_stats", "daily_trend", "model_rank", "contributor_rank"} {
+		if string(fields[field]) != "[]" {
+			t.Fatalf("%s = %s, want []", field, fields[field])
+		}
+	}
+}
 
 func TestUsageSupplySeparation(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})

@@ -18,8 +18,21 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/sashabaranov/go-openai"
 
+	"star-fire/client/internal/inference"
 	"star-fire/pkg/public"
 )
+
+func TestSupportsEmbeddingSearchModels(t *testing.T) {
+	for name, want := range map[string]bool{
+		"gpt-4o-search-preview": false, "deep-research": false,
+		"text-search-ada-query-001": true, "code-search-babbage-code-001": true,
+	} {
+		e := Engine{modelList: []openai.Model{{ID: name}}}
+		if got := e.SupportsEmbedding(name); got != want {
+			t.Errorf("SupportsEmbedding(%q) = %t, want %t", name, got, want)
+		}
+	}
+}
 
 func TestModelRefreshDuringDispatch(t *testing.T) {
 	var revision atomic.Int32
@@ -67,8 +80,12 @@ func runNodeStream(t *testing.T, req public.ExtendedChatRequest, chat http.Handl
 	if err != nil {
 		t.Fatal(err)
 	}
+	return collectInferenceFrames(t, ctx, "node-test", engine, req)
+}
 
-	deadline, _ := ctx.Deadline()
+func collectInferenceFrames(t *testing.T, ctx context.Context, fp string, engine inference.Engine, req public.ExtendedChatRequest) ([]public.WSMessage, error) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
 	var frames []public.WSMessage
 	received := make(chan struct{})
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -89,7 +106,7 @@ func runNodeStream(t *testing.T, req public.ExtendedChatRequest, chat http.Handl
 				}
 				return
 			}
-			if frame.FingerPrint != "node-test" {
+			if frame.FingerPrint != fp {
 				t.Errorf("unexpected fingerprint %q", frame.FingerPrint)
 			}
 			frames = append(frames, frame)
@@ -102,7 +119,7 @@ func runNodeStream(t *testing.T, req public.ExtendedChatRequest, chat http.Handl
 	}
 	defer node.Close()
 	_ = node.SetWriteDeadline(deadline)
-	err = engine.HandleChat(ctx, "node-test", &req, node)
+	err = engine.HandleChat(ctx, fp, &req, node)
 	closeFrame := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")
 	if closeErr := node.WriteControl(websocket.CloseMessage, closeFrame, deadline); closeErr != nil {
 		t.Error(closeErr)
@@ -257,6 +274,19 @@ func TestNodeStreamFailure(t *testing.T) {
 			}
 			checkNodeFrames(t, frames, []string{tt.chunk}, public.MODEL_ERROR, err.Error())
 		})
+	}
+}
+
+func TestNodeSDKCacheMeasurement(t *testing.T) {
+	for _, details := range []string{`{"audio_tokens":2}`, `{"cached_tokens":null}`, `{"cached_tokens":0}`} {
+		body := `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11,"prompt_tokens_details":` + details + `}}`
+		req := public.ExtendedChatRequest{ChatCompletionRequest: openai.ChatCompletionRequest{Model: "gpt-4o"}}
+		frames, err := runNodeStream(t, req, func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, body) })
+		if err != nil || len(frames) != 2 || frames[0].Type != public.MESSAGE || frames[1].Type != public.CLOSE {
+			t.Fatalf("unexpected SDK frames: %+v, %v", frames, err)
+		}
+		usage := frames[0].Content.(map[string]any)["usage"].(map[string]any)
+		checkJSON(t, usage["prompt_tokens_details"], details)
 	}
 }
 

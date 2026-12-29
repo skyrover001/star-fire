@@ -32,12 +32,10 @@ export const useAuthStore = defineStore('auth', () => {
     let userInfo: null | UserInfo = null;
     try {
       loginLoading.value = true;
-      const { token, user, expires_in } = await loginApi(params as any);
-      console.log('authLogin', params, 'token:', token, 'user:', user, 'expires_in:', expires_in);
+      const { token, user } = await loginApi(params as any);
 
       // 如果成功获取到 accessToken
       if (token) {
-        console.log('登录成功','token:', token, 'user:', user, 'expires_in:', expires_in);
         accessStore.setAccessToken(token);
 
         // 获取用户信息并存储到 accessStore 中
@@ -103,6 +101,10 @@ export const useAuthStore = defineStore('auth', () => {
     } catch {
       // 不做任何处理
     }
+    await clearSession(redirect);
+  }
+
+  async function clearSession(redirect = false) {
     resetAllStores();
     accessStore.setLoginExpired(false);
 
@@ -146,6 +148,7 @@ export const useAuthStore = defineStore('auth', () => {
   return {
     $reset,
     authLogin,
+    clearSession,
     fetchUserInfo,
     loginLoading,
     logout,

@@ -27,33 +27,28 @@ MaaS层个人算力服务平台
 
 Star-fire提供了丰富的功能:
 
-1. 本地大模型一键接入star-fire云服务，向所有注册用户提供openAI api标准的大模型API服务
-2. 支持推理引擎、模型自动发现，实时注册，支持代理模式，转发模型服务
+1. 本地大模型一键接入star-fire云服务，向所有注册用户提供openAI chat、responses和anthropic messages标准的大模型API服务
+2. 支持推理引擎、模型自动发现，实时注册，支持代理模式，转发模型服务，支持稳定直连后端，直连后端与贡献者同时路由
 3. 支持按模型进行负载均衡，支持stream格式对话
-4. 支持用户登录、注册、token管理
+4. 支持用户登录、注册、token管理，贡献者会员，使用者会员等级设置
 5. 支持按用户、模型、对话对tokens进行统计计费
-6. 支持多模态模型(图生文)
-7. 支持embedding模型
-8. 支持模型广场，用户可以选择自己喜欢的模型进行使用
-9. 支持收益统计，用户可以查看自己分享模型的收益情况
-10. 支持用户使用统计，用户可以查看自己使用模型的情况
-11. 支持tools调用
-12. 支持自定义价格（上下限），平台可设置客户端能设置的价格上下限
-13. 支持命令行客户端通过配置文件为每个模型单独设置价格
+6. 支持多模态模型(图生文)\支持embedding模型
+7. 支持模型广场，用户可以选择自己喜欢的模型进行使用
+8. 支持收益统计，用户可以查看自己分享模型的收益情况
+9. 支持用户使用统计，用户可以查看自己使用模型的情况
+10. 支持贡献者自定义贡献模型的价格，支持使用者设置模型的价格上限，平台自动最优服务端并提供亲和性和前缀缓存命中智能路由
 
 ## TODO
 1. 支持更多推理引擎 vllm、llama.cpp、sglang
-2. 支持按模型价格进行负载均衡
-3. 支持按客户端负载情况进行负载均衡
-4. 支持收益的PC客户端实时提醒
+2. 客户端优化，轻量级和更优化
+3. 模型市场优化，计费，限流等
+4. 支持多模态和视频流推理（direct模式）
 5. 支持服务QoS
 
 ## inference支持
 目前支持的推理引擎有：
 1. ollama
 2. proxy(代理模式)
-3. llama.cpp(开发中)
-4. vllm(开发中)
 
 ## 使用方法
 
@@ -110,7 +105,7 @@ make install 进行编译安装，完成后，可在build目录下找到server�
 
        （linux）： ./starfire -host {host} -token {register token} -config ./config.json
 
-   (4) 本地使用ollama 运行模型，或使用proxy方式代理第三方模型，客户端会自动将模型信息推送到server端，准备提供服务 
+   (4) 本地使用ollama 运行模型，或使用proxy方式代理第三方模型，客户端会自动将模型信息推送到server端，准备提供服务, 获取实时收益
 
    (5) 可以在我的收益页面查看自己所有提供模型的收益情况
 
@@ -123,22 +118,41 @@ make install 进行编译安装，完成后，可在build目录下找到server�
      "host": "https://starfire.example.com",
      "token": "your-registration-token",
      "model_mode": "proxy",
-     "proxy_backends": [
-       { "name": "upstream", "base_url": "https://proxy.example.com/v1", "api_key": "your-proxy-key", "enabled": true }
+     "ollama_num_parallel": 1,
+     "proxy_backends": [  
+      { 
+        "name": "upstream", 
+        "base_url": "https://proxy.example.com/v1",  
+        "api_key": "your-proxy-key", 
+          "formats": [
+          "openai-chat",
+          "openai-responses"
+        ],
+        "enabled": true
+      }
      ],
      "registered_models": ["DeepSeek-V4", "GLM-5.2"],
      "ippm": "3.8",
      "oppm": "8.3",
+     "cippm": "0.5",
      "model_prices": {
-       "DeepSeek-V4": { "engine": "openai", "ippm": "2.99", "oppm": "14.99", "cippm": "0.3" },
-       "GLM-5.2": { "engine": "openai", "ippm": "3.99", "oppm": "19.99", "cippm": "0.4" }
+       "DeepSeek-V4": { 
+        "ippm": "2.99", 
+        "oppm": "14.99", 
+        "cippm": "0.3"
+      },
+       "GLM-5.2": { 
+        "ippm": "3.99", 
+        "oppm": "19.99", 
+        "cippm": "0.4" 
+      }
      }
    }
    ```
 
    Linux 纯 Go 节点可用 `./starfire -config ./config.json -port 0` 启动，`-port 0` 关闭桌面连接。`model_mode: "proxy"` 默认只连接启用的代理。要同时使用 Ollama，可设置 `"openai_only": false`。`registered_models` 填写代理 `/v1/models` 返回的模型 ID。
 
-   `-openai-key`、`-openai-url`、`OPENAI_API_KEY` 或 `OPENAI_API_BASE` 会让节点改用单一后端。要使用文件中的 `proxy_backends`，请省略这两个参数，并在启动节点的环境中取消这两个环境变量。
+   节点只使用配置文件中启用的代理后端。请在 `proxy_backends` 中为每个后端填写 `base_url` 和 `api_key`。
 
    价格优先级（从高到低）：命令行参数 > 环境变量 > 配置文件。未在 `model_prices` 中配置的模型使用顶层 `ippm/oppm` 或默认价格。
 
@@ -150,4 +164,4 @@ make install 进行编译安装，完成后，可在build目录下找到server�
 5. 可以在我的使用页面查看自己使用模型的情况
 
 ### 体验地址
-http://43.142.192.254
+http://120.46.145.3/#/home

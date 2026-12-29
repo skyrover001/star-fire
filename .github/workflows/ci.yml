@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   pull_request:
     branches: [main, master, dev]
   push:
@@ -34,3 +35,48 @@ jobs:
 
       - name: Run tests
         run: go test -v -race -cover ./...
+
+  chat-failover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: chat-test-${{ github.run_id }}-${{ github.run_attempt }}
+          MYSQL_ROOT_HOST: "%"
+        ports:
+          - 127.0.0.1::3306
+        options: >-
+          --health-cmd="mysqladmin ping --host=127.0.0.1 --silent"
+          --health-interval=5s --health-timeout=3s --health-retries=24
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+
+      - name: Unified affinity across chat turns
+        run: |
+          go test -race -count=1 -timeout=20m -tags=failover_e2e -run '^TestUnifiedAffinity' -json ./client/internal/client |
+            python3 .github/scripts/check-chat-tests.py affinity
+
+      - name: SQLite chat failover E2E with race detector
+        run: |
+          go test -race -count=1 -timeout=20m -tags=failover_e2e -run '^TestFailoverE2E' -json ./client/internal/client |
+            python3 .github/scripts/check-chat-tests.py e2e
+
+      - name: MySQL chat routing, price, isolation and settlement contracts
+        env:
+          TEST_MYSQL_DSN: root:chat-test-${{ github.run_id }}-${{ github.run_attempt }}@tcp(127.0.0.1:${{ job.services.mysql.ports['3306'] }})/?parseTime=true
+        run: |
+          for found in false true; do
+            echo "MySQL clientFoundRows=$found"
+            export STARFIRE_CHAT_TEST_MYSQL_DSN="${TEST_MYSQL_DSN}&clientFoundRows=$found"
+            go test -race -count=1 -timeout=5m -json -run '^Test(ChatGatewayIdentityIndexes|ChatPriceCap|ChatRoutingMetrics|ChatScoringIncomeWindow|ChatFingerprintWrites|ChatIncomeAggregation|ChatMembershipCapacity|ChatReservationRechecksAfterMemberRead|Failover(SharedProbeLease|ProbeReleaseAndFailure|DiscoveryKeepsInferenceIsolation)|SettleChatOnce|ChatSettlement)' ./internal/models |
+              python3 .github/scripts/check-chat-tests.py mysql
+          done

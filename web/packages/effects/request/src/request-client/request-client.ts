@@ -142,11 +142,6 @@ class RequestClient {
       });
       return response as T;
     } catch (error: any) {
-      console.error('Request error:', error);
-      if (error.response) {
-        console.error('Response status:', error.response.status);
-        console.error('Response data:', error.response.data);
-      }
       throw error.response ? error.response.data : error;
     }
   }

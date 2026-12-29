@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/sashabaranov/go-openai"
 	"gorm.io/gorm"
 )
@@ -30,7 +31,7 @@ type MailService struct {
 }
 
 type Server struct {
-	clientsMu    sync.Mutex
+	clientsMu    sync.RWMutex
 	clients      atomic.Value       // stores map[string]map[string]*Client
 	nodes        map[string]*Client // current control connection, including nodes with no models
 	clientSaveMu sync.Mutex
@@ -61,6 +62,8 @@ type Server struct {
 	// Direct 固定后端注册表（model name → backends，同一 backend 可出现在多个 model 桶）
 	directBackendsMu sync.RWMutex
 	directBackends   map[string][]*DirectBackend
+	directPools      map[string]*int32
+	ChatHealth       ChatHealthStore
 
 	// P2: 会话亲和存储（nil = 未开启）
 	Affinity AffinityStore
@@ -102,6 +105,9 @@ func NewServer() *Server {
 	systemConfigDB := NewSystemConfigDB(gormDB)
 	notificationDB := NewNotificationDB(gormDB)
 	directBackendDB := NewDirectBackendDB(gormDB)
+	if err := gormDB.AutoMigrate(&ChatIsolation{}); err != nil {
+		log.Printf("chat isolation schema unavailable: %v", err)
+	}
 
 	// 初始化默认用户
 	err = userDB.InitDefaultUsers()
@@ -177,7 +183,7 @@ func NewServer() *Server {
 }
 
 // runAffinityStatsLogger 每分钟打印亲和聚合计数（单行，不刷屏）。
-// 计数为上一分钟增量：命中/回迁/逐出/实测失效删除 + 当前条目数。
+// hits 为查表命中；successful_hits 为统一亲和原绑定完整成功，两者均为上一分钟增量。
 func (s *Server) runAffinityStatsLogger() {
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
@@ -186,8 +192,9 @@ func (s *Server) runAffinityStatsLogger() {
 			return
 		}
 		st := s.Affinity.Stats()
-		log.Printf("[affinity] entries=%d hits=%d rebinds=%d evictions=%d miss_deletes=%d",
-			s.Affinity.Len(), st.Hits, st.Rebinds, st.Evictions, st.MissDeletes)
+		log.Printf("[affinity] entries=%d hits=%d rebinds=%d evictions=%d miss_deletes=%d successful_hits=%d temporary_fallbacks=%d recoveries=%d promotions=%d",
+			s.Affinity.Len(), st.Hits, st.Rebinds, st.Evictions, st.MissDeletes,
+			st.SuccessfulHits, st.TemporaryFallbacks, st.Recoveries, st.Promotions)
 	}
 }
 
@@ -326,17 +333,9 @@ func (s *Server) notifyLatencyExceeded(c *Client, model string) {
 	}
 }
 
-// priceEligible returns a Predicate that passes only clients whose model price is within
-// the user-configured caps. math.MaxFloat64 caps mean "no restriction".
-func priceEligible(maxIPPM, maxOPPM float64) Predicate {
-	return func(c *Client, model string) bool {
-		for _, m := range c.ModelsSnapshot() {
-			if m.Name == model {
-				return m.IPPM <= maxIPPM && m.OPPM <= maxOPPM
-			}
-		}
-		return false
-	}
+func (p *ChatSelection) eligibleOffer(c *Client, model string) bool {
+	m := c.ModelSnapshot(model)
+	return validChatModel(m) && p.Cap.Allows(ChatPrice{m.IPPM, m.OPPM, m.CIPPM})
 }
 
 // The predicate is a hint for selection. ReserveClient enforces the limit at dispatch.
@@ -355,34 +354,42 @@ func (s *Server) effectiveMaxConnections(c *Client) int {
 	if c == nil {
 		return 0
 	}
-	return c.effectivePoolLimit(s.contributorPoolLimit(c))
+	return c.effectivePoolLimit(s.contributorPoolLimit(c, nil))
 }
 
-func (s *Server) contributorPoolLimit(c *Client) int {
-	// 实时查询该 client 所属用户的贡献者会员等级（过期自动降为普通）
+func (s *Server) contributorPoolLimit(c *Client, metrics *chatMetrics) int {
 	membership := MembershipNormal
 	if c.UserID != "" && s.UserDB != nil {
-		membership = s.UserDB.GetEffectiveContributorMembership(c.UserID)
+		membership = contributorMembership(metrics.query(s.UserDB.db), c.UserID)
+		// A downgrade can reject this reservation. Re-rank all of this owner's
+		// nodes with the fresh entitlement on the next scan.
+		if metrics != nil && metrics.members != nil {
+			metrics.members[c.UserID] = membership
+		}
 	}
 	return GetMaxConnections(membership)
 }
 
 // ReserveClient rechecks the model and reserves a shared chat/embedding slot on the exact connection.
 func (s *Server) ReserveClient(c *Client, model string) *public.Model {
-	return s.reserveClient(c, model, nil)
+	return s.reserveClient(c, model, nil, nil)
 }
 
 func (s *Server) ReserveEmbeddingClient(c *Client, model string) *public.Model {
-	return s.reserveClient(c, model, isEmbeddingInventoryModel)
+	return s.reserveClient(c, model, nil, isEmbeddingInventoryModel)
 }
 
-func (s *Server) reserveClient(c *Client, model string, accepts func(*public.Model) bool) *public.Model {
+func (s *Server) reserveClient(c *Client, model string, metrics *chatMetrics, accepts func(*public.Model) bool) *public.Model {
 	if c == nil {
 		return nil
 	}
-	entitlement := s.contributorPoolLimit(c)
-	s.clientsMu.Lock()
-	defer s.clientsMu.Unlock()
+	entitlement := s.contributorPoolLimit(c, metrics)
+	if metrics != nil && metrics.ctx != nil && metrics.ctx.Err() != nil {
+		return nil
+	}
+	// Inventory must stay fixed, but tryReserve serializes slots per node.
+	s.clientsMu.RLock()
+	defer s.clientsMu.RUnlock()
 	if s.GetClientByModel(model, c.ID) != c || !clientOnline(c) ||
 		(configs.Config.LBCooldownEnabled && c.InCooldown()) {
 		return nil
@@ -451,44 +458,24 @@ func minStabilityPredicate(minStability float64) Predicate {
 // minScore>0 时在 Predicate 阶段后按 perfScore 过滤（balanced 模式）；
 // extraPredicates 为调用方追加的额外 Predicate（如容忍度）。
 func (s *Server) loadBalanceExcluding(model, userID string, excludeIDs map[string]bool, minScore float64, extraPredicates []Predicate) *Client {
-	eligible := s.eligibleClients(model, userID, excludeIDs, extraPredicates)
+	return s.selectCommunity(s.cachedSelection(model, userID), excludeIDs, minScore, extraPredicates)
+}
+
+func (s *Server) selectCommunity(p ChatSelection, exclude map[string]bool, minScore float64, predicates []Predicate) *Client {
+	eligible := s.eligibleClients(p, exclude, minScore, predicates)
 	if len(eligible) == 0 {
 		return nil
 	}
-
-	// P1-M2 balanced：按 perfScore 下限过滤。
-	if minScore > 0 {
-		var filtered []*Client
-		for _, c := range eligible {
-			if s.perfScore(c) >= minScore {
-				filtered = append(filtered, c)
-			}
-		}
-		eligible = filtered
-		if len(eligible) == 0 {
-			log.Println("no client meets balanced min score for model:", model)
-			return nil
-		}
-	}
-
-	// P2: HRW 偏好子集（Rendezvous hashing）——同一用户偏好子集稳定，client 上下线只影响其哈希邻域。
 	if n := configs.Config.LBHRWSubsetSize; n > 0 && len(eligible) > n {
-		eligible = hrwSubset(userID, eligible, n)
+		eligible = hrwSubset(p.UserID, eligible, n)
 	}
-
-	// Score phase: currently implicit in the pick algorithm (future: weighted scoring).
-	// Pick phase.
-	return s.pick(model, eligible)
+	return s.pick(p.Model, eligible, p.metrics)
 }
 
 // eligibleClients 执行 LoadBalance 的 Predicate 阶段，返回合格 client 列表（不 pick）。
 // 处理：排除、冷却隔离、健康检查（含死连接清理）、价格帽、连接上限、额外 Predicate。
-func (s *Server) eligibleClients(model, userID string, excludeIDs map[string]bool, extraPredicates []Predicate) []*Client {
-	// Resolve price cap (math.MaxFloat64 = no cap configured, i.e. unlimited).
-	maxIPPM, maxOPPM := math.MaxFloat64, math.MaxFloat64
-	if s.UserPriceCapDB != nil && userID != "" {
-		maxIPPM, maxOPPM, _ = s.UserPriceCapDB.GetPriceCap(userID, model)
-	}
+func (s *Server) eligibleClients(p ChatSelection, excludeIDs map[string]bool, minScore float64, extraPredicates []Predicate) []*Client {
+	model := p.Model
 
 	// Load the immutable snapshot (lock-free).
 	allClients := s.clients.Load().(map[string]map[string]*Client)
@@ -497,8 +484,6 @@ func (s *Server) eligibleClients(model, userID string, excludeIDs map[string]boo
 	// Predicate phase.
 	// Connection teardown and model updates remove entries from the registry.
 	// Additional predicates (price, capacity, geo …) are applied to the survivors.
-	extraPredicates = append([]Predicate{priceEligible(maxIPPM, maxOPPM), s.connectionLimitEligible}, extraPredicates...)
-
 	var eligible []*Client
 	for id, c := range snapshot {
 		if excludeIDs != nil && excludeIDs[id] {
@@ -514,6 +499,9 @@ func (s *Server) eligibleClients(model, userID string, excludeIDs map[string]boo
 			}
 			continue
 		}
+		if !p.eligibleOffer(c, model) {
+			continue
+		}
 		pass := true
 		for _, pred := range extraPredicates {
 			if !pred(c, model) {
@@ -526,6 +514,7 @@ func (s *Server) eligibleClients(model, userID string, excludeIDs map[string]boo
 		}
 	}
 
+	eligible = p.metrics.available(s, eligible, minScore)
 	if len(eligible) == 0 {
 		// 调试日志：区分「模型没有任何众包 client 注册」与「有注册但全被过滤」
 		registered := 0
@@ -570,22 +559,64 @@ func hrwSubset(userID string, eligible []*Client, n int) []*Client {
 	return out
 }
 
+// A tier-bound request can rank a mixed-price Personal pool twice: first to
+// establish the price, then within that price. Reuse the same turn or lottery.
+type chatNodeDraw struct {
+	turn    *int
+	samples map[*Client]float64
+}
+
+func (d *chatNodeDraw) sample(c *Client) float64 {
+	if d == nil {
+		return rand.Float64()
+	}
+	if d.samples == nil {
+		d.samples = make(map[*Client]float64)
+	}
+	if v, ok := d.samples[c]; ok {
+		return v
+	}
+	v := rand.Float64()
+	d.samples[c] = v // nil is the final lottery, other keys are per-node jitter.
+	return v
+}
+
 // pick selects one client from eligible using the configured load-balance algorithm.
-func (s *Server) pick(model string, eligible []*Client) *Client {
+func (s *Server) pick(model string, eligible []*Client, metrics *chatMetrics) *Client {
+	return s.pickWithDraw(model, eligible, metrics, nil)
+}
+
+func (s *Server) pickRoundRobin(model string, eligible []*Client, preview bool, draw *chatNodeDraw) *Client {
+	sort.Slice(eligible, func(i, j int) bool { return eligible[i].ID < eligible[j].ID })
+	if draw != nil && draw.turn != nil {
+		return eligible[*draw.turn%len(eligible)]
+	}
+	var index int
+	if preview {
+		s.clientRBMu.RLock()
+		index = s.clientRoundRobinIndex[model] % len(eligible)
+		s.clientRBMu.RUnlock()
+	} else {
+		s.clientRBMu.Lock()
+		index = s.clientRoundRobinIndex[model] % len(eligible)
+		s.clientRoundRobinIndex[model] = index + 1
+		s.clientRBMu.Unlock()
+	}
+	if draw != nil {
+		draw.turn = &index
+	}
+	return eligible[index]
+}
+
+func (s *Server) pickWithDraw(model string, eligible []*Client, metrics *chatMetrics, draw *chatNodeDraw) *Client {
 	switch s.LoadBalanceAlgorithm {
 	case "round-robin":
-		// Sort by ID for a stable, deterministic order across goroutines.
-		sort.Slice(eligible, func(i, j int) bool { return eligible[i].ID < eligible[j].ID })
-		s.clientRBMu.Lock()
-		defer s.clientRBMu.Unlock()
-		if _, exists := s.clientRoundRobinIndex[model]; !exists {
-			s.clientRoundRobinIndex[model] = 0
-		}
-		index := s.clientRoundRobinIndex[model] % len(eligible)
-		s.clientRoundRobinIndex[model] = index + 1
-		return eligible[index]
+		return s.pickRoundRobin(model, eligible, false, draw)
 
 	case "random":
+		if draw != nil {
+			return eligible[int(draw.sample(nil)*float64(len(eligible)))]
+		}
 		return eligible[rand.Intn(len(eligible))]
 
 	case "min-conn":
@@ -600,7 +631,7 @@ func (s *Server) pick(model string, eligible []*Client) *Client {
 		return best
 
 	case "smart":
-		return s.pickSmart(model, eligible)
+		return s.pickSmartWithDraw(model, eligible, metrics, draw)
 	}
 	log.Println("unknown load balance algorithm:", s.LoadBalanceAlgorithm)
 	return nil
@@ -738,47 +769,26 @@ func bandwidthScore(bandwidthMbps float64) float64 {
 
 // perfScore 计算单个 client 的性能综合评分（阶段1，不含会员等级）。
 func (s *Server) perfScore(c *Client) float64 {
-	wCap, wLat, wFail, wStab, wServ, wBw := s.smartWeights()
+	var metrics chatMetrics
+	metrics.loadMembers(s, []*Client{c})
+	metrics.loadHistory(s, []*Client{c})
+	return metrics.score(s, c)
+}
 
-	// 会员等级（仅用于获取连接数上限，不参与性能评分）
-	maxConn := s.effectiveMaxConnections(c)
-
-	// 在线稳定性 / 服务等级
-	var stabS, servS float64
-	if configs.Config.LBScoreOffline {
-		// 离线模式：读缓存分（ScoreRefresher 后台刷新）；未初始化用中性值，避免新 client 被判死刑
-		var ok bool
-		stabS, servS, ok = c.CachedScores()
-		if !ok {
-			neutral := configs.Config.LBNeutralScore
-			if neutral <= 0 || neutral > 1 {
-				neutral = 0.5
-			}
-			stabS, servS = neutral, neutral
+func (s *Server) cachedPerfScore(c *Client, maxConn int) float64 {
+	stab, serv, ok := c.CachedScores()
+	if !ok {
+		neutral := configs.Config.LBNeutralScore
+		if neutral <= 0 || neutral > 1 {
+			neutral = 0.5
 		}
-	} else {
-		// 现行为：热路径 DB 查询（从 ClientStatsDB 读取）
-		var totalOnlineSec, disconnectCount int64
-		if s.ClientStatsDB != nil {
-			if stats, err := s.ClientStatsDB.GetStats(c.ID); err == nil && stats != nil {
-				totalOnlineSec = stats.TotalOnlineSeconds
-				disconnectCount = stats.DisconnectCount
-			}
-		}
-
-		// 服务等级：历史贡献 token（从 TokenUsageDB 聚合）
-		var totalTokens int64
-		if s.TokenUsageDB != nil {
-			usages, err := s.TokenUsageDB.GetIncomeTokenUsage([]string{c.ID}, time.Time{}, time.Now())
-			if err == nil {
-				for _, u := range usages {
-					totalTokens += int64(u.TotalTokens)
-				}
-			}
-		}
-		stabS = stabilityScore(totalOnlineSec, disconnectCount)
-		servS = serviceScore(totalTokens, totalOnlineSec)
+		stab, serv = neutral, neutral
 	}
+	return s.weightedPerfScore(c, maxConn, stab, serv)
+}
+
+func (s *Server) weightedPerfScore(c *Client, maxConn int, stabS, servS float64) float64 {
+	wCap, wLat, wFail, wStab, wServ, wBw := s.smartWeights()
 
 	// 上行带宽：client 上报值，未上报则用默认值
 	bw := c.getBandwidth()
@@ -830,9 +840,22 @@ func (s *Server) directQualityScore(b *DirectBackend) float64 {
 // 这样保证：性能差的 client 不会进入候选；同一性能水平下，高等级会员获得更多流量，
 // 但不会因为"无限连接"而垄断（SVIP 现在也是有限连接，饱和时性能评分会下降）。
 func (s *Server) pickSmart(model string, eligible []*Client) *Client {
+	return s.pickSmartWithMetrics(model, eligible, new(chatMetrics))
+}
+
+func (s *Server) pickSmartWithMetrics(model string, eligible []*Client, metrics *chatMetrics) *Client {
+	return s.pickSmartWithDraw(model, eligible, metrics, nil)
+}
+
+func (s *Server) pickSmartWithDraw(model string, eligible []*Client, metrics *chatMetrics, draw *chatNodeDraw) *Client {
 	if len(eligible) == 0 {
 		return nil
 	}
+	if len(eligible) == 1 {
+		return eligible[0]
+	}
+	metrics.loadMembers(s, eligible)
+	metrics.loadHistory(s, eligible)
 	jitter := configs.Config.LBJitter
 	candidateCount := configs.Config.LBCandidateCount
 	if candidateCount <= 0 {
@@ -846,8 +869,8 @@ func (s *Server) pickSmart(model string, eligible []*Client) *Client {
 	}
 	scoredClients := make([]scored, 0, len(eligible))
 	for _, c := range eligible {
-		score := s.perfScore(c)
-		score *= 1 + (rand.Float64()*2-1)*jitter
+		score := metrics.score(s, c)
+		score *= 1 + (draw.sample(c)*2-1)*jitter
 		scoredClients = append(scoredClients, scored{c: c, score: score})
 	}
 
@@ -870,22 +893,14 @@ func (s *Server) pickSmart(model string, eligible []*Client) *Client {
 	// 阶段2：在候选中按会员等级权重加权随机选择
 	totalWeight := 0.0
 	for _, sc := range candidates {
-		membership := MembershipNormal
-		if sc.c.UserID != "" && s.UserDB != nil {
-			membership = s.UserDB.GetEffectiveContributorMembership(sc.c.UserID)
-		}
-		totalWeight += s.membershipWeight(membership)
+		totalWeight += s.membershipWeight(metrics.membership(sc.c))
 	}
 	if totalWeight <= 0 {
 		return candidates[0].c
 	}
-	r := rand.Float64() * totalWeight
+	r := draw.sample(nil) * totalWeight
 	for _, sc := range candidates {
-		membership := MembershipNormal
-		if sc.c.UserID != "" && s.UserDB != nil {
-			membership = s.UserDB.GetEffectiveContributorMembership(sc.c.UserID)
-		}
-		r -= s.membershipWeight(membership)
+		r -= s.membershipWeight(metrics.membership(sc.c))
 		if r <= 0 {
 			log.Printf("smart LB: model=%s selected=%s perf=%.4f (candidates=%d)", model, sc.c.ID, sc.score, len(candidates))
 			return sc.c
@@ -1085,14 +1100,14 @@ func (s *Server) DirectBackendViews(model string) []DirectBackendView {
 	s.directBackendsMu.RUnlock()
 	views := make([]DirectBackendView, 0, len(backends))
 	for _, backend := range backends {
-		ippm, oppm, cippm, priced := backend.PriceFor(model)
+		quote, formats, priced := backend.modelOffer(model)
 		maxConns := backend.MaxConns
 		if maxConns <= 0 {
 			maxConns = 1
 		}
 		views = append(views, DirectBackendView{
-			ID: backend.ID, Name: backend.Name, Format: backend.Format, Priority: backend.Priority,
-			IPPM: ippm, OPPM: oppm, CIPPM: cippm, Priced: priced,
+			ID: backend.ID, Name: backend.Name, Format: formats[0], Formats: formats, Priority: backend.Priority,
+			IPPM: quote.IPPM, OPPM: quote.OPPM, CIPPM: quote.CIPPM, Priced: priced,
 			Healthy: backend.IsHealthy(), InCooldown: backend.InCooldown(), ActiveConns: backend.GetActive(), MaxConns: maxConns,
 			HealthLatencyMs: backend.GetLatencyEMA(), TTFTMs: math.Float64frombits(atomic.LoadUint64(&backend.TTFTEMA)),
 			ResponseLatencyMs: math.Float64frombits(atomic.LoadUint64(&backend.ResponseEMA)),
@@ -1227,39 +1242,45 @@ func (s *Server) LoadDirectBackends() error {
 	}
 	// Keep runtime counters and health state when replacing DB-backed objects.
 	// A refresh must not reset an in-flight load or clear a failure cooldown.
-	s.directBackendsMu.RLock()
+	s.directBackendsMu.Lock()
+	defer s.directBackendsMu.Unlock()
+	if s.directPools == nil {
+		s.directPools = make(map[string]*int32)
+	}
 	previous := make(map[string]*DirectBackend)
 	for _, backends := range s.directBackends {
 		for _, backend := range backends {
 			previous[backend.ID] = backend
 		}
 	}
-	s.directBackendsMu.RUnlock()
 
 	m := map[string][]*DirectBackend{}
 	for _, b := range all {
 		if !b.Enabled {
 			continue
 		}
-		if b.Format != "" && b.Format != "openai" {
-			log.Printf("direct backend %s: format %q not supported in M1, skipped", b.ID, b.Format)
-			continue
+		if s.directPools[b.ID] == nil {
+			s.directPools[b.ID] = new(int32)
 		}
+		b.activePool = s.directPools[b.ID]
 		if old := previous[b.ID]; old != nil {
-			// P0 修复：不搬运 ActiveConns。旧对象被在飞请求持有，其 defer DecrActive()
-			// 只会递减旧对象；若把旧计数搬到新对象，新对象的计数永远无人递减，
-			// 单调泄漏直至 MaxConns → PickDirect 永久过滤 at-capacity → 永久 503。
-			// 新对象从 0 开始，在飞请求结束时旧对象归零，互不干扰。
 			atomic.StoreInt32(&b.RecentFailures, old.GetFailures())
 			atomic.StoreInt64(&b.CooldownUntil, atomic.LoadInt64(&old.CooldownUntil))
 			atomic.StoreUint64(&b.LatencyEMA, atomic.LoadUint64(&old.LatencyEMA))
 			atomic.StoreInt32(&b.Healthy, atomic.LoadInt32(&old.Healthy))
-			atomic.StoreUint64(&b.CacheHitEMA, atomic.LoadUint64(&old.CacheHitEMA))
+			if b.BaseURL == old.BaseURL && b.APIKey == old.APIKey {
+				b.affinityGeneration = old.affinityGeneration
+				b.cachePool = old.cacheCounter()
+			}
 			atomic.StoreUint64(&b.ReliabilityEMA, atomic.LoadUint64(&old.ReliabilityEMA))
 			atomic.StoreUint64(&b.TTFTEMA, atomic.LoadUint64(&old.TTFTEMA))
 			atomic.StoreUint64(&b.ResponseEMA, atomic.LoadUint64(&old.ResponseEMA))
 		} else {
 			b.SetHealthy(true) // 初始乐观，健康检查会纠正
+		}
+		if b.affinityGeneration == "" {
+			b.affinityGeneration = uuid.NewString()
+			b.cachePool = new(cacheHitEMA)
 		}
 		for _, mod := range b.Models {
 			if mod == nil || mod.Name == "" {
@@ -1268,9 +1289,22 @@ func (s *Server) LoadDirectBackends() error {
 			m[mod.Name] = append(m[mod.Name], b)
 		}
 	}
-	s.directBackendsMu.Lock()
 	s.directBackends = m
-	s.directBackendsMu.Unlock()
+	for id, count := range s.directPools {
+		if _, present := previous[id]; !present && atomic.LoadInt32(count) == 0 {
+			// Keep new/live IDs. Retired pools survive until their last request releases.
+			live := false
+			for _, b := range all {
+				if b.ID == id && b.Enabled {
+					live = true
+					break
+				}
+			}
+			if !live {
+				delete(s.directPools, id)
+			}
+		}
+	}
 	log.Printf("direct backends loaded: %d model buckets", len(m))
 	return nil
 }
@@ -1297,7 +1331,7 @@ func (s *Server) HasDirectSupply(model string) bool {
 // 仅用于区分「模型不存在」(404) 与「模型存在但当前无可用供给」(503)：
 // 只要模型名在任一注册表出现（无论当前是否 online/健康），即视为已知。
 func (s *Server) HasModel(model string) bool {
-	allClients := s.clients.Load().(map[string]map[string]*Client)
+	allClients, _ := s.clients.Load().(map[string]map[string]*Client)
 	if m, ok := allClients[model]; ok && len(m) > 0 {
 		return true
 	}
@@ -1321,10 +1355,11 @@ func (s *Server) DirectModelSet() map[string]bool {
 // 过滤：Enabled(已在载入时过滤)、IsHealthy、非冷却、Active<MaxConns、有该模型价格、价格帽。
 // 选择：Priority 最小层 → 层内 Active/MaxConns 最低。
 func (s *Server) PickDirect(model, userID string, exclude map[string]bool) *DirectBackend {
-	maxIPPM, maxOPPM := math.MaxFloat64, math.MaxFloat64
-	if s.UserPriceCapDB != nil && userID != "" {
-		maxIPPM, maxOPPM, _ = s.UserPriceCapDB.GetPriceCap(userID, model)
-	}
+	return s.pickDirect(s.cachedSelection(model, userID), exclude)
+}
+
+func (s *Server) pickDirect(p ChatSelection, exclude map[string]bool) *DirectBackend {
+	model := p.Model
 	s.directBackendsMu.RLock()
 	list := s.directBackends[model]
 	s.directBackendsMu.RUnlock()
@@ -1355,13 +1390,17 @@ func (s *Server) PickDirect(model, userID string, exclude map[string]bool) *Dire
 			reasons = append(reasons, fmt.Sprintf("%s:at-capacity(%d/%d)", b.ID, b.GetActive(), maxc))
 			continue
 		}
-		ippm, oppm, _, ok := b.PriceFor(model)
+		quote, _, ok := b.modelOffer(model)
 		if !ok {
 			reasons = append(reasons, b.ID+":no-price-for-model")
 			continue
 		}
-		if ippm > maxIPPM || oppm > maxOPPM {
-			reasons = append(reasons, fmt.Sprintf("%s:price-exceeds-cap(%.2f/%.2f>cap)", b.ID, ippm, oppm))
+		if !p.Cap.Allows(quote) {
+			reasons = append(reasons, fmt.Sprintf("%s:price-exceeds-cap(%.2f/%.2f/%.2f>cap)", b.ID, quote.IPPM, quote.OPPM, quote.CIPPM))
+			continue
+		}
+		if !directLatencyPredicate(p.MaxLatency, p.Stream)(b) {
+			reasons = append(reasons, b.ID+":latency-exceeds-cap")
 			continue
 		}
 		load := float64(b.GetActive()) / float64(maxc)
@@ -1375,8 +1414,9 @@ func (s *Server) PickDirect(model, userID string, exclude map[string]bool) *Dire
 	return best
 }
 
-// costPrice 计算候选的近似单价（P2 前用名义 IPPM/OPPM 权重）。
-// 单价 = IPPM×0.7 + OPPM×0.3。P2 落地后换 IPPM×(1−h)+CIPPM×h。
+const chatPriceTolerance = 1e-9
+
+// costPrice 使用输入和输出报价分层。缓存价帽单独校验，亲和与实测命中率不能跨层。
 func costPrice(ippm, oppm float64) float64 {
 	return ippm*0.7 + oppm*0.3
 }
@@ -1389,18 +1429,30 @@ func costPrice(ippm, oppm float64) float64 {
 // 溢出到次价层由调用方通过 exclude 控制（failedClients 记录已失败的 key）。
 // 注意：本方法只返回"当前最低价层"的候选；若该层无可用候选返回 nil,nil。
 func (s *Server) PickCheapest(model, userID string, exclude map[string]bool) (*Client, *DirectBackend) {
-	// 收集众包合格候选
-	clients := s.eligibleClients(model, userID, exclude, nil)
+	p := s.cachedSelection(model, userID)
+	p.Direct = true
+	return s.pickCheapest(p, exclude, nil)
+}
 
-	// 收集 Direct 合格候选
-	maxIPPM, maxOPPM := math.MaxFloat64, math.MaxFloat64
-	if s.UserPriceCapDB != nil && userID != "" {
-		maxIPPM, maxOPPM, _ = s.UserPriceCapDB.GetPriceCap(userID, model)
+func (s *Server) pickCheapest(p ChatSelection, exclude map[string]bool, affinity *Client) (*Client, *DirectBackend) {
+	model := p.Model
+	clients := s.eligibleClients(p, exclude, 0, tolerancePredicates(p.MaxLatency, p.MinStability))
+	var directList []*DirectBackend
+	if p.Direct {
+		s.directBackendsMu.RLock()
+		directList = s.directBackends[model]
+		s.directBackendsMu.RUnlock()
 	}
-	s.directBackendsMu.RLock()
-	directList := s.directBackends[model]
-	s.directBackendsMu.RUnlock()
-	var backends []*DirectBackend
+	type cand struct {
+		price float64
+		c     *Client
+		b     *DirectBackend
+	}
+	var cands []cand
+	for _, c := range clients {
+		ippm, oppm, _ := clientPrice(c, model)
+		cands = append(cands, cand{price: costPrice(ippm, oppm), c: c})
+	}
 	for _, b := range directList {
 		if exclude["direct:"+b.ID] || !b.IsHealthy() || b.InCooldown() {
 			continue
@@ -1412,27 +1464,11 @@ func (s *Server) PickCheapest(model, userID string, exclude map[string]bool) (*C
 		if int(b.GetActive()) >= maxc {
 			continue
 		}
-		ippm, oppm, _, ok := b.PriceFor(model)
-		if !ok || ippm > maxIPPM || oppm > maxOPPM {
+		quote, _, ok := b.modelOffer(model)
+		if !ok || !p.Cap.Allows(quote) || !directLatencyPredicate(p.MaxLatency, p.Stream)(b) {
 			continue
 		}
-		backends = append(backends, b)
-	}
-
-	// 合并候选，按单价升序
-	type cand struct {
-		price float64
-		c     *Client
-		b     *DirectBackend
-	}
-	var cands []cand
-	for _, c := range clients {
-		ippm, oppm, _ := clientPrice(c, model)
-		cands = append(cands, cand{price: costPrice(ippm, oppm), c: c})
-	}
-	for _, b := range backends {
-		ippm, oppm, _, _ := b.PriceFor(model)
-		cands = append(cands, cand{price: costPrice(ippm, oppm), b: b})
+		cands = append(cands, cand{price: costPrice(quote.IPPM, quote.OPPM), b: b})
 	}
 	if len(cands) == 0 {
 		return nil, nil
@@ -1443,7 +1479,7 @@ func (s *Server) PickCheapest(model, userID string, exclude map[string]bool) (*C
 	minPrice := cands[0].price
 	var layer []cand
 	for _, cd := range cands {
-		if cd.price-minPrice <= 1e-9 {
+		if cd.price-minPrice <= chatPriceTolerance {
 			layer = append(layer, cd)
 		} else {
 			break
@@ -1480,17 +1516,22 @@ func (s *Server) PickCheapest(model, userID string, exclude map[string]bool) (*C
 		return nil, best
 	}
 
-	// 只有众包：走 pickSmart
+	for _, c := range layerClients {
+		if c == affinity {
+			return c, nil
+		}
+	}
 	if len(layerBackends) == 0 {
-		return s.pickSmart(model, layerClients), nil
+		return s.pickSmartWithMetrics(model, layerClients, p.metrics), nil
 	}
 
+	p.metrics.loadHistory(s, layerClients)
 	// 两类都有：同价层可靠性竞争。
 	// bestCommunity 取众包中质量分最高者（不经过会员加权随机，避免低分节点偶然越过 Direct）。
 	var bestCommunity *Client
 	bestCommunityScore := -1.0
 	for _, c := range layerClients {
-		if sc := s.communityQualityScore(c); sc > bestCommunityScore {
+		if sc := p.metrics.score(s, c); sc > bestCommunityScore {
 			bestCommunity, bestCommunityScore = c, sc
 		}
 	}
@@ -1546,10 +1587,8 @@ func (s *Server) directHealthCheckOnce(timeout time.Duration) {
 			b.SetHealthy(false)
 			continue
 		}
-		if b.APIKey != "" {
-			req.Header.Set("Authorization", "Bearer "+b.APIKey)
-		}
-		client := &http.Client{Timeout: timeout}
+		b.SetAuth(req.Header, b.ChatFormats()[0])
+		client := &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 		start := time.Now()
 		resp, err := client.Do(req)
 		if err != nil {
@@ -1591,6 +1630,11 @@ func (s *Server) GetClientByID(clientID string) *Client {
 // 校验链：在线健康 + 非冷却 + 价格帽 + 软限流（Active < rate × effectiveMax）。
 // Direct 亲和由 PickDirect 天然处理（无状态 HTTP，粘性收益小，M1 先跳过）→ 返回 nil。
 func (s *Server) ResolveAffinity(entry AffinityEntry, model, userID string) *Client {
+	return s.ResolveChatAffinity(entry, s.cachedSelection(model, userID))
+}
+
+func (s *Server) ResolveChatAffinity(entry AffinityEntry, p ChatSelection) *Client {
+	model := p.Model
 	if entry.IsDirect {
 		return nil
 	}
@@ -1613,15 +1657,10 @@ func (s *Server) ResolveAffinity(entry AffinityEntry, model, userID string) *Cli
 	if configs.Config.LBCooldownEnabled && c.InCooldown() {
 		return nil
 	}
-	if !clientHealthy(c, model) {
+	if !clientHealthy(c, model) || !p.withinTolerance(c) {
 		return nil
 	}
-	// 价格帽
-	maxIPPM, maxOPPM := math.MaxFloat64, math.MaxFloat64
-	if s.UserPriceCapDB != nil && userID != "" {
-		maxIPPM, maxOPPM, _ = s.UserPriceCapDB.GetPriceCap(userID, model)
-	}
-	if !priceEligible(maxIPPM, maxOPPM)(c, model) {
+	if !p.eligibleOffer(c, model) {
 		return nil
 	}
 	// 软限流：粘性请求不把 client 顶满
@@ -1629,7 +1668,11 @@ func (s *Server) ResolveAffinity(entry AffinityEntry, model, userID string) *Cli
 	if rate <= 0 || rate > 1 {
 		rate = 0.9
 	}
-	limit := int32(float64(s.effectiveMaxConnections(c)) * rate)
+	if p.metrics == nil {
+		p.metrics = new(chatMetrics)
+	}
+	p.metrics.loadMembers(s, []*Client{c})
+	limit := int32(float64(p.metrics.limit(c)) * rate)
 	if limit < 1 {
 		limit = 1
 	}
@@ -1711,41 +1754,51 @@ func (s *Server) GetUserModels(userID string) []*UserModelInfo {
 
 // UpdateModelPrice updates IPPM/OPPM/CIPPM for a model across all of a user's clients.
 func (s *Server) UpdateModelPrice(userID, modelName string, ippm, oppm, cippm float64) (int, error) {
+	update := public.ModelPriceUpdate{Model: modelName, IPPM: ippm, OPPM: oppm, CIPPM: cippm}
 	s.clientsMu.Lock()
-	oldMap, _ := s.clients.Load().(map[string]map[string]*Client)
-	var updated []*Client
-	for _, client := range oldMap[modelName] {
-		if client.UserID == userID && client.updateModelPrice(modelName, ippm, oppm, cippm) {
-			updated = append(updated, client)
+	registry, _ := s.clients.Load().(map[string]map[string]*Client)
+	targets := make(map[*Client]*public.Model)
+	for _, client := range registry[modelName] {
+		if client.UserID == userID {
+			if before := client.prepareModelPrice(update); before != nil {
+				targets[client] = before
+			}
 		}
 	}
 	s.clientsMu.Unlock()
-
-	if len(updated) == 0 {
+	if len(targets) == 0 {
 		return 0, fmt.Errorf("no client found for model %s", modelName)
 	}
 
-	// Persist to DB
-	for _, client := range updated {
+	// A slow peer must not delay publication to the owner's other nodes.
+	results := make(chan *Client, len(targets))
+	for client, before := range targets {
+		go func() {
+			if err := client.pushModelPrice(update, before); err != nil {
+				log.Printf("push model price update to client %s failed: %v", client.ID, err)
+				if len(before.Routes) != 0 {
+					results <- nil
+					return
+				}
+			}
+			results <- client
+		}()
+	}
+	updated := 0
+	for range targets {
+		client := <-results
+		if client == nil || s.GetClientByModel(modelName, client.ID) != client {
+			continue
+		}
+		updated++
 		if err := s.SaveCurrentClient(client); err != nil {
 			log.Printf("save client %s price to db failed: %v", client.ID, err)
 		}
-
-		message := public.WSMessage{
-			Type: public.MODEL_PRICE_UPDATE,
-			Content: public.ModelPriceUpdate{
-				Model: modelName,
-				IPPM:  ippm,
-				OPPM:  oppm,
-				CIPPM: cippm,
-			},
-		}
-		if err := client.SendControl(message); err != nil {
-			log.Printf("push model price update to client %s failed: %v", client.ID, err)
-		}
 	}
-
-	return len(updated), nil
+	if updated == 0 {
+		return 0, fmt.Errorf("no client confirmed price for model %s", modelName)
+	}
+	return updated, nil
 }
 
 func (s *Server) GetTrends(startDate, endDate string) []*Trend {
@@ -1850,18 +1903,6 @@ func isEmbeddingModelName(modelName string) bool {
 		"text-similarity-curie-001",
 		"text-similarity-babbage-001",
 		"text-similarity-ada-001",
-		"text-search-ada-doc-001",
-		"text-search-ada-query-001",
-		"text-search-babbage-doc-001",
-		"text-search-babbage-query-001",
-		"text-search-curie-doc-001",
-		"text-search-curie-query-001",
-		"text-search-davinci-doc-001",
-		"text-search-davinci-query-001",
-		"code-search-ada-code-001",
-		"code-search-ada-text-001",
-		"code-search-babbage-code-001",
-		"code-search-babbage-text-001",
 
 		// BGE (BAAI General Embedding) models
 		"bge-large-en",
@@ -1912,8 +1953,11 @@ func isEmbeddingModelName(modelName string) bool {
 	}
 
 	// 关键词匹配（增加BGE相关关键词）
-	embeddingKeywords := []string{"embed", "embedding", "similarity", "search", "bge", "reranker"}
+	embeddingKeywords := []string{"embed", "similarity", "bge", "reranker"}
 	modelLower := strings.ToLower(modelName)
+	if public.IsSearchEmbedding(modelLower) {
+		return true
+	}
 	for _, keyword := range embeddingKeywords {
 		if strings.Contains(modelLower, keyword) {
 			return true

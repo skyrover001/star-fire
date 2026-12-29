@@ -33,9 +33,8 @@ func SetupRoutes(r *gin.Engine, server *models.Server) {
 
 	// 登录和注册路由
 	r.POST("/api/login", authHandler.Login)
-	r.POST("/api/send-code", func(c *gin.Context) {
-		userHandler.SendVerificationCode(c)
-	})
+	r.POST("/api/send-code", userHandler.SendVerificationCode)
+	r.POST("/api/reset-password", userHandler.ResetPassword)
 	r.POST("/api/register", func(c *gin.Context) {
 		userHandler.Register(c, server)
 	})
@@ -60,6 +59,7 @@ func SetupRoutes(r *gin.Engine, server *models.Server) {
 	userAPI.Use(middleware.JWTAuth(server.UserDB))
 	{
 		userAPI.POST("/register-token", clientHandler.GenerateRegisterToken)
+		userAPI.POST("/change-password", userHandler.ChangePassword)
 
 		userAPI.POST("/keys", apiKeyHandler.CreateAPIKey)
 		userAPI.GET("/keys", apiKeyHandler.GetAPIKeys)

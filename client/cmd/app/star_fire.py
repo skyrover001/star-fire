@@ -6,7 +6,7 @@ Ollama 模型管理器
 """
 
 import tkinter as tk
-from tkinter import ttk, messagebox, scrolledtext
+from tkinter import font as tkfont, ttk, messagebox, scrolledtext
 import subprocess
 import platform
 import webbrowser
@@ -34,6 +34,14 @@ from urllib.request import Request, urlopen
 from i18n import I18n, LANGUAGE_NAMES, refresh_widget_texts
 from ollama_service import (
     MANAGED_URL, ManagedOllama, OllamaAPI, external_url, local_model_manifests, parse_parallel, pool_target,
+)
+
+PROXY_FORMATS = ('openai', 'anthropic', 'responses')
+PROXY_FORMAT_ALIASES = {'openai-chat': 'openai', 'openai-responses': 'responses'}
+PROXY_MODELS_USER_AGENT = (
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+    'AppleWebKit/537.36 (KHTML, like Gecko) '
+    'Chrome/131.0.0.0 Safari/537.36'
 )
 
 # 导入音效模块
@@ -166,6 +174,48 @@ def _tray_icon_registered(icon):
     get_rect.restype = wintypes.LONG
     return (get_rect(ctypes.byref(identifier), ctypes.byref(bounds)) == 0
             and bounds.right > bounds.left and bounds.bottom > bounds.top)
+
+
+def _proxy_format_list(values, field):
+    if not isinstance(values, list) or not values:
+        raise ValueError(f'{field}: expected a non-empty list of formats.')
+    formats = []
+    for value in values:
+        fmt = value.strip().lower() if isinstance(value, str) else ''
+        fmt = PROXY_FORMAT_ALIASES.get(fmt, fmt)
+        if fmt not in PROXY_FORMATS:
+            raise ValueError(f'{field}: expected openai, responses or anthropic.')
+        if fmt not in formats:
+            formats.append(fmt)
+    return formats
+
+
+def proxy_formats(backend):
+    values = backend.get('formats', [])
+    if values == []:
+        legacy = backend.get('format', '')
+        values = [legacy if legacy != '' else 'openai']
+    return _proxy_format_list(values, 'formats')
+
+
+def proxy_model_formats(value):
+    if not isinstance(value, dict):
+        raise ValueError('model_formats: expected a JSON object.')
+    overrides = {}
+    for model, values in value.items():
+        if not isinstance(model, str) or not model or model != model.strip():
+            raise ValueError('model_formats: model IDs cannot be empty or have surrounding whitespace.')
+        overrides[model] = _proxy_format_list(values, f'model_formats[{model!r}]')
+    return overrides
+
+
+def normalized_proxy_backend(backend):
+    formats = proxy_formats(backend)
+    result = {**backend, 'format': formats[0], 'formats': formats}
+    overrides = proxy_model_formats(result.pop('model_formats', {}))
+    if overrides:
+        result['model_formats'] = overrides
+    return result
 
 
 def node_engine(config):
@@ -398,24 +448,62 @@ _NODE_MESSAGES = {
     'token_error': ('网关拒绝了注册凭证。', 'The gateway rejected the registration credential.', 'red'),
     'chat': ('节点收到对话请求。', 'Node received a chat request.', None),
     'embedding': ('节点收到向量请求。', 'Node received an embedding request.', None),
+    'response_error': ('无法建立到网关的响应 WebSocket 连接，请检查网络和反向代理。', 'Could not open the response WebSocket to the gateway. Check the network and reverse proxy.', 'red'),
+    'upstream_http': ('上游服务返回 HTTP {status}。', 'Upstream service returned HTTP {status}.', 'red'),
+    'upstream_connection_error': ('无法连接上游服务。', 'Could not connect to the upstream service.', 'red'),
+    'upstream_error': ('上游服务报错或响应无效。', 'Upstream service reported an error or returned an invalid response.', 'red'),
+    'request_timeout': ('推理请求超时。', 'Inference request timed out.', 'red'),
+    'request_cancelled': ('推理请求已取消。', 'Inference request was cancelled.', 'orange'),
+    'stream_incomplete': ('上游响应流提前结束。', 'Upstream response stream ended early.', 'red'),
+    'stream_error': ('无法读取或解析上游响应流。', 'Could not read or decode the upstream response stream.', 'red'),
     'request_error': ('节点处理请求失败。', 'Node could not process the request.', 'red'),
     'read_error': ('读取节点日志失败。', 'Could not read node output.', 'red'),
+    'config_error': ('节点未能更新代理或模型配置，请检查配置后重新注册。',
+                     'The node could not update proxy or model settings. Check the configuration and register again.', 'red'),
+}
+
+_INFERENCE_ERRORS = {
+    'context deadline exceeded': 'request_timeout',
+    'context canceled': 'request_cancelled',
+    'upstream request failed': 'upstream_connection_error',
+    'upstream failed': 'upstream_error',
+    'read upstream response failed': 'upstream_error',
+    'invalid upstream response': 'upstream_error',
+    'invalid upstream JSON response': 'upstream_error',
+    'upstream stream: unexpected EOF': 'stream_incomplete',
+    'read chat stream: unexpected EOF': 'stream_incomplete',
+    'expected an upstream event stream': 'stream_error',
+    'read upstream stream failed': 'stream_error',
+    'invalid upstream event': 'stream_error',
+    'invalid terminal response': 'stream_error',
+    'read chat stream failed': 'stream_error',
+    'decode chat stream failed': 'stream_error',
+    'invalid chat usage': 'stream_error',
 }
 
 
 def node_log_event(line):
     # Only project known events. Debug traces, URLs and upstream errors can contain request data.
     text = _GO_TIMESTAMP.sub('', line, count=1)
+    if text.startswith(('apply proxy backends error:', 'unmarshal proxy backends error:', 'init proxy backend ',
+                        'refresh selected models error:', '❌ Push model update error:')):
+        return 'config_error', ''
     if text == 'client register success':
         return 'sent', ''
     if text == 'gateway registration confirmed by heartbeat':
         return 'online', ''
     if match := re.fullmatch(r'node dispatch: (ollama|openai|anthropic|responses) (chat|embedding)', text):
         return 'dispatch', match[1]
+    if match := re.fullmatch(r'handle inference error: (?:ts_ms=[0-9]+ side=node fp=\S+ )?event=inference_error err="(.*)"', text):
+        # Only the node-authored summary precedes any joined write error or upstream details.
+        summary = match[1].partition(r'\n')[0].partition(',')[0]
+        if status := re.match(r'API error: status=([1-5][0-9]{2})(?: |$)', summary):
+            return 'upstream_http', status[1]
+        return _INFERENCE_ERRORS.get(summary, 'request_error'), ''
     for prefix, event in (('连接断开，', 'disconnected'), ('创建客户端失败:', 'register_error'),
                           ('注册客户端失败:', 'register_error'), ('注册码错误，', 'token_error'),
                           ('recieve chat message request:', 'chat'), ('recieve embedding request:', 'embedding'),
-                          ('handle inference ', 'request_error'), ('open response connection for ', 'request_error')):
+                          ('handle inference ', 'request_error'), ('open response connection for ', 'response_error')):
         if text.startswith(prefix):
             return event, ''
     parsed, amount, _ = parse_income_message(text)
@@ -722,7 +810,8 @@ class StarFireAPP:
         self.config['language'] = self.i18n.language
 
         self.root.title(self.i18n.translate_source("StarFire MaaS 算力分享APP"))
-        self.root.geometry("1000x800")
+        height = min(900, self.root.winfo_screenheight() - 64)
+        self.root.geometry(f'1000x{height}')
         self.root.resizable(True, True)
         
         # 设置窗口关闭事件
@@ -875,7 +964,8 @@ class StarFireAPP:
         except (OSError, ValueError) as error:
             print(f"读取配置失败: {error}")
 
-        if 'proxy_backends' not in saved_config and self.config.get('proxy_api_key'):
+        if ('proxy_backends' not in saved_config and saved_config.get('proxy_base_url')
+                and saved_config.get('proxy_api_key')):
             self.config['proxy_backends'] = [{
                 'name': 'default',
                 'base_url': self.config.get('proxy_base_url', ''),
@@ -886,6 +976,14 @@ class StarFireAPP:
             first = self.config['proxy_backends'][0]
             self.config['proxy_base_url'] = first.get('base_url', self.config['proxy_base_url'])
             self.config['proxy_api_key'] = first.get('api_key', self.config['proxy_api_key'])
+
+        for index, backend in enumerate(self.config.get('proxy_backends') or []):
+            if isinstance(backend, dict):
+                try:
+                    self.config['proxy_backends'][index] = normalized_proxy_backend(backend)
+                except ValueError:
+                    # Keep malformed hand-edited fields intact for repair, never fall back to defaults.
+                    pass
 
         if self.config.get('model_mode') == 'vllm':
             self.config['model_mode'] = 'ollama'
@@ -929,8 +1027,12 @@ class StarFireAPP:
             
             # 更新原始配置备份
             self.original_config = self.config.copy()
+            return True
         except Exception as e:
             self.starfire_log(f"保存配置失败: {e}", "red")
+            if backup:
+                self._message('showerror', '保存失败', 'Save Failed', '无法写入配置文件。', 'Could not write the configuration file.')
+            return False
     
     def auto_save_config(self, field_name):
         """自动检测配置修改并保存"""
@@ -999,6 +1101,7 @@ class StarFireAPP:
             self.proxy_config_frame.pack(fill=tk.X, pady=(10, 0))
         elif mode == 'ollama':
             self.ollama_config_frame.pack(fill=tk.X, pady=(10, 0))
+        self._size_proxy_panel(self.root.winfo_height())
         if rows := self.model_tree.get_children():
             self.model_tree.delete(*rows)
         self.running_models.clear()
@@ -1017,43 +1120,117 @@ class StarFireAPP:
         self.save_config(backup=False)
         self.on_mode_change()
 
-    def get_proxy_backends(self, enabled_only=False, config=None):
+    def _proxy_backend_rows(self, enabled_only=False, config=None):
         config = self.config if config is None else config
         backends = []
         for index, item in enumerate(config.get('proxy_backends') or []):
             if not isinstance(item, dict):
                 continue
             backend = {
+                **item,
                 'name': str(item.get('name') or f'backend-{index + 1}').strip(),
                 'base_url': str(item.get('base_url', '')).strip(),
                 'api_key': str(item.get('api_key', '')).strip(),
                 'enabled': bool(item.get('enabled', True)),
             }
-            if item.get('format'):
-                backend['format'] = item['format']
-            if backend['base_url'] and backend['api_key'] and (backend['enabled'] or not enabled_only):
+            if not enabled_only or (backend['enabled'] and backend['base_url'] and backend['api_key']):
                 backends.append(backend)
-
         return backends
+
+    def get_proxy_backends(self, enabled_only=False, config=None):
+        backends = []
+        for backend in self._proxy_backend_rows(enabled_only, config):
+            try:
+                backends.append(normalized_proxy_backend(backend))
+            except ValueError as error:
+                raise ValueError(f"{backend['name']}: {error}") from error
+        return backends
+
+    def _size_proxy_panel(self, height):
+        if height <= 1:
+            return
+        # Keep the model list accessible on short displays before shrinking the backend list.
+        proxy = self.model_mode_var.get() == 'proxy'
+        log_rows = max(3, min(9, 4 + (height - 800) // 20)) if proxy else 9
+        backend_rows = max(3, min(6, 6 + (height - 800) // 20))
+        if int(self.log_text['height']) != log_rows:
+            self.log_text.configure(height=log_rows)
+        if int(self.proxy_backend_tree['height']) != backend_rows:
+            self.proxy_backend_tree.configure(height=backend_rows)
+
+    def _create_proxy_backend_tree(self, parent):
+        frame = ttk.Frame(parent)
+        frame.pack(fill=tk.X, pady=(3, 0))
+        frame.columnconfigure(0, weight=1)
+        tree = self.proxy_backend_tree = ttk.Treeview(
+            frame, columns=('name', 'url', 'formats'), height=6, selectmode='extended')
+        tree.column('#0', width=100, stretch=False)
+        tree.column('name', width=85)
+        tree.column('url', width=125)
+        tree.column('formats', width=110)
+        tree.grid(row=0, column=0, sticky='nsew')
+        vertical = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=tree.yview)
+        horizontal = ttk.Scrollbar(frame, orient=tk.HORIZONTAL, command=tree.xview)
+        vertical.grid(row=0, column=1, sticky='ns')
+        horizontal.grid(row=1, column=0, sticky='ew')
+        tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+
+        # Tk 8.6 only supports images in the tree column. Keep the dot visible during selection.
+        self._proxy_status_icons = {}
+        for tag, color in (('enabled', '#16A34A'), ('disabled', '#DC2626')):
+            dot = tk.PhotoImage(master=tree, width=15, height=10)
+            for y, inset in enumerate((3, 2, 1, 0, 0, 0, 0, 1, 2, 3)):
+                dot.put(color, to=(inset, y, 10 - inset, y + 1))
+            self._proxy_status_icons[tag] = dot
+            tree.tag_configure(tag, image=dot)
+        tree.bind('<<TreeviewSelect>>', self.on_proxy_backend_select)
+        self._remember_proxy_editor(None)
+        self.refresh_proxy_backend_tree()
+        if tree.get_children():
+            tree.selection_set('0')
+            self.on_proxy_backend_select()
 
     def refresh_proxy_backend_tree(self):
         if not hasattr(self, 'proxy_backend_tree'):
             return
-        for item in self.proxy_backend_tree.get_children():
-            self.proxy_backend_tree.delete(item)
-        for index, backend in enumerate(self.get_proxy_backends()):
-            status = self._text("启用", "Enabled") if backend['enabled'] else self._text("停用", "Disabled")
-            self.proxy_backend_tree.insert(
-                '', tk.END, iid=str(index),
-                values=(backend['name'], backend['base_url'], status)
-            )
+        tree = self.proxy_backend_tree
+        for item in tree.get_children():
+            tree.delete(item)
+        rows = self._proxy_backend_rows()
+        for index, backend in enumerate(rows):
+            status = self._text('启用', 'Enabled') if backend['enabled'] else self._text('停用', 'Disabled')
+            tag = 'enabled' if backend['enabled'] else 'disabled'
+            try:
+                formats = ', '.join(normalized_proxy_backend(backend)['formats'])
+            except ValueError:
+                formats = self._text('格式无效，请编辑', 'Invalid formats – edit')
+            tree.insert('', tk.END, iid=str(index), text=status, tags=(tag,),
+                        values=(backend['name'], backend['base_url'], formats))
+        self._fit_proxy_backend_columns(rows)
+
+    def _fit_proxy_backend_columns(self, rows):
+        tree = self.proxy_backend_tree
+        measure = tkfont.nametofont('TkDefaultFont', root=tree).measure
+        tree.column('#0', width=max(100, measure(self._text('停用', 'Disabled')) + 42))
+        for col, key, minimum in (('name', 'name', 85), ('url', 'base_url', 125)):
+            longest = max((measure(row[key]) for row in rows), default=0)
+            tree.column(col, minwidth=max(minimum, longest + 16))
+        tree.column('formats', minwidth=measure(', '.join(PROXY_FORMATS)) + 20)
+
+    def _sync_proxy_formats(self):
+        primary = self.proxy_primary_var.get()
+        order = [primary, *self.proxy_primary_combo['values'], *PROXY_FORMATS]
+        formats = [fmt for fmt in dict.fromkeys(order) if fmt and self.proxy_format_vars[fmt].get()]
+        self.proxy_primary_combo['values'] = formats
+        self.proxy_primary_var.set(formats[0] if formats else '')
+        return formats
 
     def on_proxy_backend_select(self, event=None):
         selection = self.proxy_backend_tree.selection()
         if not selection:
             return
         index = int(selection[0])
-        backends = self.get_proxy_backends()
+        backends = self._proxy_backend_rows()
         if index >= len(backends):
             return
         backend = backends[index]
@@ -1065,36 +1242,264 @@ class StarFireAPP:
             entry.delete(0, tk.END)
             entry.insert(0, value)
         self.proxy_enabled_var.set(backend['enabled'])
+        try:
+            formats = proxy_formats(backend)
+        except ValueError:
+            formats = []
+        self.proxy_primary_combo['values'] = formats
+        self.proxy_primary_var.set(formats[0] if formats else '')
+        for fmt, var in self.proxy_format_vars.items():
+            var.set(fmt in formats)
+        self._show_proxy_model_formats(backend)
+        self._remember_proxy_editor(index)
+
+    def _proxy_editor_values(self):
+        return {
+            'name': self.proxy_name_entry.get().strip(),
+            'base_url': self.proxy_base_url_entry.get().strip(),
+            'api_key': self.proxy_api_key_entry.get().strip(),
+            'enabled': self.proxy_enabled_var.get(),
+            'formats': tuple(fmt for fmt, var in self.proxy_format_vars.items() if var.get()),
+            'primary': self.proxy_primary_var.get(),
+            'model_formats': self.proxy_model_formats_var.get().strip(),
+        }
+
+    def _remember_proxy_editor(self, index):
+        self._proxy_edit_index = index
+        self._proxy_edit_original = self._proxy_editor_values()
+
+    def _pending_proxy_edit(self):
+        return self.config['model_mode'] == 'proxy' and self._proxy_editor_values() != self._proxy_edit_original
+
+    def _show_proxy_model_formats(self, backend):
+        text = json.dumps(backend['model_formats'], ensure_ascii=False) if 'model_formats' in backend else ''
+        self.proxy_model_formats_var.set(text)
+
+    def edit_proxy_model_formats(self):
+        defaults = self._sync_proxy_formats()
+        if not defaults:
+            self._message('showwarning', '配置不完整', 'Incomplete Configuration',
+                          '请至少选择一种 API 格式。', 'Select at least one API format.')
+            return
+        try:
+            overrides = proxy_model_formats(json.loads(self.proxy_model_formats_var.get() or '{}'))
+        except ValueError as error:
+            self._message('showwarning', '模型格式无效', 'Invalid Model Formats',
+                          '请先修正配置文件或清空模型格式。\n{error}',
+                          'Fix the configuration file or clear model formats first.\n{error}', error=error)
+            return
+
+        text = self._text
+        dialog = tk.Toplevel(self.root)
+        dialog.title(text('按模型设置 API 格式', 'API formats by model'))
+        dialog.transient(self.root)
+        dialog.geometry('760x440')
+        dialog.minsize(630, 300)
+        dialog.grab_set()
+        dialog.bind('<Escape>', lambda _: dialog.destroy())
+        bar = ttk.Frame(dialog, padding=8)
+        bar.pack(fill=tk.X)
+        entry = ttk.Entry(bar)
+        entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        status = ttk.Label(dialog, padding=(8, 2))
+        status.pack(fill=tk.X)
+        footer = ttk.Frame(dialog, padding=8)
+        footer.pack(side=tk.BOTTOM, fill=tk.X)
+        canvas = tk.Canvas(dialog, highlightthickness=0)
+        scroll = ttk.Scrollbar(dialog, command=canvas.yview)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(fill=tk.BOTH, expand=True)
+        grid = ttk.Frame(canvas)
+        window = canvas.create_window(0, 0, window=grid, anchor='nw')
+        canvas.bind('<Configure>', lambda e: canvas.itemconfigure(window, width=e.width))
+        grid.bind('<Configure>', lambda _: canvas.configure(scrollregion=canvas.bbox('all')))
+        grid.columnconfigure(0, weight=1)
+        columns = {'openai': 'OpenAI Chat', 'responses': 'OpenAI Responses', 'anthropic': 'Anthropic Messages'}
+        for col, label in enumerate(('Model ID', *columns.values(), text('继承默认', 'Inherit'))):
+            ttk.Label(grid, text=label).grid(row=0, column=col, padx=8, pady=5)
+        rows = {}
+
+        def add_row(model):
+            if not model or model != model.strip() or model in rows:
+                return
+            row = len(rows) + 1
+            chosen = overrides.get(model, defaults)
+            flags = {fmt: tk.BooleanVar(dialog, fmt in chosen) for fmt in columns}
+            inherit = tk.BooleanVar(dialog, model not in overrides)
+            rows[model] = flags, inherit
+            ttk.Label(grid, text=model, wraplength=230).grid(row=row, column=0, sticky='w', padx=8, pady=4)
+            for col, flag in enumerate(flags.values(), 1):
+                ttk.Checkbutton(grid, variable=flag, command=lambda: inherit.set(False)).grid(row=row, column=col)
+
+            def reset():
+                if inherit.get():
+                    for fmt, flag in flags.items():
+                        flag.set(fmt in defaults)
+
+            ttk.Checkbutton(grid, variable=inherit, command=reset).grid(row=row, column=len(columns)+1)
+
+        def add_manual(event=None):
+            model = entry.get().strip()
+            if model:
+                add_row(model)
+                entry.delete(0, tk.END)
+                dialog.update_idletasks()
+                canvas.yview_moveto(grid.grid_bbox(0, list(rows).index(model) + 1)[1] / grid.winfo_height())
+
+        def loaded(models, _, errors):
+            if not dialog.winfo_exists():
+                return
+            fetch.config(state='normal')
+            for model in sorted(models.get(defaults[0], {})):
+                add_row(model)
+            status.config(text=errors[0][1] if errors else text(
+                '未单独设置的模型继承代理默认格式。', 'Models without overrides inherit the proxy defaults.'))
+
+        def discover():
+            base = self.proxy_base_url_entry.get().strip()
+            key = self.proxy_api_key_entry.get().strip()
+            if not key or not base or not validate_url(base)[0]:
+                status.config(text=text('请先填写有效的 Base URL 和 API Key，或手动添加模型。',
+                                        'Enter a valid Base URL and API key, or add models manually.'))
+                return
+            config = {'model_mode': 'proxy', 'proxy_backends': [{'base_url': base, 'api_key': key, 'formats': defaults}]}
+            fetch.config(state='disabled')
+            status.config(text=text('正在获取模型…', 'Loading models…'))
+            threading.Thread(target=lambda: self._post_ui(loaded, *self._read_inventory(config, None)), daemon=True).start()
+
+        def apply():
+            result = {}
+            for model, (flags, inherit) in rows.items():
+                if inherit.get():
+                    continue
+                order = dict.fromkeys([*overrides.get(model, defaults), *columns])
+                selected = [fmt for fmt in order if flags[fmt].get()]
+                if not selected:
+                    status.config(text=text('请为 {model} 勾选至少一种格式或继承默认。',
+                                            'Select a format for {model} or enable inheritance.', model=model))
+                    return
+                result[model] = selected
+            self._show_proxy_model_formats({'model_formats': result} if result else {})
+            dialog.destroy()
+
+        for model in overrides:
+            add_row(model)
+        entry.bind('<Return>', add_manual)
+        ttk.Button(bar, text=text('添加模型 ID', 'Add model ID'), command=add_manual).pack(side=tk.LEFT, padx=5)
+        fetch = ttk.Button(bar, text=text('获取模型', 'Load models'), command=discover)
+        fetch.pack(side=tk.LEFT)
+        ttk.Label(footer, text=text('确定后保存配置；新代理请点「新增/更新」。', 'Save after OK. Use Add/Update for a new proxy.')).pack(side=tk.LEFT)
+        ttk.Button(footer, text=text('确定', 'OK'), command=apply).pack(side=tk.RIGHT)
+        ttk.Button(footer, text=text('取消', 'Cancel'), command=dialog.destroy).pack(side=tk.RIGHT, padx=5)
+        discover()
+
+    @staticmethod
+    def _migrate_proxy_owner(config, backends, index, updated):
+        # Registration uses the discovery engine, not per-model transport overrides.
+        previous = backends[index]
+        if (not previous['enabled'] or not updated['enabled'] or
+                any(previous[k] != updated[k] for k in ('name', 'base_url', 'api_key'))):
+            return
+        try:
+            old, new = proxy_formats(previous)[0], updated['format']
+            if old == new or any(i != index and b['enabled'] and proxy_formats(b)[0] in (old, new)
+                                 for i, b in enumerate(backends)):
+                return  # An engine shared by multiple proxies cannot identify the owner.
+        except ValueError:
+            return
+        moved = {name: new for name in config.get('registered_models', []) if model_engine(config, name) == old}
+        if moved:
+            StarFireAPP._set_model_owners(config, moved, update_prices=True)
+
+    @staticmethod
+    def _set_model_owners(config, owners, *, update_prices):
+        config['model_engines'] = {**config.get('model_engines', {}), **owners}
+        if update_prices:
+            prices = dict(config.get('model_prices', {}))
+            for name, engine in owners.items():
+                if name in prices:
+                    prices[name] = {**prices[name], 'engine': engine}
+            config['model_prices'] = prices
 
     def add_or_update_proxy_backend(self):
-        name = self.proxy_name_entry.get().strip()
-        base_url = self.proxy_base_url_entry.get().strip()
-        api_key = self.proxy_api_key_entry.get().strip()
+        edit = self._prepare_proxy_edit(explicit=True)
+        if edit:
+            self._save_proxy_edit(edit)
+
+    def _prepare_proxy_edit(self, *, explicit=False):
+        values = self._proxy_editor_values()
+        name, base_url, api_key = values['name'], values['base_url'], values['api_key']
         if not name or not base_url or not api_key:
             self._message('showwarning', "配置不完整", "Incomplete Configuration", "请填写名称、Base URL 和 API Key！", "Enter a name, Base URL, and API Key.")
-            return
+            return None
         is_valid, error = validate_url(base_url)
         if not is_valid:
             self._message('showwarning', "提示", "Notice", "Base URL格式错误: {error}", "Invalid Base URL: {error}", error=error)
-            return
+            return None
 
-        backend = {
-            'name': name,
-            'base_url': base_url,
-            'api_key': api_key,
-            'enabled': self.proxy_enabled_var.get(),
-        }
-        backends = self.get_proxy_backends()
-        for index, current in enumerate(backends):
-            if current['name'] == name:
-                backends[index] = {**current, **backend}
-                break
+        formats = self._sync_proxy_formats()
+        if not formats:
+            self._message('showwarning', '配置不完整', 'Incomplete Configuration',
+                          '请至少选择一种 API 格式。', 'Select at least one API format.')
+            return None
+        backends = self._proxy_backend_rows()
+        index = self._proxy_edit_index
+        if index is None or index >= len(backends) or backends[index]['name'] != name:
+            if not explicit:
+                self._message('showwarning', '请确认后端', 'Confirm Proxy',
+                              '新增代理或更改名称时，请先点击「新增/更新」。',
+                              'Use Add/Update first when adding a proxy or changing its name.')
+                return None
+            index = next((i for i, backend in enumerate(backends) if backend['name'] == name), len(backends))
+        current = backends[index] if index < len(backends) else {}
+        try:
+            backend = normalized_proxy_backend({
+                **current,
+                'name': name,
+                'base_url': base_url,
+                'api_key': api_key,
+                'enabled': values['enabled'],
+                'formats': formats,
+                'model_formats': json.loads(values['model_formats'] or '{}'),
+            })
+        except ValueError as error:
+            self._message('showwarning', '模型格式无效', 'Invalid Model Formats',
+                          '请按模型 ID 填写非空协议列表，或留空清除覆盖。\n{error}',
+                          'Use a non-empty format list per model ID, or leave blank to clear overrides.\n{error}',
+                          error=error)
+            return None
+        config = {**self.config, 'proxy_backends': backends, 'proxy_base_url': base_url, 'proxy_api_key': api_key}
+        # Read pending prices before migrating their discovery engine, without publishing the old engine.
+        if self.model_price_tree is not None and self._model_price_rows:
+            result = self._collect_model_prices(self.model_price_tree, self.model_price_window)
+            if not result:
+                return None
+            config.update(result[0])
+        if index < len(backends):
+            self._migrate_proxy_owner(config, backends, index, backend)
+            backends[index] = backend
         else:
             backends.append(backend)
-        self.config['proxy_backends'] = backends
-        self.config['proxy_base_url'] = base_url
-        self.config['proxy_api_key'] = api_key
-        self._proxy_backends_changed()
+        return config, index
+
+    def _save_proxy_config(self, config, *, backup=True):
+        previous, self.config = self.config, config
+        if not self.save_config(backup=backup):
+            self.config = previous
+            return False
+        self.refresh_proxy_backend_tree()
+        return True
+
+    def _save_proxy_edit(self, edit, *, starting=False):
+        config, index = edit
+        if not self._save_proxy_config(config, backup=not starting):
+            return False
+        if self.model_price_tree is not None:
+            self._discard_model_price_rows()
+        self._show_proxy_model_formats(config['proxy_backends'][index])
+        self._remember_proxy_editor(index)
+        return starting or self._proxy_backends_changed()
 
     def remove_proxy_backend(self):
         selection = self.proxy_backend_tree.selection()
@@ -1102,31 +1507,52 @@ class StarFireAPP:
             self._message('showwarning', "提示", "Notice", "请先选择一个后端", "Select a backend first.")
             return
         index = int(selection[0])
-        backends = self.get_proxy_backends()
-        if index < len(backends):
-            del backends[index]
-        self.config['proxy_backends'] = backends
-        self._proxy_backends_changed()
+        backends = self._proxy_backend_rows()
+        if index >= len(backends):
+            return
+        del backends[index]
+        if self._save_proxy_config({**self.config, 'proxy_backends': backends}):
+            self._remember_proxy_editor(None)
+            self._proxy_backends_changed()
 
     def set_selected_proxy_backends_enabled(self, enabled):
         selections = self.proxy_backend_tree.selection()
         if not selections:
             self._message('showwarning', "提示", "Notice", "请先选择一个或多个后端", "Select one or more backends first.")
             return
-        backends = self.get_proxy_backends()
+        backends = self._proxy_backend_rows()
         for item_id in selections:
             index = int(item_id)
-            if index < len(backends):
-                backends[index]['enabled'] = enabled
-        self.config['proxy_backends'] = backends
+            if index >= len(backends):
+                continue
+            if enabled:
+                try:
+                    backends[index] = normalized_proxy_backend(backends[index])
+                except ValueError as error:
+                    self._message('showwarning', '格式无效', 'Invalid Formats',
+                                  '请先修正后端格式：{error}', 'Correct the backend formats first: {error}', error=error)
+                    return
+            backends[index]['enabled'] = enabled
+        if not self._save_proxy_config({**self.config, 'proxy_backends': backends}):
+            return
+        if str(self._proxy_edit_index) in selections:
+            self.proxy_enabled_var.set(enabled)
+            self._proxy_edit_original['enabled'] = enabled
         self._proxy_backends_changed()
 
     def _proxy_backends_changed(self):
-        self.save_config()
-        self.refresh_proxy_backend_tree()
+        sent = True
         if (applied := self._editable_registration()) is not None and applied.mode == 'proxy':
-            self._apply_live_configuration(applied, ('proxy_backends',), 'proxy_backends')
+            fields = ('proxy_backends', 'registered_models', 'model_engines', 'model_prices')
+            sent = self._apply_live_configuration(applied, fields, 'proxy_backends')
+        elif self._applied is not None and self._applied.mode == 'proxy':
+            sent = False
         self.load_models(refresh_prices=True)
+        if not sent:
+            self._message('showwarning', '配置已保存，节点未同步', 'Saved, Node Not Updated',
+                          '配置已保存到本地，但未能发送给运行中的节点。请检查连接或重新注册。',
+                          'Saved locally, but not sent to the running node. Check the connection or register again.')
+        return sent
     
     def create_widgets(self):
         log_frame = ttk.LabelFrame(self.root, text="📋 运行日志", padding=(8, 4))
@@ -1192,7 +1618,7 @@ class StarFireAPP:
         self.proxy_include_ollama_btn.pack(anchor=tk.W)
         
         proxy_url_frame = ttk.Frame(self.proxy_config_frame)
-        proxy_url_frame.pack(fill=tk.X, pady=5)
+        proxy_url_frame.pack(fill=tk.X, pady=2)
         ttk.Label(proxy_url_frame, text="名称:", width=10).pack(side=tk.LEFT)
         self.proxy_name_entry = ttk.Entry(proxy_url_frame, width=14)
         self.proxy_name_entry.insert(0, 'default')
@@ -1212,7 +1638,7 @@ class StarFireAPP:
         self.proxy_base_url_entry.bind('<FocusOut>', lambda e: (self.auto_save_config('proxy_base_url'), validate_proxy_url_on_blur()))
         
         proxy_key_frame = ttk.Frame(self.proxy_config_frame)
-        proxy_key_frame.pack(fill=tk.X, pady=5)
+        proxy_key_frame.pack(fill=tk.X, pady=2)
         ttk.Label(proxy_key_frame, text="API Key:", width=10).pack(side=tk.LEFT)
         self.proxy_api_key_entry = ttk.Entry(proxy_key_frame, show="*")
         self.proxy_api_key_entry.insert(0, self.config.get('proxy_api_key', ''))
@@ -1237,8 +1663,35 @@ class StarFireAPP:
             variable=self.proxy_enabled_var
         ).pack(side=tk.LEFT, padx=(8, 0))
 
+        format_frame = ttk.Frame(self.proxy_config_frame)
+        format_frame.pack(fill=tk.X, pady=2)
+        self.proxy_formats_label = ttk.Label(format_frame)
+        self.proxy_formats_label.pack(side=tk.LEFT, padx=(0, 5))
+        self.proxy_format_vars = {}
+        for fmt in PROXY_FORMATS:
+            var = self.proxy_format_vars[fmt] = tk.BooleanVar(value=fmt == 'openai')
+            ttk.Checkbutton(format_frame, text=fmt, variable=var, command=self._sync_proxy_formats).pack(
+                side=tk.LEFT, padx=(0, 2))
+        self.proxy_primary_label = ttk.Label(format_frame)
+        self.proxy_primary_label.pack(side=tk.LEFT, padx=(5, 3))
+        self.proxy_primary_var = tk.StringVar(value='openai')
+        self.proxy_primary_combo = ttk.Combobox(format_frame, textvariable=self.proxy_primary_var,
+                                                values=('openai',), state='readonly', width=10)
+        self.proxy_primary_combo.pack(side=tk.LEFT)
+
+        model_formats_frame = ttk.Frame(self.proxy_config_frame)
+        model_formats_frame.pack(fill=tk.X, pady=2)
+        self.proxy_model_formats_var = tk.StringVar()
+        self.proxy_model_formats_button = ttk.Button(model_formats_frame, command=self.edit_proxy_model_formats)
+        self.proxy_model_formats_button.pack(side=tk.LEFT, padx=(0, 5))
+        self.proxy_model_formats_clear = ttk.Button(model_formats_frame, width=6,
+                                                    command=lambda: self.proxy_model_formats_var.set(''))
+        self.proxy_model_formats_clear.pack(side=tk.LEFT, padx=(5, 0))
+        self.proxy_model_formats_hint = ttk.Label(self.proxy_config_frame, foreground='#666', font=('Arial', 8))
+        self.proxy_model_formats_hint.pack(anchor=tk.W)
+
         proxy_backend_buttons = ttk.Frame(self.proxy_config_frame)
-        proxy_backend_buttons.pack(fill=tk.X, pady=(5, 2))
+        proxy_backend_buttons.pack(fill=tk.X, pady=(2, 0))
         ttk.Button(
             proxy_backend_buttons,
             text="新增/更新",
@@ -1260,22 +1713,8 @@ class StarFireAPP:
             command=lambda: self.set_selected_proxy_backends_enabled(False)
         ).pack(side=tk.LEFT)
 
-        self.proxy_backend_tree = ttk.Treeview(
-            self.proxy_config_frame,
-            columns=('name', 'url', 'enabled'),
-            show='headings',
-            height=3,
-            selectmode='extended'
-        )
-        self.proxy_backend_tree.heading('name', text='名称')
-        self.proxy_backend_tree.heading('url', text='Base URL')
-        self.proxy_backend_tree.heading('enabled', text='状态')
-        self.proxy_backend_tree.column('name', width=100)
-        self.proxy_backend_tree.column('url', width=240)
-        self.proxy_backend_tree.column('enabled', width=70, anchor=tk.CENTER)
-        self.proxy_backend_tree.pack(fill=tk.X, pady=(3, 0))
-        self.proxy_backend_tree.bind('<<TreeviewSelect>>', self.on_proxy_backend_select)
-        self.refresh_proxy_backend_tree()
+        self._create_proxy_backend_tree(self.proxy_config_frame)
+        self.root.bind('<Configure>', lambda e: self._size_proxy_panel(e.height) if e.widget is self.root else None, add='+')
         
         # 根据当前模式显示/隐藏代理配置
         if self.model_mode_var.get() == 'proxy':
@@ -1737,9 +2176,17 @@ class StarFireAPP:
         }
         for column, source_text in headings.items():
             self.model_tree.heading(column, text=self.i18n.translate_source(source_text))
+        self.proxy_formats_label.config(text=self._text('默认格式:', 'Defaults:'))
+        self.proxy_primary_label.config(text=self._text('主格式:', 'Primary:'))
+        self.proxy_model_formats_button.config(text=self._text('按模型设置 API 格式…', 'API formats by model…'))
+        self.proxy_model_formats_clear.config(text=self._text('清空', 'Clear'))
+        self.proxy_model_formats_hint.config(text=self._text(
+            '新代理默认使用 OpenAI Chat。清空后所有模型继承代理默认格式。',
+            'New proxies default to OpenAI Chat. Clear to inherit defaults for all models.'))
         self.proxy_backend_tree.heading('name', text=self.i18n.translate_source('名称'))
         self.proxy_backend_tree.heading('url', text='Base URL')
-        self.proxy_backend_tree.heading('enabled', text=self.i18n.translate_source('状态'))
+        self.proxy_backend_tree.heading('formats', text=self._text('格式（主格式在前）', 'Formats (primary first)'))
+        self.proxy_backend_tree.heading('#0', text=self.i18n.translate_source('状态'))
         self.refresh_proxy_backend_tree()
         self._update_login_status()
         self._update_service_controls()
@@ -1881,7 +2328,12 @@ class StarFireAPP:
     
     def save_config_action(self):
         self._sync_form_to_config()
-        self.save_config()
+        if self._pending_proxy_edit():
+            edit = self._prepare_proxy_edit()
+            if not edit or not self._save_proxy_edit(edit):
+                return
+        elif not self.save_config():
+            return
         self.starfire_log("✓ 配置已保存", "green")
         self._message('showinfo', "成功", "Success", "配置已保存！", "Configuration saved.")
     
@@ -2325,24 +2777,31 @@ class StarFireAPP:
 
     def _apply_live_configuration(self, applied, fields, kind):
         config = {**applied.config, **{field: deepcopy(self.config[field]) for field in fields}}
-        if kind == 'proxy_backends':
-            config['proxy_backends'] = self.get_proxy_backends(enabled_only=True, config=config)
-        if kind == 'model_prices' and applied.parallel:
-            # A managed node keeps its warmed selection until the next start.
-            config['registered_models'] = applied.config['registered_models']
-            config['model_engines'] = applied.config['model_engines']
-        elif kind == 'model_prices':
-            self._select_registration_models(config)
-        settings = replace(applied, config=config)
-        if settings == applied:
-            return 0
+        kinds = [kind]
         try:
+            if kind == 'proxy_backends':
+                config['proxy_backends'] = self.get_proxy_backends(enabled_only=True, config=config)
+                if 'registered_models' in fields:
+                    self._select_registration_models(config)
+                    if model_price_payload(config) != model_price_payload(applied.config):
+                        kinds.append('model_prices')
+            elif kind == 'model_prices' and applied.parallel:
+                # A managed node keeps its warmed selection until the next start.
+                config['registered_models'] = applied.config['registered_models']
+                config['model_engines'] = applied.config['model_engines']
+            elif kind == 'model_prices':
+                self._select_registration_models(config)
+            settings = replace(applied, config=config)
+            if settings == applied:
+                return True
             self._cache_node_configuration(settings)
         except ValueError as error:
             self._report_service_error(error)
-            return 0
+            return False
         self._applied = settings
-        return self.tcp_server.send_to_all_clients(self._node_messages[kind], self._process_generation)
+        # Cache the complete snapshot first so a reconnect can replay even a partial send.
+        return all(self.tcp_server.send_to_all_clients(self._node_messages[k], self._process_generation)
+                   for k in kinds)
 
     @staticmethod
     def _request_token(request: Request) -> str:
@@ -2599,14 +3058,18 @@ class StarFireAPP:
         tree = self.model_price_tree
         if tree is None:
             return True
+        if self._model_price_rows and not self.save_all_model_prices(tree, self.model_price_window, auto=True, sync=sync):
+            return False
+        self._discard_model_price_rows()
+        return True
+
+    def _discard_model_price_rows(self):
+        tree = self.model_price_tree
         if self._model_price_rows:
-            if not self.save_all_model_prices(tree, self.model_price_window, auto=True, sync=sync):
-                return False
             tree.delete(*self._model_price_rows)
             self._model_price_rows = []
         for widget in tree.winfo_children():
             widget.destroy()  # Inline editors belong to rows that have just been replaced.
-        return True
 
     def _render_model_price_list(self, revision, request, tree, config, models, errors):
         if (self.quitting or revision != self._inventory_revision or request is not self._price_request
@@ -2745,7 +3208,7 @@ class StarFireAPP:
         edit_entry.bind('<Return>', save_edit)
         edit_entry.bind('<Escape>', cancel_edit)
     
-    def save_all_model_prices(self, tree, window, auto=False, *, sync=True):
+    def _collect_model_prices(self, tree, window):
         prices = dict(self.config.get('model_prices', {}))
         engines = dict(self.config.get('model_engines', {}))
         selected = dict.fromkeys(self.config.get('registered_models', []))
@@ -2759,8 +3222,8 @@ class StarFireAPP:
                 if not all(map(valid_model_price, (ippm, oppm, cippm))):
                     self._message('showerror', '错误', 'Error', '{model} 的价格必须为有限非负数。',
                                   '{model} requires finite, non-negative prices.', parent=window, model=name)
-                    return False
-                prices[name] = {'engine': engine, 'ippm': ippm, 'oppm': oppm, 'cippm': cippm}
+                    return None
+                prices[name] = {**prices.get(name, {}), 'engine': engine, 'ippm': ippm, 'oppm': oppm, 'cippm': cippm}
             elif registered and prices.get(name, {}).get('engine', engine) != engine:
                 prices.pop(name)
             if registered:
@@ -2770,7 +3233,13 @@ class StarFireAPP:
             elif saved_engine == engine:
                 selected.pop(name, None)
 
-        fields = {'registered_models': list(selected), 'model_prices': prices, 'model_engines': engines}
+        return {'registered_models': list(selected), 'model_prices': prices, 'model_engines': engines}, selected_count
+
+    def save_all_model_prices(self, tree, window, auto=False, *, sync=True):
+        result = self._collect_model_prices(tree, window)
+        if not result:
+            return False
+        fields, selected_count = result
         changed = any(self.config.get(key) != value for key, value in fields.items())
         if changed:
             self.config.update(fields)
@@ -2932,7 +3401,12 @@ class StarFireAPP:
             return
         try:
             self._sync_form_to_config()
-            config = deepcopy(self.config)
+            edit = None
+            if self._pending_proxy_edit():
+                edit = self._prepare_proxy_edit()
+                if not edit:
+                    return
+            config = deepcopy(edit[0] if edit else self.config)
             config['host'], config['username'] = self._account_key(config)
             valid, error = validate_host(config['host'])
             if not valid:
@@ -2965,7 +3439,10 @@ class StarFireAPP:
         except (OSError, RuntimeError, ValueError) as error:
             self._report_service_error(error)
             return
-        self.save_config(backup=False)
+        saved = self._save_proxy_edit(edit, starting=True) if edit else self.save_config(backup=False)
+        if not saved:
+            self._report_service_error(self._text('无法写入配置文件。', 'Could not write the configuration file.'))
+            return
         self._applied = replace(settings, executable=executable)
         self.user_stopped = False
         self.restart_attempt = 0
@@ -2993,7 +3470,7 @@ class StarFireAPP:
         scope = node_engine(config)
         if engine == 'ollama':
             return scope in ('ollama', 'all')
-        return scope in ('openai', 'all') and engine in ('openai', 'anthropic', 'responses')
+        return scope in ('openai', 'all') and engine in PROXY_FORMATS
 
     def _launch_applied(self, automatic=False):
         if self._applied is None or self.user_stopped or self.quitting or self._service_cancel is not None:
@@ -3227,7 +3704,7 @@ class StarFireAPP:
             self.starfire_log(self._text('正在向 {source} 转发请求。', 'Forwarding request to {source}.', source=source))
         else:
             zh, en, color = _NODE_MESSAGES[kind]
-            self.starfire_log(self._text(zh, en), color)
+            self.starfire_log(self._text(zh, en, status=value), color)
             if kind in ('sent', 'online', 'disconnected'):
                 self._gateway_online = kind == 'online'
                 self._update_service_controls()
@@ -3410,7 +3887,10 @@ class StarFireAPP:
         config = deepcopy(self.config)
         config['model_mode'] = self.model_mode_var.get()
         config['ollama_managed'] = self.ollama_managed_var.get() and config['model_mode'] == 'ollama'
-        config['proxy_backends'] = self.get_proxy_backends(enabled_only=True, config=config)
+        if config['model_mode'] == 'proxy':
+            config['proxy_backends'] = self._proxy_backend_rows(enabled_only=True, config=config)
+        else:
+            config['proxy_backends'] = []
         return config, self._owned_ollama if config['ollama_managed'] else None
 
     @staticmethod
@@ -3437,10 +3917,24 @@ class StarFireAPP:
         if mode == 'proxy':
             for index, backend in enumerate(config['proxy_backends'], 1):
                 try:
+                    engine = normalized_proxy_backend(backend)['format']
+                except ValueError as error:
+                    errors.append((f'Proxy #{index}', str(error)))
+                    continue
+                try:
                     base = backend['base_url'].rstrip('/')
-                    engine = backend.get('format', 'openai')
-                    headers = ({'x-api-key': backend['api_key'], 'anthropic-version': '2023-06-01'}
-                               if engine == 'anthropic' else {'Authorization': f"Bearer {backend['api_key']}"})
+                    headers = (
+                        {
+                            'User-Agent': PROXY_MODELS_USER_AGENT,
+                            'x-api-key': backend['api_key'],
+                            'anthropic-version': '2023-06-01',
+                        }
+                        if engine == 'anthropic'
+                        else {
+                            'User-Agent': PROXY_MODELS_USER_AGENT,
+                            'Authorization': f"Bearer {backend['api_key']}",
+                        }
+                    )
                     url = base + ('/models' if base.endswith('/v1') else '/v1/models')
                     with urlopen(Request(url, headers=headers), timeout=10) as response:
                         payload = json.load(response)
@@ -3538,15 +4032,24 @@ class StarFireAPP:
             return
         # Legacy selections without custom prices had no owner. Only migrate names a source actually lists.
         resolved = {}
+        changed_primary = False
+        proxies = [] if errors else [proxy_formats(b) for b in config.get('proxy_backends', []) if b.get('enabled', True)]
         for name in self.config.get('registered_models', []):
-            if not model_engine(self.config, name):
-                for engine, items in models.items():
-                    if name in items:
-                        resolved[name] = engine
-                        break
+            owner = model_engine(self.config, name)
+            sources = [engine for engine, items in models.items() if name in items]
+            if not owner and sources:
+                resolved[name] = sources[0]
+            elif len(proxies) == 1 and owner not in sources:
+                # Without the pre-edit configuration, a secondary format cannot identify one of several proxies.
+                formats = proxies[0]
+                if owner in formats and formats[0] in sources:
+                    resolved[name] = formats[0]
+                    changed_primary = True
         if resolved:
-            self.config.setdefault('model_engines', {}).update(resolved)
+            self._set_model_owners(self.config, resolved, update_prices=changed_primary)
             self.save_config(backup=False)
+            if changed_primary and (applied := self._editable_registration()) is not None:
+                self._apply_live_configuration(applied, ('model_engines', 'model_prices'), 'model_prices')
         selection = self.model_tree.selection()
         selected = self.model_tree.item(selection[0], 'values')[1] if selection else None
         if rows := self.model_tree.get_children():

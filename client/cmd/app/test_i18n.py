@@ -34,6 +34,460 @@ class I18nTests(unittest.TestCase):
         self.assertNotIn('token', saved)
         self.assertEqual(app._jwt_for(saved), 'session')
 
+    def test_legacy_proxy_requires_saved_endpoint(self):
+        app = object.__new__(star_fire.StarFireAPP)
+        with tempfile.TemporaryDirectory() as directory:
+            app.config_file = os.path.join(directory, 'config.json')
+            path = Path(app.config_file)
+            path.write_text(json.dumps({'proxy_api_key': 'fixture'}), encoding='utf-8')
+            app.load_config()
+            self.assertEqual(app.config['proxy_backends'], [])
+            path.write_text(json.dumps({'proxy_api_key': 'fixture', 'proxy_base_url': 'https://proxy.test/v1'}), encoding='utf-8')
+            app.load_config()
+            backend = app.config['proxy_backends'][0]
+            self.assertEqual(backend['base_url'], 'https://proxy.test/v1')
+            self.assertEqual((backend['format'], backend['formats']), ('openai', ['openai']))
+
+    def test_proxy_formats_round_trip_legacy_and_ordered_backends(self):
+        app = object.__new__(star_fire.StarFireAPP)
+        app.config_file = 'unused.json'
+        endpoint = {'base_url': 'https://proxy.test/v1', 'api_key': 'fixture'}
+        config = {'proxy_backends': [
+            {**endpoint, 'format': 'anthropic', 'enabled': False},
+            {**endpoint, 'format': ' OpenAI-Responses ', 'formats': []},
+            {**endpoint, 'route_id': 'route-a', 'format': 'openai',
+             'formats': [' Responses ', 'anthropic', 'openai-responses', 'OpenAI-Chat'],
+             'model_formats': {'GPT-5': [' OpenAI-chat ', 'openai', 'OPENAI-RESPONSES'],
+                               'gpt-5': [' Anthropic ']}},
+        ]}
+        files = mock.mock_open(read_data=json.dumps(config))
+        with mock.patch.object(star_fire.os.path, 'exists', return_value=True), mock.patch('builtins.open', files):
+            app.load_config()
+            app.save_config(backup=False)
+        saved = json.loads(''.join(call.args[0] for call in files().write.call_args_list))
+        self.assertEqual([b['formats'] for b in saved['proxy_backends']],
+                         [['anthropic'], ['responses'], ['responses', 'anthropic', 'openai']])
+        enabled = app.get_proxy_backends(enabled_only=True, config=saved)
+        self.assertEqual([b['format'] for b in enabled], ['responses', 'responses'])
+        self.assertEqual(enabled[1]['route_id'], 'route-a')
+        expected = {'GPT-5': ['openai', 'responses'], 'gpt-5': ['anthropic']}
+        self.assertEqual(saved['proxy_backends'][2]['model_formats'], expected)
+        self.assertEqual(enabled[1]['model_formats'], expected)
+        self.assertNotIn('model_formats', enabled[0])
+
+    def _proxy_editor(self):
+        app = object.__new__(star_fire.StarFireAPP)
+        app.i18n = i18n.I18n('en_US')
+        app.config = {'proxy_backends': [{'name': 'one', 'base_url': 'https://proxy.test/v1',
+                                          'api_key': 'fixture', 'route_id': 'route-a',
+                                          'formats': ['anthropic', 'responses', 'openai'],
+                                          'model_formats': {'Claude': ['anthropic']}}]}
+        app.proxy_backend_tree = mock.Mock()
+        app._fit_proxy_backend_columns = mock.Mock()
+        app.proxy_backend_tree.selection.return_value = ('0',)
+        app.proxy_backend_tree.get_children.return_value = ()
+        app.proxy_name_entry, app.proxy_base_url_entry, app.proxy_api_key_entry = mock.Mock(), mock.Mock(), mock.Mock()
+        app.proxy_name_entry.get.return_value = 'one'
+        app.proxy_base_url_entry.get.return_value = 'https://proxy.test/v1'
+        app.proxy_api_key_entry.get.return_value = 'fixture'
+        tcl = star_fire.tk.Tcl()
+        app.proxy_enabled_var = star_fire.tk.BooleanVar(tcl)
+        app.proxy_primary_var = star_fire.tk.StringVar(tcl)
+        app.proxy_model_formats_var = star_fire.tk.StringVar(tcl)
+        app.proxy_primary_combo = {}
+        app.proxy_format_vars = {fmt: star_fire.tk.BooleanVar(tcl) for fmt in star_fire.PROXY_FORMATS}
+        app._proxy_backends_changed, app._message = mock.Mock(), mock.Mock()
+        app.model_price_tree = None
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        app.config_file = Path(directory.name) / 'starfire_config.json'
+        app.save_config = mock.Mock(side_effect=lambda **kw: star_fire.StarFireAPP.save_config(app, backup=False))
+        app.on_proxy_backend_select()
+        return app
+
+    def _format_form(self):
+        app = self._proxy_editor()
+        del app._proxy_backends_changed
+        app.config['proxy_backends'][0].update(format='openai', formats=['openai'], enabled=True)
+        app.on_proxy_backend_select()
+        app.config.update(model_mode='proxy', host='https://gateway.test', username='user',
+                          jwt_identity=['https://gateway.test', 'user'], jwt_token='fixture',
+                          registered_models=['M', 'local'], model_engines={'M': 'openai', 'local': 'ollama'},
+                          model_prices={'M': {'engine': 'openai', 'ippm': '2.4', 'oppm': '14', 'cippm': '0.12'}})
+        for field, value in {'host_entry': app.config['host'], 'username_entry': 'user', 'password_entry': '',
+                             'model_mode_var': 'proxy', 'ollama_num_parallel_entry': '1', 'ollama_managed_var': False}.items():
+            setattr(app, field, mock.Mock(**{'get.return_value': value}))
+        app._applied = app._service_cancel = app.model_price_tree = None
+        app.quitting = app.user_stopped = False
+        app._process_generation = 1
+        app.tcp_server = mock.Mock(running=True)
+        app.tcp_server.send_to_all_clients.return_value = 1
+        app.load_models, app.starfire_log = mock.Mock(), mock.Mock()
+        app._launch_applied, app.fetch_membership_data = mock.Mock(), mock.Mock()
+        self.enterContext(mock.patch.object(star_fire, 'get_resource_path', return_value=star_fire.__file__))
+        return app
+
+    def test_proxy_global_save_commits_formats_and_pushes_live(self):
+        app = self._format_form()
+        app.start_starfire()
+        app.proxy_format_vars['responses'].set(True)
+        app.proxy_model_formats_var.set('{"M":["responses"]}')
+        app.save_config_action()
+        saved = json.loads(app.config_file.read_text(encoding='utf-8'))
+        backend, = saved['proxy_backends']
+        self.assertEqual(backend['formats'], ['openai', 'responses'])
+        self.assertEqual(backend['model_formats'], {'M': ['responses']})
+        self.assertEqual(backend['route_id'], 'route-a')
+        self.assertEqual(saved['model_engines']['M'], 'openai')
+        app.tcp_server.send_to_all_clients.assert_called_once()
+        frame = json.loads(app.tcp_server.send_to_all_clients.call_args.args[0])
+        self.assertEqual(frame['data'], [backend])
+        app.save_config_action()
+        app.tcp_server.send_to_all_clients.assert_called_once()
+
+    def test_proxy_register_commits_replacement_before_snapshot(self):
+        app = self._format_form()
+        app.proxy_format_vars['openai'].set(False)
+        app.proxy_format_vars['responses'].set(True)
+        app.proxy_model_formats_var.set('')
+        app.start_starfire()
+        app._launch_applied.assert_called_once()
+        settings = app._applied.config
+        self.assertEqual(settings['proxy_backends'][0]['formats'], ['responses'])
+        self.assertNotIn('model_formats', settings['proxy_backends'][0])
+        self.assertEqual(settings['registered_models'], ['M'])
+        self.assertEqual(star_fire.model_price_payload(settings), [
+            {'model': 'M', 'engine': 'responses', 'ippm': '2.4', 'oppm': '14', 'cippm': '0.12'}])
+        saved = json.loads(app.config_file.read_text(encoding='utf-8'))
+        self.assertEqual(saved['model_prices']['M']['engine'], 'responses')
+        self.assertEqual(saved['model_engines'], {'M': 'responses', 'local': 'ollama'})
+
+    def test_proxy_update_replaces_live_owner_and_reports_unsent_changes(self):
+        app = self._format_form()
+        app.start_starfire()
+        app.proxy_format_vars['openai'].set(False)
+        app.proxy_format_vars['responses'].set(True)
+        app.add_or_update_proxy_backend()
+        frames = [json.loads(call.args[0]) for call in app.tcp_server.send_to_all_clients.call_args_list]
+        self.assertEqual([f['type'] for f in frames], ['proxy_backends', 'model_prices'])
+        self.assertEqual(frames[1]['data'][0]['engine'], 'responses')
+        app.tcp_server.send_to_all_clients.return_value = 0
+        app.proxy_model_formats_var.set('{"M":["anthropic"]}')
+        app.save_config_action()
+        self.assertEqual(app._message.call_args.args[0], 'showwarning')
+        self.assertEqual(json.loads(app._node_messages['proxy_backends'])['data'][0]['model_formats'],
+                         {'M': ['anthropic']})
+
+    def test_proxy_invalid_edits_block_save_and_start(self):
+        for action in ('save_config_action', 'start_starfire'):
+            with self.subTest(action=action):
+                app = self._format_form()
+                app.proxy_format_vars['openai'].set(False)
+                getattr(app, action)()
+                app.save_config.assert_not_called()
+                app._launch_applied.assert_not_called()
+                self.assertEqual(app._message.call_args.args[0], 'showwarning')
+
+    def test_proxy_save_after_bulk_disable_respects_latest_checkbox(self):
+        app = self._format_form()
+        app.set_selected_proxy_backends_enabled(False)
+        self.assertFalse(app.config['proxy_backends'][0]['enabled'])
+        app.proxy_enabled_var.set(True)
+        app.save_config_action()
+        self.assertTrue(app.config['proxy_backends'][0]['enabled'])
+
+    def test_proxy_failed_save_keeps_edits_pending_without_changing_node(self):
+        app = self._format_form()
+        app.start_starfire()
+        app.proxy_format_vars['responses'].set(True)
+        app.proxy_primary_var.set('responses')
+        with mock.patch.object(app, 'save_config', return_value=False):
+            app.save_config_action()
+        self.assertEqual(app.config['proxy_backends'][0]['formats'], ['openai'])
+        self.assertEqual(app.config['model_engines']['M'], 'openai')
+        app.tcp_server.send_to_all_clients.assert_not_called()
+        app.save_config_action()
+        self.assertEqual(app._applied.config['model_engines']['M'], 'responses')
+
+    def test_proxy_invalid_registration_does_not_save_or_start_discovery(self):
+        app = self._format_form()
+        app.config['jwt_token'] = ''
+        app.proxy_format_vars['responses'].set(True)
+        app.start_starfire()
+        app.save_config.assert_not_called()
+        app.load_models.assert_not_called()
+        app._launch_applied.assert_not_called()
+
+    def test_proxy_primary_change_includes_unsaved_price_row_in_live_update(self):
+        app = self._format_form()
+        app.start_starfire()
+        app.model_price_window = mock.Mock()
+        app.model_price_tree = mock.Mock()
+        app.model_price_tree.winfo_children.return_value = ()
+        app._model_price_rows = ['row']
+        app.model_price_tree.item.side_effect = lambda row, field: {
+            'values': ('Selected', 'M', 'openai', '2.7', '14', '0.12', 'Configured'),
+            'tags': ('registered', 'configured'),
+        }[field]
+        app.proxy_format_vars['openai'].set(False)
+        app.proxy_format_vars['responses'].set(True)
+        app.save_config_action()
+        frames = [json.loads(call.args[0]) for call in app.tcp_server.send_to_all_clients.call_args_list]
+        self.assertEqual([f['type'] for f in frames], ['proxy_backends', 'model_prices'])
+        self.assertEqual(frames[1]['data'], [
+            {'model': 'M', 'engine': 'responses', 'ippm': '2.7', 'oppm': '14', 'cippm': '0.12'}])
+        self.assertFalse(app._model_price_rows)
+
+    def test_proxy_save_preserves_other_routes_and_does_not_restore_removed_row(self):
+        app = self._format_form()
+        other = dict(app.config['proxy_backends'][0], name='two', route_id='route-b')
+        app.config['proxy_backends'].append(other.copy())
+        app.proxy_format_vars['openai'].set(False)
+        app.proxy_format_vars['responses'].set(True)
+        app.save_config_action()
+        self.assertEqual(app.config['proxy_backends'][0]['formats'], ['responses'])
+        self.assertEqual(app.config['proxy_backends'][1], other)
+        self.assertEqual(app.config['model_engines']['M'], 'openai')
+        app.remove_proxy_backend()
+        app.proxy_backend_tree.selection.return_value = ()
+        app.save_config_action()
+        self.assertEqual(app.config['proxy_backends'], [other])
+
+    def test_proxy_refresh_does_not_transfer_ambiguous_owner_to_another_proxy(self):
+        app = self._format_form()
+        for name, formats in [('two', ['responses']), ('three', ['anthropic', 'openai'])]:
+            app.config['proxy_backends'].append({
+                'name': name, 'base_url': f'https://{name}.test/v1', 'api_key': 'fixture', 'formats': formats,
+            })
+        app.start_starfire()
+        app.proxy_format_vars['openai'].set(False)
+        app.proxy_format_vars['responses'].set(True)
+        app.save_config_action()
+        app._inventory_revision = 1
+        app.model_categories = {}
+        app.model_tree = mock.Mock()
+        app.model_tree.selection.return_value = app.model_tree.get_children.return_value = ()
+        app.status_label, app._update_service_controls = mock.Mock(), mock.Mock()
+        app.update_model_colors, app.update_running_label = mock.Mock(), mock.Mock()
+        models = {'responses': {'M': {}}, 'anthropic': {'M': {}}}
+        app._render_inventory(1, app.config, models, set(), [])
+        self.assertEqual(app.config['model_engines']['M'], 'openai')
+        self.assertEqual(app._applied.config['model_prices']['M']['engine'], 'openai')
+        app.tcp_server.send_to_all_clients.assert_called_once()
+
+    def test_proxy_editor_selects_primary_and_rejects_empty_formats(self):
+        app = self._proxy_editor()
+        self.assertEqual(app.proxy_primary_var.get(), 'anthropic')
+        self.assertEqual(json.loads(app.proxy_model_formats_var.get()), {'Claude': ['anthropic']})
+        self.assertTrue(all(var.get() for var in app.proxy_format_vars.values()))
+        app.proxy_format_vars['anthropic'].set(False)
+        app._sync_proxy_formats()
+        self.assertEqual(app.proxy_primary_var.get(), 'responses')
+        app.proxy_primary_var.set('openai')
+        app.add_or_update_proxy_backend()
+        backend, = app.config['proxy_backends']
+        self.assertEqual((backend['route_id'], backend['format'], backend['formats']),
+                         ('route-a', 'openai', ['openai', 'responses']))
+        app.refresh_proxy_backend_tree()
+        self.assertIn('openai, responses', app.proxy_backend_tree.insert.call_args.kwargs['values'])
+        self.assertEqual(backend['model_formats'], {'Claude': ['anthropic']})
+        for var in app.proxy_format_vars.values():
+            var.set(False)
+        app.add_or_update_proxy_backend()
+        app._message.assert_called_once()
+        app._proxy_backends_changed.assert_called_once()
+
+    def test_proxy_backend_status_and_scrollbars(self):
+        app = self._proxy_editor()
+        del app._fit_proxy_backend_columns
+        try:
+            root = star_fire.tk.Tk()
+        except star_fire.tk.TclError as error:
+            self.skipTest(str(error))
+        self.addCleanup(root.destroy)
+        root.attributes('-alpha', 0)
+        root.geometry('460x240')
+        app.config['proxy_backends'] = [
+            {'name': f'backend-{i}', 'base_url': 'https://proxy.test/' + 'a' * 80, 'enabled': i % 2 == 0}
+            for i in range(20)
+        ]
+        app._create_proxy_backend_tree(root)
+        root.update()
+        tree = app.proxy_backend_tree
+        self.assertEqual((tree.item('0', 'text'), tree.item('1', 'text')), ('Enabled', 'Disabled'))
+        icons = [tree.tag_configure(tree.item(i, 'tags')[0], 'image') for i in ('0', '1')]
+        self.assertTrue(all(icons))
+        self.assertNotEqual(*icons)
+        self.assertTrue(tree.bbox('5'))
+        self.assertFalse(tree.bbox('19'))
+        for bar in tree.master.winfo_children():
+            if isinstance(bar, star_fire.ttk.Scrollbar):
+                bar.tk.call(bar['command'], 'moveto', 1)
+        root.update_idletasks()
+        self.assertTrue(tree.bbox('19'))
+        self.assertGreater(tree.xview()[0], 0)
+        tree.selection_set('18', '19')
+        app.set_selected_proxy_backends_enabled(False)
+        app.refresh_proxy_backend_tree()
+        self.assertEqual(tree.item('18', 'text'), 'Disabled')
+        self.assertEqual(tree.item('18', 'tags'), tree.item('19', 'tags'))
+
+    def test_proxy_format_dialog_inherits_and_saves_only_explicit_models(self):
+        app = self._proxy_editor()
+        try:
+            app.root = star_fire.tk.Tk()
+        except star_fire.tk.TclError as error:
+            self.skipTest(str(error))
+        self.addCleanup(app.root.destroy)
+        app.root.withdraw()
+        app._text = lambda zh, en, **kwargs: en.format(**kwargs)
+        app._ui_events = Queue()
+        app.config['proxy_backends'][0].pop('formats')
+        app.on_proxy_backend_select()
+        app.root.report_callback_exception = lambda _, exc, tb: self.fail(str(exc))
+
+        def widgets(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from widgets(child)
+
+        def open_dialog():
+            with mock.patch.object(app, '_read_inventory', return_value=({'openai': {'A': {}, 'B': {}}}, set(), [])) as read:
+                app.edit_proxy_model_formats()
+                callback, args = app._ui_events.get(timeout=3)
+                callback(*args)
+                backend, = read.call_args.args[0]['proxy_backends']
+                self.assertEqual((backend['base_url'], backend['formats']), ('https://proxy.test/v1', ['openai']))
+            controls = list(widgets(app.root))
+            buttons = {w['text']: w for w in controls if isinstance(w, star_fire.ttk.Button)}
+            rows = {w['text']: w for w in controls if isinstance(w, star_fire.ttk.Label) and w['text'] in ('Claude', 'A', 'B')}
+            return buttons, rows
+
+        def checkbox(label, column):
+            return label.master.grid_slaves(row=label.grid_info()['row'], column=column)[0]
+
+        buttons, rows = open_dialog()
+        self.assertTrue(checkbox(rows['A'], 1).instate(['selected']))
+        checkbox(rows['A'], 2).invoke()
+        buttons['Cancel'].invoke()
+        self.assertEqual(json.loads(app.proxy_model_formats_var.get()), {'Claude': ['anthropic']})
+        buttons, rows = open_dialog()
+        checkbox(rows['Claude'], 4).invoke()
+        checkbox(rows['A'], 1).invoke()
+        buttons['OK'].invoke()
+        self.assertTrue(buttons['OK'].winfo_exists())
+        checkbox(rows['A'], 2).invoke()
+        checkbox(rows['A'], 3).invoke()
+        buttons['OK'].invoke()
+        app.add_or_update_proxy_backend()
+        self.assertEqual(app.config['proxy_backends'][0]['model_formats'], {'A': ['responses', 'anthropic']})
+
+    def test_proxy_editor_validates_replaces_and_clears_model_formats(self):
+        app = self._proxy_editor()
+        for raw in ('{', 'null', '[]', '{"M":[]}', '{"M":"openai"}', '{"M":["openai","unknown"]}',
+                    '{"M":[null]}', '{"":["openai"]}', '{" M ":["openai"]}'):
+            with self.subTest(raw=raw):
+                app.proxy_model_formats_var.set(raw)
+                app.add_or_update_proxy_backend()
+                app._message.assert_called_once()
+                app._message.reset_mock()
+                app._proxy_backends_changed.assert_not_called()
+                self.assertEqual(app.config['proxy_backends'][0]['model_formats'], {'Claude': ['anthropic']})
+
+        app.proxy_model_formats_var.set('{"M":[" OpenAI-Responses ","responses"]}')
+        app.add_or_update_proxy_backend()
+        app.set_selected_proxy_backends_enabled(False)
+        self.assertEqual(app.get_proxy_backends(enabled_only=True), [])
+        app.set_selected_proxy_backends_enabled(True)
+        self.assertEqual(app.get_proxy_backends(enabled_only=True)[0]['model_formats'], {'M': ['responses']})
+        app.proxy_model_formats_var.set('')
+        app.add_or_update_proxy_backend()
+        self.assertNotIn('model_formats', app.config['proxy_backends'][0])
+        self.assertEqual(app.config['proxy_backends'][0]['route_id'], 'route-a')
+
+    def test_invalid_manual_proxy_formats_are_preserved_but_not_applied(self):
+        app = self._proxy_editor()
+        app.config_file = 'unused.json'
+        endpoint = {'name': 'one', 'base_url': 'https://proxy.test/v1', 'api_key': 'fixture'}
+        for invalid in ({'model_formats': {'M': []}}, {'formats': ['openai', 'unknown']}, {'format': 'invalid'}):
+            with self.subTest(invalid=invalid):
+                backend = {**endpoint, **invalid}
+                config = {'model_mode': 'proxy', 'proxy_backends': [backend]}
+                files = mock.mock_open(read_data=json.dumps(config))
+                with mock.patch.object(star_fire.os.path, 'exists', return_value=True), mock.patch('builtins.open', files):
+                    app.load_config()
+                    app.refresh_proxy_backend_tree()
+                    app.on_proxy_backend_select()
+                    app.save_config(backup=False)
+                saved = json.loads(''.join(call.args[0] for call in files().write.call_args_list))
+                self.assertEqual(saved['proxy_backends'], [backend])
+                with self.assertRaises(ValueError):
+                    app.get_proxy_backends(enabled_only=True)
+                with mock.patch.object(star_fire, 'urlopen') as open_url:
+                    _, _, errors = app._read_inventory(app.config, None)
+                self.assertTrue(errors)
+                open_url.assert_not_called()
+                app.add_or_update_proxy_backend()
+                app._proxy_backends_changed.assert_not_called()
+
+    def test_proxy_inventory_uses_primary_once_for_discovery_and_owner(self):
+        config = {'model_mode': 'proxy', 'proxy_backends': [{
+            'base_url': 'https://proxy.test/v1', 'api_key': 'fixture', 'format': 'openai',
+            'formats': ['anthropic', 'responses', 'openai'],
+            'model_formats': {'proxy-model': ['responses'], 'not-discovered': ['openai']},
+        }]}
+        response = io.BytesIO(b'{"data":[{"id":"proxy-model"}]}')
+        with mock.patch.object(star_fire, 'urlopen', return_value=response) as open_url:
+            models, _, errors = star_fire.StarFireAPP._read_inventory(config, None)
+        open_url.assert_called_once()
+        headers = open_url.call_args.args[0].headers
+        self.assertEqual(headers['X-api-key'], 'fixture')
+        self.assertNotIn('Authorization', headers)
+        self.assertEqual(errors, [])
+        self.assertEqual(models, {'anthropic': {'proxy-model': {}}})
+
+    def test_proxy_inventory_sends_explicit_user_agent(self):
+        config = {
+            'model_mode': 'proxy',
+            'proxy_backends': [
+                {'base_url': 'https://proxy.test/v1', 'api_key': 'fixture', 'format': 'openai'},
+            ],
+        }
+        response = io.BytesIO(b'{"data":[{"id":"proxy-model"}]}')
+        with mock.patch.object(star_fire, 'urlopen', return_value=response) as open_url:
+            models, _, errors = star_fire.StarFireAPP._read_inventory(config, None)
+
+        request = open_url.call_args.args[0]
+        self.assertEqual(request.headers['User-agent'], star_fire.PROXY_MODELS_USER_AGENT)
+        self.assertEqual(request.headers['Authorization'], 'Bearer fixture')
+        self.assertEqual(errors, [])
+        self.assertIn('proxy-model', models['openai'])
+
+    def test_primary_change_updates_one_proxy_owner_and_keeps_prices(self):
+        app = object.__new__(star_fire.StarFireAPP)
+        app.i18n = i18n.I18n('en_US')
+        app._inventory_revision, app.quitting = 1, False
+        app.config = {'model_mode': 'proxy', 'registered_models': ['remote', 'local'],
+                      'model_prices': {'remote': {'engine': 'openai', 'ippm': '2.5'}},
+                      'model_engines': {'local': 'ollama'},
+                      'proxy_backends': [{'formats': ['responses', 'openai']}]}
+        app.save_config = mock.Mock()
+        app.model_categories = {}
+        app.model_tree = mock.Mock()
+        app.model_tree.selection.return_value = app.model_tree.get_children.return_value = ()
+        app.status_label, app.starfire_log = mock.Mock(), mock.Mock()
+        app._update_service_controls, app.update_model_colors, app.update_running_label = mock.Mock(), mock.Mock(), mock.Mock()
+        app._applied = star_fire.RegistrationSettings('node', {**app.config, 'registered_models': ['remote']}, None, 0)
+        app._editable_registration = lambda: app._applied
+        app.tcp_server, app._process_generation = mock.Mock(), 1
+        app._render_inventory(1, app.config, {'responses': {'remote': {}, 'local': {}}}, set(), [])
+        self.assertEqual(app.config['model_engines'], {'remote': 'responses', 'local': 'ollama'})
+        self.assertEqual(app.config['model_prices']['remote'], {'engine': 'responses', 'ippm': '2.5'})
+        frame = json.loads(app.tcp_server.send_to_all_clients.call_args.args[0])
+        self.assertEqual(frame['type'], 'model_prices')
+        price, = frame['data']
+        self.assertEqual((price['model'], price['engine'], price['ippm']), ('remote', 'responses', '2.5'))
+
     def test_income_message_currency_is_normalized_to_rmb(self):
         self.assertEqual(
             star_fire.parse_income_message('income: 1.25 USD'),
@@ -67,6 +521,44 @@ class I18nTests(unittest.TestCase):
         self.assertIn('Forwarding request to Proxy (openai).', messages)
         self.assertIn('Node could not process the request.', messages)
         self.assertNotIn('private', '\n'.join(messages))
+
+    def test_node_request_errors_show_only_the_stage_and_http_status(self):
+        app = object.__new__(star_fire.StarFireAPP)
+        app._process_generation, app.user_stopped, app._gateway_online = 2, False, True
+        app.starfire_log = mock.Mock()
+        prefix = '2026/01/02 03:04:05 handle inference error: ts_ms=123 side=node fp=private event=inference_error '
+        cases = [
+            ('apply proxy backends error: private', 'config_error'),
+            ('init proxy backend "private" error: private', 'config_error'),
+            ('refresh selected models error: private', 'config_error'),
+            ('open response connection for private: websocket connect error: wss://private?token=private', 'response_error'),
+            (prefix + 'err="context deadline exceeded"', 'request_timeout'),
+            (prefix + 'err="context canceled"', 'request_cancelled'),
+            (prefix + 'err="upstream request failed"', 'upstream_connection_error'),
+            (prefix + 'err="upstream failed, code=private"', 'upstream_error'),
+            (prefix + 'err="read chat stream: unexpected EOF"', 'stream_incomplete'),
+            (prefix + r'err="upstream stream: unexpected EOF\nprivate"', 'stream_incomplete'),
+            (prefix + 'err="read upstream stream failed"', 'stream_error'),
+            (prefix + 'err="invalid upstream event"', 'stream_error'),
+            (prefix + 'err="decode chat stream failed"', 'stream_error'),
+            (prefix + 'err="API error: status=4290 private"', 'request_error'),
+            (prefix + 'err="private API error: status=401"', 'request_error'),
+        ]
+        for line, kind in cases:
+            with self.subTest(kind=kind, line=line):
+                self.assertEqual(star_fire.node_log_event(line), (kind, ''))
+        self.assertIsNone(star_fire.node_log_event('ts_ms=123 side=node fp=private event=inference_cancel reason=response_ws_read_return'))
+        for language in ('zh_CN', 'en_US'):
+            app.i18n = i18n.I18n(language)
+            for status in ('400', '401', '402', '403', '423', '429', '503'):
+                event = star_fire.node_log_event(prefix + f'err="API error: status={status} (private), code=private"')
+                self.assertEqual(event, ('upstream_http', status))
+                app._apply_node_event(2, *event)
+                message, color = app.starfire_log.call_args.args
+                self.assertIn(f'HTTP {status}', message)
+                self.assertNotIn('private', message)
+                self.assertEqual(color, 'red')
+        self.assertTrue(app._gateway_online)
 
     def test_tcp_income_uses_reported_total_then_applies_legacy_increments_once(self):
         app = object.__new__(star_fire.StarFireAPP)
@@ -238,11 +730,23 @@ class I18nTests(unittest.TestCase):
         app.tcp_server = mock.Mock(session=2)
         app._process_generation = 2
         app.starfire_log = mock.Mock()
+        formats = ['openai', 'anthropic', 'responses']
         app.config = {'model_mode': 'proxy', 'registered_models': ['proxy-model'], 'max_connections': 3,
-                      'proxy_backends': [{'base_url': 'https://example.test', 'api_key': 'fixture'}]}
+                      'proxy_backends': [{'base_url': 'https://example.test', 'api_key': 'fixture',
+                                          'route_id': 'route-a', 'formats': formats,
+                                          'model_formats': {'proxy-model': ['OpenAI-Responses']}}]}
         settings = star_fire.RegistrationSettings('', {**app.config, 'proxy_backends': []}, None, 0)
         app._apply_live_configuration(settings, ('proxy_backends',), 'proxy_backends')
-        self.assertEqual(len(app._applied.config['proxy_backends']), 1)
+        backend, = json.loads(app.tcp_server.send_to_all_clients.call_args.args[0])['data']
+        self.assertEqual((backend['route_id'], backend['format'], backend['formats']), ('route-a', 'openai', formats))
+        self.assertEqual(app._applied.config['proxy_backends'], [backend])
+        self.assertEqual(backend['model_formats'], {'proxy-model': ['responses']})
+        self.assertEqual(json.loads(app._node_messages['model_prices'])['data'][0]['engine'], 'openai')
+        self.assertEqual(app._applied.pool, 3)
+        app.config['proxy_backends'][0]['model_formats']['proxy-model'] = ['anthropic']
+        app._apply_live_configuration(app._applied, ('proxy_backends',), 'proxy_backends')
+        updated, = json.loads(app.tcp_server.send_to_all_clients.call_args.args[0])['data']
+        self.assertEqual(updated['model_formats'], {'proxy-model': ['anthropic']})
         app.config['proxy_backends'][0]['enabled'] = False
         app._apply_live_configuration(app._applied, ('proxy_backends',), 'proxy_backends')
         send = app.tcp_server.send_to_all_clients

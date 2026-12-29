@@ -77,8 +77,14 @@ type Configuration struct {
 
 	// P1: Direct 固定后端（平台直连模型供给）
 	DirectBackendsEnabled bool // DIRECT_BACKENDS_ENABLED，默认 true：开启 Direct 主力池 + stability 路由
+	ChatFailoverMode      string
+	ChatFailoverPercent   int
+	ChatFailoverWait      bool
+	ChatFailoverMigrate   bool
+	ChatFailoverBindings  map[string]ChatSupplyBinding
 
 	// P2: 会话亲和 + cache 命中反馈 + HRW 防抖
+	DirectAffinityEnabled bool    // DIRECT_AFFINITY_ENABLED，依赖 AFFINITY_ENABLED 和聊天故障转移
 	AffinityEnabled       bool    // AFFINITY_ENABLED，默认 false：开启会话亲和
 	AffinityTTLMin        int     // AFFINITY_TTL_MIN，默认 20（分钟，滑动）
 	AffinityLeaseSec      int     // AFFINITY_LEASE_SEC，默认 60
@@ -220,6 +226,7 @@ func loadConfig() Configuration {
 
 	// P2: 会话亲和 + cache 命中反馈 + HRW 防抖
 	affinityEnabled, _ := strconv.ParseBool(getEnv("AFFINITY_ENABLED", "false"))
+	directAffinity, _ := strconv.ParseBool(getEnv("DIRECT_AFFINITY_ENABLED", "false"))
 	affinityTTLMin, _ := strconv.Atoi(getEnv("AFFINITY_TTL_MIN", "20"))
 	if affinityTTLMin <= 0 {
 		affinityTTLMin = 20
@@ -374,8 +381,14 @@ func loadConfig() Configuration {
 		LBNeutralScore:       lbNeutralScore,
 
 		DirectBackendsEnabled: directBackendsEnabled,
+		ChatFailoverMode:      strings.ToLower(getEnv("CHAT_FAILOVER_MODE", "off")),
+		ChatFailoverPercent:   failoverPercent(getEnv("CHAT_FAILOVER_PERCENT", "100")),
+		ChatFailoverWait:      strings.EqualFold(getEnv("CHAT_FAILOVER_WAIT", "true"), "true"),
+		ChatFailoverMigrate:   strings.EqualFold(getEnv("CHAT_FAILOVER_MIGRATE", "true"), "true"),
+		ChatFailoverBindings:  loadChatBindings(getEnv("CHAT_FAILOVER_BINDINGS", "{}")),
 
 		AffinityEnabled:       affinityEnabled,
+		DirectAffinityEnabled: affinityEnabled && directAffinity,
 		AffinityTTLMin:        affinityTTLMin,
 		AffinityLeaseSec:      affinityLeaseSec,
 		AffinitySoftLimitRate: affinitySoftLimitRate,

@@ -21,7 +21,7 @@ const PING = "ping"
 const PONG = "pong"
 const MAXLATENCE = 30000
 const KEEPALIVE_TIME = 5
-const CHAT_MAX_TIME = 180
+const CHAT_MAX_TIME = 600
 
 const MAX_CHAT_RETRY = 3            // 最大重试次数
 const CHAT_RETRY_BASE_DELAY = 100   // 重试基础延迟(ms)，指数退避
@@ -42,7 +42,10 @@ type WSMessage struct {
 	// Format 是本次消息的协议格式（openai | anthropic | responses）。
 	// server 把 Canonical 转成 client 上游格式后填入，client 据此选择引擎。
 	// omitempty：老 client 序列化的消息不带此字段，缺省视为 openai。
-	Format string `json:"format,omitempty"`
+	Format           string             `json:"format,omitempty"`
+	ErrorInfo        *UpstreamErrorInfo `json:"error_info,omitempty"`
+	TargetRouteID    string             `json:"target_route_id,omitempty"`
+	TargetGeneration string             `json:"target_generation,omitempty"`
 }
 
 type ClientRegistration struct {
