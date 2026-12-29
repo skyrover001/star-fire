@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"math"
+	"slices"
 	configs "star-fire/config"
 	"star-fire/pkg/public"
 	"sync"
@@ -55,8 +56,10 @@ type Client struct {
 	InferenceEngine  InferenceEngine       `json:"inference_engine" gorm:"-"`
 
 	// Pool reservations start before dispatch and span all models on this connection.
+	chatRouteTurns    sync.Map // model -> *atomic.Uint64, scoped to this connection
 	stateMu           sync.RWMutex
-	ActiveConnections int32 `json:"-" gorm:"-"`
+	inventoryChanged  chan struct{} // closed on the next inventory publication, guarded by stateMu
+	ActiveConnections int32         `json:"-" gorm:"-"`
 
 	// 内存原子计数：最近失败次数（用于 smart 负载均衡失败率维度）
 	RecentFailures int32 `json:"-" gorm:"-"`
@@ -79,15 +82,54 @@ type Client struct {
 	// P0: 熔断冷却截止时间（unix 纳秒，0=无冷却）
 	CooldownUntil int64 `json:"-" gorm:"-"`
 
-	// P2: 实测 cache 命中率 EMA（float64bits 原子；仅用于 tiebreak 与 cost 有效单价，不进 perfScore）
-	CacheHitEMA uint64 `json:"-" gorm:"-"`
+	cacheHit cacheHitEMA
+}
+
+// A pin identifies a single quote. If even one retained route still has its
+// old generation, keep that model's whole snapshot until rotation is complete.
+func priceSafeInventory(previous, next []*public.Model) []*public.Model {
+	pinned := make(map[string]*public.Model)
+	for _, m := range previous {
+		if len(m.Routes) != 0 {
+			pinned[m.Name] = m
+		}
+	}
+	var filtered []*public.Model
+	for i, m := range next {
+		old := pinned[m.Name]
+		if old == nil || len(m.Routes) == 0 || (old.IPPM == m.IPPM && old.OPPM == m.OPPM && old.CIPPM == m.CIPPM) {
+			continue
+		}
+		generations := make(map[string]string, len(old.Routes))
+		for _, r := range old.Routes {
+			generations[r.ID] = r.Generation
+		}
+		for _, r := range m.Routes {
+			if r.Generation != "" && r.Generation != generations[r.ID] {
+				continue
+			}
+			if filtered == nil {
+				filtered = slices.Clone(next)
+			}
+			filtered[i] = old
+			break
+		}
+	}
+	if filtered != nil {
+		return filtered
+	}
+	return next
 }
 
 func (c *Client) UpdateNodeInfo(models []*public.Model, bandwidth float64, limit *int) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	if models != nil {
-		c.Models = models
+		c.Models = priceSafeInventory(c.Models, models)
+		if c.inventoryChanged != nil {
+			close(c.inventoryChanged)
+			c.inventoryChanged = nil
+		}
 	}
 	if bandwidth > 0 {
 		c.BandwidthMbps = bandwidth
@@ -113,20 +155,74 @@ func (c *Client) ModelSnapshot(name string) *public.Model {
 	return nil
 }
 
-func (c *Client) updateModelPrice(name string, ippm, oppm, cippm float64) bool {
+// Only pre-pin nodes need the legacy optimistic update. For pinned models
+// the node owns the entire quote + generation snapshot, including in the DB.
+func (c *Client) prepareModelPrice(update public.ModelPriceUpdate) *public.Model {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	for i, model := range c.Models {
-		if model.Name == name {
+		if model.Name != update.Model {
+			continue
+		}
+		if len(model.Routes) == 0 {
 			updated := *model
-			updated.IPPM, updated.OPPM, updated.CIPPM = ippm, oppm, cippm
+			updated.IPPM, updated.OPPM, updated.CIPPM = update.IPPM, update.OPPM, update.CIPPM
 			models := append([]*public.Model(nil), c.Models...)
 			models[i] = &updated
 			c.Models = models
-			return true
+		}
+		return model
+	}
+	return nil
+}
+
+func (c *Client) nextInventory() <-chan struct{} {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.inventoryChanged == nil {
+		c.inventoryChanged = make(chan struct{})
+	}
+	return c.inventoryChanged
+}
+
+func (c *Client) pushModelPrice(update public.ModelPriceUpdate, before *public.Model) error {
+	var changed <-chan struct{}
+	if len(before.Routes) != 0 {
+		changed = c.nextInventory() // subscribe before sending, even for a same-price replay
+	}
+	err := c.SendControl(public.WSMessage{Type: public.MODEL_PRICE_UPDATE, Content: update})
+	if err != nil || changed == nil {
+		return err
+	}
+
+	// Early pin-capable nodes rotate but only advertise on PING. Ask once
+	// without touching the outstanding latency probe or waiting for its tick.
+	probe := time.NewTimer(250 * time.Millisecond)
+	defer probe.Stop()
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	ctx := c.ControlContext()
+	for {
+		select {
+		case <-changed:
+			changed = c.nextInventory()
+			m := c.ModelSnapshot(update.Model)
+			if m == nil || len(m.Routes) == 0 {
+				return errors.New("model routes withdrawn during price update")
+			}
+			if m.IPPM == update.IPPM && m.OPPM == update.OPPM && m.CIPPM == update.CIPPM {
+				return nil
+			}
+		case <-probe.C:
+			if err := c.SendControl(public.WSMessage{Type: public.KEEPALIVE, Content: public.PPMessage{Type: public.PING, Timestamp: "0"}}); err != nil {
+				return err
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return errors.New("timed out waiting for model price inventory")
 		}
 	}
-	return false
 }
 
 func (c *Client) getBandwidth() float64 {
@@ -169,35 +265,35 @@ func (c *Client) MarshalJSON() ([]byte, error) {
 	return json.Marshal((*view)(c))
 }
 
-// UpdateCacheHit 以 EMA(alpha=0.2) 更新实测命中率，h ∈ [0,1]。
-func (c *Client) UpdateCacheHit(h float64) {
-	if h < 0 {
-		h = 0
+// Store bits+1 to reserve zero for uninitialized, even when the first sample is 0%.
+type cacheHitEMA struct{ bits uint64 }
+
+func (e *cacheHitEMA) update(h float64) {
+	if math.IsNaN(h) {
+		return
 	}
-	if h > 1 {
-		h = 1
-	}
-	const alpha = 0.2
+	h = max(0, min(1, h))
 	for {
-		old := atomic.LoadUint64(&c.CacheHitEMA)
-		if old == 0 {
-			if atomic.CompareAndSwapUint64(&c.CacheHitEMA, 0, math.Float64bits(h)) {
-				return
-			}
-			continue
+		old := atomic.LoadUint64(&e.bits)
+		next := h
+		if old != 0 {
+			next = 0.2*h + 0.8*math.Float64frombits(old-1)
 		}
-		prev := math.Float64frombits(old)
-		next := alpha*h + (1-alpha)*prev
-		if atomic.CompareAndSwapUint64(&c.CacheHitEMA, old, math.Float64bits(next)) {
+		if atomic.CompareAndSwapUint64(&e.bits, old, math.Float64bits(next)+1) {
 			return
 		}
 	}
 }
 
-// GetCacheHitEMA 返回当前 EMA（未初始化返回 0）。
-func (c *Client) GetCacheHitEMA() float64 {
-	return math.Float64frombits(atomic.LoadUint64(&c.CacheHitEMA))
+func (e *cacheHitEMA) value() float64 {
+	if v := atomic.LoadUint64(&e.bits); v != 0 {
+		return math.Float64frombits(v - 1)
+	}
+	return 0
 }
+
+func (c *Client) UpdateCacheHit(h float64) { c.cacheHit.update(h) }
+func (c *Client) GetCacheHitEMA() float64  { return c.cacheHit.value() }
 
 // IncrActiveConnections 原子增加当前处理请求数
 func (c *Client) IncrActiveConnections() {
@@ -520,7 +616,13 @@ func (c *Client) SendControl(message public.WSMessage) error {
 	}
 }
 
-func (c *Client) writeControl(message public.WSMessage) error {
+func (c *Client) writeControl(message public.WSMessage) (err error) {
+	if message.Type == public.CLOSE && message.Content == public.ABORT {
+		// SendControl may only enqueue the message. Record the socket writer's result.
+		defer func() {
+			log.Printf("ts_ms=%d side=gateway fp=%s event=abort_write node=%s write_err=%v", time.Now().UnixMilli(), message.FingerPrint, c.ID, err)
+		}()
+	}
 	c.directWriterMu.Lock()
 	defer c.directWriterMu.Unlock()
 	conn := c.ControlSocket()
@@ -575,26 +677,21 @@ func NewClientFingerprintDB(db *gorm.DB) *ClientFingerprintDB {
 }
 
 func (cfdb *ClientFingerprintDB) SaveFingerprint(fingerprint, clientID, status string) error {
-	cf := &ClientFingerprint{
-		Fingerprint: fingerprint,
-		ClientID:    clientID,
-		Status:      status,
-	}
-	return cfdb.db.Save(cf).Error
+	return cfdb.upsert(fingerprint, clientID, status, "client_id", "status")
 }
 
 func (cfdb *ClientFingerprintDB) UpdateFingerprint(fingerprint, clientID, status string) error {
-	cf := &ClientFingerprint{
-		Fingerprint: fingerprint,
-		ClientID:    clientID,
-		Status:      status,
-	}
-	result := cfdb.db.Where("fingerprint = ?", fingerprint).FirstOrCreate(cf)
-	if result.Error != nil {
-		return result.Error
-	}
-	return cfdb.db.Model(cf).Update("status", status).Error
+	// A status transition may recreate a missing row, but never reassign an existing one.
+	return cfdb.upsert(fingerprint, clientID, status, "status")
 }
+
+func (cfdb *ClientFingerprintDB) upsert(fingerprint, clientID, status string, columns ...string) error {
+	return cfdb.db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "fingerprint"}},
+		DoUpdates: clause.AssignmentColumns(columns),
+	}).Create(&ClientFingerprint{Fingerprint: fingerprint, ClientID: clientID, Status: status}).Error
+}
+
 func (cfdb *ClientFingerprintDB) DeleteFingerprint(fingerprint string) error {
 	return cfdb.db.Where("fingerprint = ?", fingerprint).Delete(&ClientFingerprint{}).Error
 }

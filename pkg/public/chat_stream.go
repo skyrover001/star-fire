@@ -29,6 +29,42 @@ func ReadChatStreamData(r *bufio.Reader) ([]byte, error) {
 	}
 }
 
+// ValidResponsesTerminal accepts response.done as an alias, not as proof of success by itself.
+func ValidResponsesTerminal(event, status string, responseError json.RawMessage) bool {
+	return (len(responseError) == 0 || string(responseError) == "null") &&
+		(status == "completed" || status == "incomplete") &&
+		(event == "response.done" || event == "response."+status)
+}
+
+// ChatUsage keeps the SDK's billing fields while distinguishing an explicit
+// cache miss from absent or null cached_tokens, including choice-level usage.
+type ChatUsage struct {
+	openai.Usage
+	CacheReadMissing bool `json:"-"`
+}
+
+func (u *ChatUsage) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		openai.Usage
+		Details *struct {
+			openai.PromptTokensDetails
+			CachedTokens *int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	u.Usage = wire.Usage
+	u.CacheReadMissing = wire.Details == nil || wire.Details.CachedTokens == nil
+	if d := wire.Details; d != nil {
+		u.PromptTokensDetails = &d.PromptTokensDetails
+		if d.CachedTokens != nil {
+			u.PromptTokensDetails.CachedTokens = *d.CachedTokens
+		}
+	}
+	return nil
+}
+
 // ChatStreamChunk contains the fields needed for conversion and metering. Nodes forward the original JSON.
 type ChatStreamChunk struct {
 	Choices []struct {
@@ -37,13 +73,13 @@ type ChatStreamChunk struct {
 			Reasoning string `json:"reasoning"`
 		} `json:"delta"`
 		FinishReason openai.FinishReason `json:"finish_reason"`
-		Usage        *openai.Usage       `json:"usage,omitempty"` // Kimi may place usage on a choice.
+		Usage        *ChatUsage          `json:"usage,omitempty"` // Kimi may place usage on a choice.
 	} `json:"choices"`
-	Usage *openai.Usage `json:"usage"`
+	Usage *ChatUsage `json:"usage"`
 }
 
 // EffectiveUsage also accepts Kimi's choice-level usage. A later usage-only chunk can supersede it.
-func (c *ChatStreamChunk) EffectiveUsage() *openai.Usage {
+func (c *ChatStreamChunk) EffectiveUsage() *ChatUsage {
 	for _, choice := range c.Choices {
 		if choice.Usage != nil {
 			return choice.Usage

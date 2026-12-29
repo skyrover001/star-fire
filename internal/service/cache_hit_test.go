@@ -21,6 +21,19 @@ func TestUpdateCacheHitEMA(t *testing.T) {
 	}
 }
 
+func TestUnifiedAffinityFirstCacheMiss(t *testing.T) {
+	for _, backend := range []interface {
+		UpdateCacheHit(float64)
+		GetCacheHitEMA() float64
+	}{&models.Client{}, &models.DirectBackend{}} {
+		backend.UpdateCacheHit(0)
+		backend.UpdateCacheHit(1)
+		if got := backend.GetCacheHitEMA(); got != 0.2 {
+			t.Errorf("%T lost the initial zero sample: got %v, want 0.2", backend, got)
+		}
+	}
+}
+
 func TestUpdateCacheHitClamps(t *testing.T) {
 	c := &models.Client{}
 	c.UpdateCacheHit(5.0) // clamp to 1

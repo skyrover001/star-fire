@@ -10,7 +10,68 @@ import (
 	"testing"
 
 	"star-fire/client/internal/config"
+	"star-fire/pkg/public"
 )
+
+func TestOllamaOutputFormat(t *testing.T) {
+	const schema = `{"type":"object","properties":{"id":{"enum":[9007199254740993]}}}`
+	for _, tc := range []struct {
+		format, want string
+		invalid      bool
+	}{
+		{`null`, "", false},
+		{`{"type":"text"}`, "", false},
+		{`{"type":"json_object"}`, `"json"`, false},
+		{`{"type":"json_schema","json_schema":{"name":"answer","schema":` + schema + `}}`, schema, false},
+		{`{"type":"json_schema"}`, "", true},
+		{`{"type":"json_schema","json_schema":{"schema":null}}`, "", true},
+		{`{"type":"json_schema","json_schema":{"schema":[]}}`, "", true},
+		{`{"type":"vendor"}`, "", true},
+	} {
+		var req public.ExtendedChatRequest
+		if err := json.Unmarshal([]byte(`{"model":"M","response_format":`+tc.format+`}`), &req); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ollamaOutputFormat(req.ResponseFormat)
+		if (err != nil) != tc.invalid || string(got) != tc.want {
+			t.Errorf("%s: got %s, err=%v", tc.format, got, err)
+		}
+	}
+}
+
+func TestOllamaToolSchemaPrecision(t *testing.T) {
+	const body = `{"model":"M","tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"id":{"type":"integer","enum":[9007199254740993]}}}}}]}`
+	var req public.ExtendedChatRequest
+	if err := json.Unmarshal([]byte(body), &req); err != nil {
+		t.Fatal(err)
+	}
+	tool, err := convertOpenAIToolToOllama(req.Tools[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := json.Marshal(tool.Function.Parameters.Properties["id"].Enum); err != nil || string(got) != `[9007199254740993]` {
+		t.Errorf("converted tool enum = %s, err = %v", got, err)
+	}
+}
+
+func TestOllamaToolHistoryPrecision(t *testing.T) {
+	const body = `{"model":"M","messages":[
+		{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"lookup","arguments":"{\"ids\":[9007199254740993]}"}}]},
+		{"role":"assistant","function_call":{"name":"lookup","arguments":"{\"ids\":[9007199254740993]}"}}
+	]}`
+	var req public.ExtendedChatRequest
+	if err := json.Unmarshal([]byte(body), &req); err != nil {
+		t.Fatal(err)
+	}
+	for i, msg := range convertToOllamaMessages(req.Messages) {
+		if len(msg.ToolCalls) != 1 {
+			t.Fatalf("lost tool call in message %d", i)
+		}
+		if got, err := json.Marshal(msg.ToolCalls[0].Function.Arguments); err != nil || string(got) != `{"ids":[9007199254740993]}` {
+			t.Errorf("message %d: changed arguments: %s, err = %v", i, got, err)
+		}
+	}
+}
 
 func TestOllamaDiscoveryMatchesDispatch(t *testing.T) {
 	caps := map[string]string{

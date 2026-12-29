@@ -2,6 +2,7 @@ package format
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -27,6 +28,58 @@ const goldenRequestResponses = `{
     }
   ]
 }`
+
+func TestResponsesUsageCacheDetails(t *testing.T) {
+	conv := &ResponsesConverter{}
+	for _, tc := range []struct{ details, want string }{
+		{"", ""},
+		{`{}`, ""},
+		{`{"cached_tokens":null}`, ""},
+		{`{"cached_tokens":0}`, `{"cached_tokens":0}`},
+		{`{"cached_tokens":5}`, `{"cached_tokens":5}`},
+	} {
+		extra := ""
+		if tc.details != "" {
+			extra = `,"input_tokens_details":` + tc.details
+		}
+		resp, err := conv.ParseUpstreamResponse([]byte(`{"status":"completed","usage":{"input_tokens":8,"output_tokens":1,"total_tokens":9` + extra + `}}`))
+		if err != nil || resp.Usage.CacheReadMissing != (tc.want == "") {
+			t.Fatalf("unexpected cache measurement for %q: %+v (%v)", tc.details, resp, err)
+		}
+		for _, finish := range []string{"stop", "length"} {
+			resp.FinishReason = finish
+			body, err := conv.BuildResponse(resp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := &public.CanonicalStreamEvent{Type: public.StreamEventDone, Usage: &resp.Usage, FinishReason: finish}
+			single, err := conv.BuildUserStreamEvent(done)
+			if err != nil {
+				t.Fatal(err)
+			}
+			frames, err := conv.NewUserStreamWriter().Write(done)
+			if err != nil || len(frames) == 0 {
+				t.Fatalf("missing terminal frame: %v", err)
+			}
+			for _, raw := range [][]byte{body, single, frames[len(frames)-1]} {
+				type response struct{ Usage map[string]json.RawMessage }
+				var wire struct {
+					response
+					Response *response
+				}
+				if err := json.Unmarshal(raw, &wire); err != nil {
+					t.Fatal(err)
+				}
+				if wire.Response != nil {
+					wire.response = *wire.Response
+				}
+				if string(wire.Usage["total_tokens"]) != "9" || string(wire.Usage["input_tokens_details"]) != tc.want {
+					t.Errorf("details %q: want %q, got %s", tc.details, tc.want, raw)
+				}
+			}
+		}
+	}
+}
 
 const goldenResponseResponses = `{
   "id": "resp_123",
@@ -413,6 +466,11 @@ func TestResponsesConverter_BuildResponseStatus(t *testing.T) {
 			content:      []public.CanonicalContent{{Type: "thinking", Text: "思考中…"}},
 		},
 		{
+			name:         "empty response",
+			finishReason: "stop",
+			wantStatus:   "completed",
+		},
+		{
 			name:         "stop 正常完成",
 			finishReason: "stop",
 			wantStatus:   "completed",
@@ -430,7 +488,7 @@ func TestResponsesConverter_BuildResponseStatus(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			b, err := c.BuildResponse(&public.CanonicalResponse{
-				ID:           "resp_1",
+				Model:        "M",
 				FinishReason: tc.finishReason,
 				Content:      tc.content,
 			})
@@ -444,6 +502,23 @@ func TestResponsesConverter_BuildResponseStatus(t *testing.T) {
 			if got["status"] != tc.wantStatus {
 				t.Errorf("status = %v, want %v", got["status"], tc.wantStatus)
 			}
+			if tc.wantStatus == "completed" && got["incomplete_details"] != nil {
+				t.Errorf("completed response has incomplete details: %s", b)
+			}
+			parsed, err := c.ParseUpstreamResponse(b)
+			if err != nil || parsed.Model != "M" || parsed.ID == "" || parsed.FinishReason != tc.finishReason {
+				t.Fatalf("lost metadata or finish reason %s on round trip: %+v (%v)", tc.finishReason, parsed, err)
+			}
+			output, ok := got["output"].([]any)
+			if !ok || len(output) != len(tc.content) {
+				t.Fatalf("invalid output array: %s", b)
+			}
+			for _, value := range output {
+				item := value.(map[string]any)
+				if id, _ := item["id"].(string); id == "" || id == item["call_id"] || item["status"] != tc.wantStatus {
+					t.Fatalf("invalid output item: %s", b)
+				}
+			}
 			details, _ := got["incomplete_details"].(map[string]any)
 			gotReason := ""
 			if details != nil {
@@ -453,6 +528,182 @@ func TestResponsesConverter_BuildResponseStatus(t *testing.T) {
 				t.Errorf("incomplete_details.reason = %q, want %q", gotReason, tc.wantReason)
 			}
 		})
+	}
+}
+
+func TestUpstreamStreamRequiresExplicitEnd(t *testing.T) {
+	for _, tc := range []struct {
+		conv        AccumulatingConverter
+		metadata    string
+		text        string
+		interrupted []string
+	}{
+		{
+			&AnthropicConverter{},
+			`{"type":"message_start","message":{}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}}`,
+			[]string{`{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}`},
+		},
+		{
+			&ResponsesConverter{},
+			`{"type":"response.created","response":{"status":"in_progress"}}`,
+			`{"type":"response.output_text.delta","delta":"x"}`,
+			[]string{`{"type":"response.output_text.delta","delta":"x"}`},
+		},
+	} {
+		acc := tc.conv.NewStreamAccumulator()
+		feedNoErr(t, acc, tc.metadata)
+		for _, frame := range tc.interrupted {
+			feedNoErr(t, acc, frame)
+		}
+		if ev, err := acc.Flush(); ev != nil || err == nil {
+			t.Errorf("%T: interrupted stream: event=%v err=%v", tc.conv, ev, err)
+		}
+		if ev, err := tc.conv.ParseUpstreamStreamEvent([]byte(tc.metadata)); ev != nil || err != nil {
+			t.Errorf("%T: metadata: event=%v err=%v", tc.conv, ev, err)
+		}
+		if ev, err := tc.conv.ParseUpstreamStreamEvent([]byte(tc.text)); err != nil || ev == nil || ev.Type != public.StreamEventTextDelta || ev.Text != "x" {
+			t.Errorf("%T: standalone text: event=%v err=%v", tc.conv, ev, err)
+		}
+	}
+}
+
+func TestResponsesStreamRequiresTerminalResponse(t *testing.T) {
+	for _, frame := range []string{
+		`{"type":"response.completed"}`,
+		`{"type":"response.incomplete","response":null}`,
+		`{"type":"response.done","response":{}}`,
+		`{"type":"response.completed","response":[]}`,
+		`{"type":"response.completed","response":{"status":"completed","usage":"bad"}}`,
+		`{"type":"response.completed","response":{"status":"completed","error":{"message":"failed"}}}`,
+		`{"type":"response.completed","response":{"status":"incomplete"}}`,
+		`{"type":"response.incomplete","response":{"status":"completed"}}`,
+		`{"type":"response.done","response":{"status":"failed"}}`,
+		`{"type":"response.done","response":{"status":"in_progress"}}`,
+	} {
+		acc := (&ResponsesConverter{}).NewStreamAccumulator()
+		if events, err := acc.Feed([]byte(frame)); err == nil || len(events) != 0 {
+			t.Errorf("accepted %s: events=%v err=%v", frame, events, err)
+		}
+		if ev, err := acc.Flush(); ev != nil || err == nil {
+			t.Errorf("Flush after %s: event=%v err=%v", frame, ev, err)
+		}
+	}
+}
+
+func TestResponsesHostedSearchResponse(t *testing.T) {
+	const action = `{"type":"search","query":"go"}`
+	for _, tc := range []struct{ fields, id, args string }{
+		{`"id":"ws_1","action":` + action, "ws_1", action},
+		{`"id":"ws_1","call_id":"c","arguments":"{}","action":` + action, "c", `{}`},
+		{`"id":"ws_1","action":null`, "ws_1", `{}`},
+	} {
+		item := `{"type":"web_search_call",` + tc.fields + `}`
+		response := `{"status":"completed","output":[` + item + `]}`
+		conv := &ResponsesConverter{}
+		resp, err := conv.ParseUpstreamResponse([]byte(response))
+		if err != nil || len(resp.Content) != 1 || resp.FinishReason != "tool_calls" {
+			t.Fatalf("hosted search %s: %+v, %v", item, resp, err)
+		}
+		if call := resp.Content[0]; call.ID != tc.id || call.Name != "web_search" || string(call.Input) != tc.args {
+			t.Errorf("hosted search %s: %+v", item, call)
+		}
+		for _, early := range []bool{false, true} {
+			acc := conv.NewStreamAccumulator()
+			var events []*public.CanonicalStreamEvent
+			if early {
+				events = feedNoErr(t, acc, `{"type":"response.output_item.added","output_index":0,"item":{"type":"web_search_call","id":"ws_1","call_id":"`+tc.id+`","action":{}}}`)
+				events = append(events, feedNoErr(t, acc, `{"type":"response.output_item.done","output_index":0,"item":`+item+`}`)...)
+			}
+			events = append(events, feedNoErr(t, acc, `{"type":"response.completed","response":`+response+`}`)...)
+			var args string
+			var calls int
+			for _, ev := range events {
+				if call := ev.ToolCall; call != nil {
+					if !call.Continuation {
+						calls++
+					}
+					if call.ID != tc.id || call.Name != "web_search" {
+						t.Fatalf("streamed search: %+v", call)
+					}
+					args += rawToString(call.Arguments)
+				}
+			}
+			if calls != 1 || args != tc.args || events[len(events)-1].FinishReason != "tool_calls" {
+				t.Errorf("early=%t, item %s: got %d calls, args %s", early, item, calls, args)
+			}
+		}
+	}
+}
+
+func TestResponsesStreamLateToolIdentity(t *testing.T) {
+	for _, first := range []string{`"call_id":"call"`, `"name":"f"`} {
+		acc := (&ResponsesConverter{}).NewStreamAccumulator()
+		for _, frame := range []string{
+			`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc",` + first + `}}`,
+			`{"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{\"x\":"}`,
+		} {
+			if events := feedNoErr(t, acc, frame); len(events) != 0 {
+				t.Fatalf("published an incomplete call: %+v", events[0].ToolCall)
+			}
+		}
+		events := feedAll(t, acc, []string{
+			`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc","call_id":"call","name":"f","arguments":"{\"x\":1}"}}`,
+			`{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc","call_id":"call","name":"f"}]}}`,
+		})
+		if len(events) != 2 || events[0].ToolCall == nil || events[1].FinishReason != "tool_calls" {
+			t.Fatalf("expected one tool and terminal event, got %+v", events)
+		}
+		if call := events[0].ToolCall; call.Continuation || call.ID != "call" || call.Name != "f" || rawToString(call.Arguments) != `{"x":1}` {
+			t.Fatalf("lost buffered identity or arguments: %+v", call)
+		}
+	}
+}
+
+func TestResponsesStreamTerminalToolArguments(t *testing.T) {
+	const (
+		completed  = `{"type":"response.completed","response":{"status":"completed"}}`
+		incomplete = `{"type":"response.incomplete","response":{"status":"incomplete"}}`
+		orphan     = `{"type":"response.function_call_arguments.delta","item_id":"unknown","delta":"{}"}`
+		broken     = `{"type":"response.output_item.added","item":{"id":"fc","type":"function_call","name":"f","arguments":"{"}}`
+	)
+	for _, tc := range []struct{ frame, terminal, args, finish string }{
+		{orphan, completed, "", ""},
+		{orphan, incomplete, "", ""},
+		{`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","name":"f"}}`, completed, "", ""},
+		{`{"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"call"}}`, completed, "", ""},
+		{broken, completed, "", ""},
+		{broken, incomplete, "{", "length"},
+		{`{"type":"response.output_item.added","item":{"id":"fc","type":"function_call","name":"f","arguments":"{}"}}`, `{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc","name":"f"}]}}`, "{}", "tool_calls"},
+		{`{"type":"response.output_item.added","item":{"id":"fc","type":"function_call","name":"f","arguments":" "}}`, completed, " {}", "tool_calls"},
+		{`{"type":"response.output_item.added","item":{"id":"fc","type":"function_call","name":"f","arguments":"[]"}}`, completed, "", ""},
+		{`{"type":"response.output_item.added","item":{"id":"fc","type":"function_call","name":"f","arguments":""}}`, completed, "{}", "tool_calls"},
+		{`{"type":"response.output_item.added","item":{"id":"ct","type":"custom_tool_call","name":"edit","input":"raw text"}}`, completed, "raw text", "tool_calls"},
+	} {
+		acc := (&ResponsesConverter{}).NewStreamAccumulator()
+		events := feedNoErr(t, acc, tc.frame)
+		last, err := acc.Feed([]byte(tc.terminal))
+		if tc.finish == "" {
+			if err == nil || len(last) != 0 {
+				t.Errorf("accepted %s before %s", tc.frame, tc.terminal)
+			}
+			continue
+		}
+		if err != nil || len(last) == 0 || last[len(last)-1].FinishReason != tc.finish {
+			t.Fatalf("terminal for %s: events=%v err=%v", tc.frame, last, err)
+		}
+		var args string
+		for _, ev := range append(events, last...) {
+			if call := ev.ToolCall; call != nil {
+				if call.Name == "edit" && call.ToolType != "custom" {
+					t.Errorf("lost custom tool type: %+v", call)
+				}
+				args += rawToString(call.Arguments)
+			}
+		}
+		if args != tc.args {
+			t.Errorf("arguments for %s: %q, want %q", tc.frame, args, tc.args)
+		}
 	}
 }
 
@@ -618,6 +869,59 @@ func TestResponsesConverter_MaxOutputTokens(t *testing.T) {
 }
 
 // ---- 用户流式 writer（Codex CLI 兼容）----
+
+func TestResponsesUserWriter_ChatToolFinish(t *testing.T) {
+	for _, tc := range []struct{ finish, fragment, args, status string }{
+		{"tool_calls", "", "{}", "completed"},
+		{"length", "{", "{", "incomplete"},
+		{"content_filter", "", "", "incomplete"},
+	} {
+		t.Run(tc.finish, func(t *testing.T) {
+			events := feedAll(t, (&OpenAIConverter{}).NewStreamAccumulator(), []string{
+				`{"choices":[{"delta":{"content":"checking"}}]}`,
+				`{"choices":[{"delta":{"tool_calls":[{"id":"call","function":{"name":"f","arguments":"` + tc.fragment + `"}}]},"finish_reason":"` + tc.finish + `"}]}`,
+				`[DONE]`,
+			})
+			w := (&ResponsesConverter{}).NewUserStreamWriter()
+			var args string
+			var argsDone bool
+			var closed []responsesItem
+			var terminal responsesResponse
+			for _, ev := range events {
+				frames, err := w.Write(ev)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, frame := range frames {
+					var e struct {
+						Type, Delta, Arguments string
+						Item                   responsesItem
+						Response               responsesResponse
+					}
+					if err := json.Unmarshal(frame, &e); err != nil {
+						t.Fatal(err)
+					}
+					switch e.Type {
+					case "response.function_call_arguments.delta":
+						args += e.Delta
+					case "response.function_call_arguments.done":
+						if argsDone || e.Arguments != args || args != tc.args {
+							t.Fatalf("wrong arguments: delta=%q done=%q, want %q", args, e.Arguments, tc.args)
+						}
+						argsDone = true
+					case "response.output_item.done":
+						closed = append(closed, e.Item)
+					case "response.completed", "response.incomplete":
+						terminal = e.Response
+					}
+				}
+			}
+			if !argsDone || len(closed) != 2 || closed[0].Status != "completed" || closed[1].Status != tc.status || closed[1].Arguments != tc.args || terminal.Status != tc.status || !reflect.DeepEqual(terminal.Output, closed) {
+				t.Fatalf("inconsistent item or response completion: closed=%+v, response=%+v", closed, terminal)
+			}
+		})
+	}
+}
 
 // TestResponsesUserWriter_TextThenToolCall 验证“文本 + 工具调用”混合输出：
 // 模型先输出文本、再调用工具时，writer 必须输出两个独立 item（message + function_call），
@@ -1398,6 +1702,164 @@ func TestResponsesToChat_ChatStyleToolCalls(t *testing.T) {
 	}
 }
 
+func TestResponsesToolDeclarationsAreRequestScoped(t *testing.T) {
+	base, err := GetConverter(public.FormatOpenAI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	responses := &ResponsesConverter{}
+	bind := func(kind, name string) Converter {
+		return WithRequestTools(base, []public.CanonicalTool{{Type: kind, Name: name}})
+	}
+	const literal = `{"input":"literal"}`
+	const wrapped = `{"input":"{\"input\":\"literal\"}"}`
+	for _, tc := range []struct {
+		conv              Converter
+		name, kind, value string
+	}{
+		{bind("function", "apply_patch"), "apply_patch", "function_call", wrapped},
+		{bind("custom", "apply_patch"), "apply_patch", "custom_tool_call", literal},
+		{bind("function", "web_search"), "web_search", "function_call", wrapped},
+		{WithRequestTools(base, []public.CanonicalTool{}), "web_search", "function_call", wrapped},
+		{base, "apply_patch", "custom_tool_call", literal},
+	} {
+		t.Run(tc.name+"-"+tc.kind, func(t *testing.T) {
+			call := `{"tool_calls":[{"id":"c","index":0,"type":"function","function":{"name":"` + tc.name + `","arguments":` + string(marshalString(wrapped)) + `}}]}`
+			check := func(raw []byte) {
+				t.Helper()
+				var resp struct {
+					Output []struct{ Type, Arguments, Input string }
+				}
+				if json.Unmarshal(raw, &resp) != nil || len(resp.Output) != 1 {
+					t.Fatalf("bad response: %s", raw)
+				}
+				item := resp.Output[0]
+				if item.Type != tc.kind || firstNonEmpty(item.Arguments, item.Input) != tc.value {
+					t.Errorf("wrong tool or arguments: %s", raw)
+				}
+			}
+			parsed, err := tc.conv.ParseUpstreamResponse([]byte(`{"choices":[{"message":` + call + `,"finish_reason":"tool_calls"}]}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := responses.BuildResponse(parsed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(raw)
+			acc := tc.conv.(AccumulatingConverter).NewStreamAccumulator()
+			w := responses.NewUserStreamWriter()
+			var completed json.RawMessage
+			for _, ev := range feedAll(t, acc, []string{`{"choices":[{"delta":` + call + `,"finish_reason":"tool_calls"}]}`, `[DONE]`}) {
+				frames, err := w.Write(ev)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, f := range frames {
+					var e struct {
+						Type     string
+						Response json.RawMessage
+					}
+					if err := json.Unmarshal(f, &e); err != nil {
+						t.Fatal(err)
+					}
+					if e.Type == "response.completed" {
+						completed = e.Response
+					}
+				}
+			}
+			check(completed)
+		})
+	}
+}
+
+func TestResponsesLiteralCustomInput(t *testing.T) {
+	responses := &ResponsesConverter{}
+	for _, literal := range []string{"", `{"input":"literal"}`, "line 1\nline 2"} {
+		body := `{"model":"M","tools":[{"name":"edit","type":"custom"}],"tool_choice":{"type":"custom","name":"edit"},"input":[{"type":"custom_tool_call","call_id":"c","name":"edit","input":` + string(marshalString(literal)) + `},{"type":"custom_tool_call_output","call_id":"c","output":"ok"}]}`
+		cr, err := responses.ParseRequest([]byte(body))
+		if err != nil || cr.UnmappedInput {
+			t.Fatalf("parse: %v (%+v)", err, cr)
+		}
+		for _, target := range []string{public.FormatOpenAI, public.FormatAnthropic} {
+			conv, err := GetConverter(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			up, err := conv.BuildUpstreamRequest(cr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var req struct {
+				Messages []struct {
+					ToolCalls []struct{ Function struct{ Arguments string } } `json:"tool_calls"`
+					Content   json.RawMessage
+				}
+			}
+			if json.Unmarshal(up, &req) != nil || len(req.Messages) != 2 {
+				t.Fatalf("bad %s history: %s", target, up)
+			}
+			var wrapped string
+			var reply string
+			if target == public.FormatOpenAI {
+				if len(req.Messages[0].ToolCalls) != 1 {
+					t.Fatalf("missing Chat call: %s", up)
+				}
+				wrapped = req.Messages[0].ToolCalls[0].Function.Arguments
+				reply = `{"choices":[{"message":{"tool_calls":[{"id":"c","type":"function","function":{"name":"edit","arguments":` + string(marshalString(wrapped)) + `}}]},"finish_reason":"tool_calls"}]}`
+			} else {
+				var blocks []struct{ Input json.RawMessage }
+				if json.Unmarshal(req.Messages[0].Content, &blocks) != nil || len(blocks) != 1 {
+					t.Fatalf("missing Messages call: %s", up)
+				}
+				wrapped = string(blocks[0].Input)
+				reply = `{"content":[{"type":"tool_use","id":"c","name":"edit","input":` + wrapped + `}],"stop_reason":"tool_use"}`
+			}
+			var arg struct{ Input *string }
+			if json.Unmarshal([]byte(wrapped), &arg) != nil || arg.Input == nil || *arg.Input != literal {
+				t.Fatalf("%s changed literal %q: %s", target, literal, up)
+			}
+			parsed, err := WithRequestTools(conv, cr.Tools).ParseUpstreamResponse([]byte(reply))
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := responses.BuildResponse(parsed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out struct {
+				Output []struct {
+					Type  string
+					Input *string
+				}
+			}
+			if json.Unmarshal(result, &out) != nil || len(out.Output) != 1 || out.Output[0].Type != "custom_tool_call" || out.Output[0].Input == nil || *out.Output[0].Input != literal {
+				t.Fatalf("%s round trip for %q: %s", target, literal, result)
+			}
+		}
+	}
+}
+
+func TestResponsesMediaToolHistory(t *testing.T) {
+	const body = `{"model":"M","input":[
+		{"type":"reasoning","summary":[{"type":"summary_text","text":"think"}]},
+		{"type":"function_call","name":"lookup","call_id":"c","arguments":"{}"},
+		{"type":"function_call_output","call_id":"c","output":[{"type":"input_text","text":"see"},{"type":"input_image","image_url":"img","detail":"high"},{"type":"input_video","video_url":"video"}]}]}`
+	c := &ResponsesConverter{}
+	parsed, err := c.ParseRequest([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := c.BuildUpstreamRequest(parsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want, got struct{ Input []any }
+	if json.Unmarshal([]byte(body), &want) != nil || json.Unmarshal(raw, &got) != nil || !reflect.DeepEqual(got.Input, want.Input) {
+		t.Errorf("lost history: %s", raw)
+	}
+}
+
 // TestResponsesConverter_CustomToolCallInputField 验证非流式响应中，
 // custom_tool_call item 使用 input 字段（而非 arguments）传递工具参数。
 // Codex 期望 custom_tool_call 的参数在 input 字段中，使用 arguments 会导致
@@ -1539,10 +2001,19 @@ func TestResponsesConverter_CustomToolCallStreamInputField(t *testing.T) {
 	}
 
 	// 2. 验证 delta 事件使用 response.custom_tool_call_input.delta（不是 function_call_arguments.delta）
-	var customDeltaFound bool
+	var customDeltaFound, customDoneFound bool
 	var funcDeltaFound bool
 	for _, m := range all {
 		switch m["type"] {
+		case "response.custom_tool_call_input.done":
+			if !customDeltaFound || customDoneFound || m["input"] != patchContent || m["item_id"] != addedItem["id"] || m["arguments"] != nil {
+				t.Fatalf("invalid custom input completion: %v", m)
+			}
+			customDoneFound = true
+		case "response.output_item.done":
+			if !customDoneFound {
+				t.Fatal("item closed without response.custom_tool_call_input.done")
+			}
 		case "response.custom_tool_call_input.delta":
 			customDeltaFound = true
 			if m["delta"] != patchContent {
@@ -1697,10 +2168,6 @@ func TestResponsesToChat_EmptyContentUserFiltered(t *testing.T) {
 	}
 }
 
-// TestResponsesToChat_ToolMessageMissingToolCallID 验证当 tool 消息缺少
-// tool_call_id 时（如 Codex CLI 对不支持的调用生成的 "unsupported call" 结果），
-// BuildUpstreamRequest 能从前面的 assistant 消息中找到未匹配的 tool_call.id
-// 来关联，避免 vLLM 因 tool 消息缺少 tool_call_id 而返回 400。
 func TestResponsesToChat_ToolMessageMissingToolCallID(t *testing.T) {
 	rc := &ResponsesConverter{}
 	// 模拟 Codex 发送的内嵌 Chat 风格 tool 消息，缺少 tool_call_id。
@@ -1717,7 +2184,6 @@ func TestResponsesToChat_ToolMessageMissingToolCallID(t *testing.T) {
 		t.Fatalf("ParseRequest error: %v", err)
 	}
 
-	// canonical 层：tool 消息应存在，ToolCallID 为空。
 	var toolMsg *public.CanonicalMessage
 	for i := range cr.Messages {
 		if cr.Messages[i].Role == "tool" {
@@ -1728,8 +2194,8 @@ func TestResponsesToChat_ToolMessageMissingToolCallID(t *testing.T) {
 	if toolMsg == nil {
 		t.Fatal("no tool message found in canonical")
 	}
-	if toolMsg.ToolCallID != "" {
-		t.Errorf("ToolCallID = %q, want empty (missing in source)", toolMsg.ToolCallID)
+	if toolMsg.ToolCallID != "fc_abc" || len(toolMsg.Content) != 1 || toolMsg.Content[0].ID != "fc_abc" {
+		t.Errorf("missing unique call association before route selection: %+v", toolMsg)
 	}
 
 	oc := &OpenAIConverter{}
@@ -1743,7 +2209,7 @@ func TestResponsesToChat_ToolMessageMissingToolCallID(t *testing.T) {
 	}
 
 	msgs := obj["messages"].([]any)
-	// 找到 tool 消息，验证 tool_call_id 已被兜底填充。
+	// Chat 请求应沿用解析阶段补齐的调用 ID。
 	var chatToolMsg map[string]any
 	for _, m := range msgs {
 		mm := m.(map[string]any)
@@ -1761,6 +2227,24 @@ func TestResponsesToChat_ToolMessageMissingToolCallID(t *testing.T) {
 	}
 	if tcid != "fc_abc" {
 		t.Errorf("tool_call_id = %v, want fc_abc (from preceding assistant)", tcid)
+	}
+}
+
+func TestResponsesToChat_AmbiguousToolResults(t *testing.T) {
+	const body = `{"model":"M","input":[
+		{"type":"function_call","name":"lookup","call_id":"a"},
+		{"type":"function_call","name":"lookup","call_id":"b"},
+		{"type":"function_call_output","output":"one"},
+		{"type":"function_call_output","output":"two"}]}`
+	cr, err := (&ResponsesConverter{}).ParseRequest([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cr.Messages) != 3 || cr.Messages[1].ToolCallID != "" || cr.Messages[2].ToolCallID != "" {
+		t.Fatalf("guessed ambiguous result IDs: %+v", cr.Messages)
+	}
+	if raw, err := (&OpenAIConverter{}).BuildUpstreamRequest(cr); err == nil {
+		t.Fatalf("Chat serialization guessed associations: %s", raw)
 	}
 }
 

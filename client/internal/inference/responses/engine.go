@@ -2,17 +2,16 @@
 package responses
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
 	"log"
 	"star-fire/client/internal/config"
+	"star-fire/client/internal/inference"
 	"star-fire/pkg/public"
 
 	"github.com/gorilla/websocket"
@@ -108,7 +107,7 @@ func (e *Engine) HandleChat(ctx context.Context, fingerprint string,
 	responseConn *websocket.Conn) error {
 	rawBody := request.Thinking
 	if len(rawBody) == 0 {
-		return fmt.Errorf("responses engine requires raw body")
+		return inference.Failure(ctx, responseConn, fingerprint, public.OriginNode, "invalid_request", "responses engine requires raw body", nil)
 	}
 
 	var probe struct {
@@ -119,7 +118,7 @@ func (e *Engine) HandleChat(ctx context.Context, fingerprint string,
 	url := e.baseURL + "/responses"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))
 	if err != nil {
-		return fmt.Errorf("create responses request error: %w", err)
+		return inference.Failure(ctx, responseConn, fingerprint, public.OriginNode, "invalid_endpoint", "invalid upstream endpoint", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+e.apiKey)
@@ -127,70 +126,7 @@ func (e *Engine) HandleChat(ctx context.Context, fingerprint string,
 		httpReq.Header.Set("Accept", "text/event-stream")
 	}
 
-	// ===== 链路日志：client 发给上游后端的 Responses 请求体 =====
-	// log.Printf("[TRACE] client send to backend [%s] baseURL=%s body=%s", fingerprint, e.baseURL, string(rawBody))
-
-	resp, err := http.DefaultClient.Do(httpReq)
-	if err != nil {
-		errMsg := fmt.Sprintf("responses request error: %v", err)
-		log.Printf("[%s] %s", fingerprint, errMsg)
-		_ = responseConn.WriteJSON(public.WSMessage{Type: public.MODEL_ERROR, Content: errMsg, FingerPrint: fingerprint})
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		errMsg := fmt.Sprintf("responses upstream error %d: %s", resp.StatusCode, string(body))
-		log.Printf("[%s] %s", fingerprint, errMsg)
-		_ = responseConn.WriteJSON(public.WSMessage{Type: public.MODEL_ERROR, Content: errMsg, FingerPrint: fingerprint})
-		return fmt.Errorf("%s", errMsg)
-	}
-
-	if !probe.Stream {
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return fmt.Errorf("read responses response error: %w", err)
-		}
-		var content map[string]interface{}
-		if err := json.Unmarshal(body, &content); err != nil {
-			return fmt.Errorf("unmarshal responses response error: %w", err)
-		}
-		if err := responseConn.WriteJSON(public.WSMessage{Type: public.MESSAGE, Content: content, FingerPrint: fingerprint}); err != nil {
-			return err
-		}
-		return responseConn.WriteJSON(public.WSMessage{Type: public.CLOSE, Content: nil, FingerPrint: fingerprint})
-	}
-
-	reader := bufio.NewReader(resp.Body)
-	for {
-		line, err := reader.ReadBytes('\n')
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return fmt.Errorf("read responses stream error: %w", err)
-		}
-		line = bytes.TrimSpace(line)
-		if len(line) == 0 || !bytes.HasPrefix(line, []byte("data: ")) {
-			continue
-		}
-		data := bytes.TrimPrefix(line, []byte("data: "))
-		if bytes.Equal(data, []byte("[DONE]")) {
-			break
-		}
-		// ===== 链路日志：client 收到的上游后端流式 chunk（含 function_call 的 call_id/name）=====
-		// log.Printf("[TRACE] client backend stream chunk [%s] data=%s", fingerprint, string(data))
-		var content map[string]interface{}
-		if err := json.Unmarshal(data, &content); err != nil {
-			log.Printf("[%s] unmarshal responses chunk error: %v", fingerprint, err)
-			continue
-		}
-		if err := responseConn.WriteJSON(public.WSMessage{Type: public.MESSAGE_STREAM, Content: content, FingerPrint: fingerprint}); err != nil {
-			return err
-		}
-	}
-	return responseConn.WriteJSON(public.WSMessage{Type: public.CLOSE, Content: nil, FingerPrint: fingerprint})
+	return inference.ForwardNative(ctx, responseConn, fingerprint, httpReq, probe.Stream, e.Format())
 }
 
 func (e *Engine) HandleEmbedding(ctx context.Context, fingerprint string,

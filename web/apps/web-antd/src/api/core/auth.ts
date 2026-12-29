@@ -45,12 +45,17 @@ export namespace AuthApi {
   /** 发送验证码参数 */
   export interface SendCodeParams {
     email: string;
+    purpose?: 'register' | 'reset-password';
   }
 
   /** 发送验证码返回值 */
   export interface SendCodeResult {
     message: string;
-    code?: string; // 开发环境可能返回验证码
+  }
+
+  export interface ChangePasswordParams {
+    currentPassword: string;
+    newPassword: string;
   }
 
   /** 重置密码参数 */
@@ -60,8 +65,7 @@ export namespace AuthApi {
     newPassword: string;
   }
 
-  /** 重置密码返回值 */
-  export interface ResetPasswordResult {
+  export interface PasswordResult {
     message: string;
   }
 }
@@ -131,10 +135,9 @@ export async function registerApi(data: AuthApi.RegisterParams) {
  * 重置密码
  */
 export async function resetPasswordApi(data: AuthApi.ResetPasswordParams) {
-  try {
-    const res = await requestClient.post<AuthApi.ResetPasswordResult>('/reset-password', data);
-    return res;
-  } catch (error: any) {
-    throw error;
-  }
+  return requestClient.post<AuthApi.PasswordResult>('/reset-password', data);
+}
+
+export async function changePasswordApi(data: AuthApi.ChangePasswordParams) {
+  return requestClient.post<AuthApi.PasswordResult>('/user/change-password', data);
 }

@@ -36,8 +36,8 @@ func JWTAuth(userDB *models.UserDB) gin.HandlerFunc {
 		}
 
 		user, err := userDB.GetUserByID(claims.UserID)
-		if err != nil {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "用户不存在或已被删除"})
+		if err != nil || user.SessionVersion != claims.SessionVersion {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "登录已失效，请重新登录"})
 			c.Abort()
 			return
 		}
@@ -122,8 +122,8 @@ func AuthRequired(apiKeyService *service.APIKeyService, userDB *models.UserDB) g
 		claims, err := utils.ValidateToken(tokenString)
 		if err == nil {
 			user, err := userDB.GetUserByID(claims.UserID)
-			if err != nil {
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "user not found or deleted"})
+			if err != nil || user.SessionVersion != claims.SessionVersion {
+				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired session"})
 				c.Abort()
 				return
 			}

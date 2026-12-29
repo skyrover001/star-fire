@@ -89,17 +89,20 @@
               </td>
               <td class="px-6 py-4">
                 <span class="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-500 border border-emerald-500/20">
-                  ¥{{ cap.max_ippm.toFixed(2) }} {{ $t('business.analytics.perMillion') }}
+                  ¥{{ cap.max_ippm }} {{ $t('business.analytics.perMillion') }}
                 </span>
               </td>
               <td class="px-6 py-4">
                 <span class="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-blue-500/10 text-blue-500 border border-blue-500/20">
-                  ¥{{ cap.max_oppm.toFixed(2) }} {{ $t('business.analytics.perMillion') }}
+                  ¥{{ cap.max_oppm }} {{ $t('business.analytics.perMillion') }}
                 </span>
               </td>
               <td class="px-6 py-4">
                 <span class="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-orange-500/10 text-orange-500 border border-orange-500/20">
-                  ¥{{ (cap.max_cippm || 0).toFixed(2) }} {{ $t('business.analytics.perMillion') }}
+                  <template v-if="cacheCapMode(cap) === 'unlimited'">{{ $t('business.analytics.cacheCapUnlimited') }}</template>
+                  <template v-else-if="cacheCapMode(cap) === null">{{ $t('business.analytics.cacheCapUnconfirmed') }}</template>
+                  <template v-else-if="cap.max_cippm === 0">{{ $t('business.analytics.cacheCapFree') }}</template>
+                  <template v-else>¥{{ cap.max_cippm }} {{ $t('business.analytics.perMillion') }}</template>
                 </span>
               </td>
               <td class="px-6 py-4 text-sm text-muted-foreground">
@@ -249,11 +252,22 @@
 
           <!-- CIPPM -->
           <div>
-            <label class="block text-sm font-medium text-muted-foreground mb-1.5">
+            <label for="cache-cap-mode" class="block text-sm font-medium text-muted-foreground mb-1.5">
+              {{ $t('business.analytics.cacheCapMode') }}
+            </label>
+            <select id="cache-cap-mode" v-model="form.cacheMode" class="w-full rounded-lg border border-border bg-accent px-3 py-2.5 text-sm text-foreground">
+              <option :value="null" disabled>{{ $t('business.analytics.cacheCapChoose') }}</option>
+              <option value="bounded">{{ $t('business.analytics.cacheCapBounded') }}</option>
+              <option value="unlimited">{{ $t('business.analytics.cacheCapUnlimited') }}</option>
+            </select>
+          </div>
+          <div v-if="form.cacheMode === 'bounded'">
+            <label for="cache-cap-price" class="block text-sm font-medium text-muted-foreground mb-1.5">
               {{ $t('business.analytics.cachedInputPriceLimit') }}
               <span class="text-muted-foreground/60 font-normal ml-1">{{ $t('business.analytics.currencyPerMillionTokens') }}</span>
             </label>
             <input
+              id="cache-cap-price"
               v-model.number="form.maxCIPPM"
               type="number"
               min="0"
@@ -261,6 +275,7 @@
               :placeholder="$t('business.analytics.exampleCippm')"
               class="w-full rounded-lg border border-border bg-accent px-3 py-2.5 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
+            <p class="mt-1 text-xs text-muted-foreground">{{ $t('business.analytics.cacheCapZeroHelp') }}</p>
           </div>
 
           <!-- 错误提示 -->
@@ -294,7 +309,9 @@ import { message } from 'ant-design-vue';
 import { requestClient } from '#/api/request';
 import { $t } from '#/locales';
 import {
+  type CacheCapMode,
   type PriceCap,
+  cacheCapMode,
   getPriceCapsApi,
   upsertPriceCapApi,
   deletePriceCapApi,
@@ -343,7 +360,8 @@ const selectModel = (name: string) => { form.value.model = name; modelDropdownOp
 const showModal = ref(false);
 const editingCap = ref<PriceCap | null>(null);
 const formError = ref('');
-const form = ref({ model: '', maxIPPM: 0, maxOPPM: 0, maxCIPPM: 0 });
+const emptyForm = () => ({ model: '', maxIPPM: 0, maxOPPM: 0, maxCIPPM: 0, cacheMode: null as CacheCapMode | null });
+const form = ref(emptyForm());
 
 const fetchCaps = async () => {
   try {
@@ -358,7 +376,7 @@ const fetchCaps = async () => {
 
 const openAddModal = () => {
   editingCap.value = null;
-  form.value = { model: '', maxIPPM: 0, maxOPPM: 0, maxCIPPM: 0 };
+  form.value = emptyForm();
   formError.value = '';
   modelDropdownOpen.value = false;
   showModal.value = true;
@@ -367,7 +385,7 @@ const openAddModal = () => {
 
 const openEditModal = (cap: PriceCap) => {
   editingCap.value = cap;
-  form.value = { model: cap.model, maxIPPM: cap.max_ippm, maxOPPM: cap.max_oppm, maxCIPPM: cap.max_cippm || 0 };
+  form.value = { model: cap.model, maxIPPM: cap.max_ippm, maxOPPM: cap.max_oppm, maxCIPPM: cap.max_cippm, cacheMode: cacheCapMode(cap) };
   formError.value = '';
   showModal.value = true;
 };
@@ -381,14 +399,22 @@ const save = async () => {
     formError.value = editingCap.value ? $t('business.analytics.modelNameRequired') : $t('business.analytics.selectModelRequired');
     return;
   }
-  if (form.value.maxIPPM < 0 || form.value.maxOPPM < 0 || form.value.maxCIPPM < 0) {
-    formError.value = $t('business.analytics.limitCannotBeNegative');
+  const { cacheMode, maxCIPPM, maxIPPM, maxOPPM, model } = form.value;
+  if (!cacheMode) {
+    formError.value = $t('business.analytics.cacheCapChoose');
+    return;
+  }
+  const ceilings = cacheMode === 'bounded' ? [maxIPPM, maxOPPM, maxCIPPM] : [maxIPPM, maxOPPM];
+  if (ceilings.some(n => !Number.isFinite(n) || n < 0)) {
+    formError.value = $t('business.analytics.invalidPriceLimit');
     return;
   }
   formError.value = '';
   try {
     saving.value = true;
-    await upsertPriceCapApi(form.value.model.trim(), form.value.maxIPPM, form.value.maxOPPM, form.value.maxCIPPM);
+    await upsertPriceCapApi(model.trim(), maxIPPM, maxOPPM, cacheMode === 'bounded'
+      ? { cache_cap_mode: cacheMode, max_cippm: maxCIPPM }
+      : { cache_cap_mode: cacheMode });
     message.success($t('business.analytics.saved'));
     closeModal();
     await fetchCaps();

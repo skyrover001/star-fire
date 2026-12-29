@@ -10,6 +10,103 @@ import (
 	"testing"
 )
 
+func TestProxyBackendFormatsRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		input   string
+		primary string
+		formats []string
+	}{
+		{`{}`, "openai", nil},
+		{`{"format":"anthropic"}`, "anthropic", nil},
+		{`{"formats":["Responses","responses"]}`, "responses", nil},
+		{`{"format":"openai","formats":[" Anthropic ","responses","anthropic"]}`, "anthropic", []string{"anthropic", "responses"}},
+	} {
+		var backend ProxyBackend
+		if err := json.Unmarshal([]byte(tc.input), &backend); err != nil {
+			t.Fatal(err)
+		}
+		if !backend.Enabled || backend.Format != tc.primary || !reflect.DeepEqual(backend.Formats, tc.formats) {
+			t.Fatalf("%s decoded to %+v", tc.input, backend)
+		}
+		data, err := json.Marshal(backend)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire map[string]json.RawMessage
+		if err := json.Unmarshal(data, &wire); err != nil || string(wire["format"]) != `"`+tc.primary+`"` || (wire["formats"] != nil) != (tc.formats != nil) {
+			t.Fatalf("unexpected legacy wire format: %s (%v)", data, err)
+		}
+		var roundTrip ProxyBackend
+		if err := json.Unmarshal(data, &roundTrip); err != nil || !reflect.DeepEqual(backend, roundTrip) {
+			t.Fatalf("round trip of %s: %+v (%v)", data, roundTrip, err)
+		}
+	}
+}
+
+func TestProxyBackendModelFormats(t *testing.T) {
+	var b ProxyBackend
+	if err := json.Unmarshal([]byte(`{"formats":["openai-chat"],"model_formats":{"M":[" OpenAI-Responses ","responses","anthropic"],"m":["anthropic"]}}`), &b); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := NormalizeProxyBackends([]ProxyBackend{b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.ModelFormats["M"][0] = "openai"
+	delete(b.ModelFormats, "m")
+	raw, err := json.Marshal(snapshot[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got ProxyBackend
+	if err := json.Unmarshal(raw, &got); err != nil || got.Format != "openai" || !reflect.DeepEqual(got.ModelFormats, map[string][]string{"M": {"responses", "anthropic"}, "m": {"anthropic"}}) {
+		t.Fatalf("lost model overrides: %s, %v", raw, err)
+	}
+	for _, invalid := range []string{`{"M":[]}`, `{"M":null}`, `{"M":["unknown"]}`, `{"": ["openai"]}`, `{" M ":["openai"]}`, `{"M":"openai"}`} {
+		if err := json.Unmarshal([]byte(`{"model_formats":`+invalid+`}`), &got); err == nil {
+			t.Errorf("accepted %s", invalid)
+		}
+	}
+}
+
+func TestProxyBackendRejectsUnsupportedFormats(t *testing.T) {
+	for _, data := range []string{`{"format":"unsupported"}`, `{"formats":["openai","unsupported"]}`} {
+		var backend ProxyBackend
+		if err := json.Unmarshal([]byte(data), &backend); err == nil {
+			t.Fatalf("accepted %s", data)
+		}
+	}
+	cfg := &Config{StarFireHost: "https://server.test", JoinToken: "fixture", LocalInferenceType: "openai",
+		ProxyBackends: []ProxyBackend{{BaseURL: "https://proxy.test", APIKey: "fixture", Enabled: true, Formats: []string{"responses", "unsupported"}}}}
+	if err := ValidateConfig(cfg); err == nil {
+		t.Fatal("accepted invalid programmatic proxy configuration")
+	}
+}
+
+func TestProxyBackendPublicAlias(t *testing.T) {
+	var backend ProxyBackend
+	if err := json.Unmarshal([]byte(`{"name":"desk-a","route_id":"public-a","base_url":"https://private.example/v1","api_key":"fixture-secret"}`), &backend); err != nil {
+		t.Fatal(err)
+	}
+	if backend.PublicRouteID() != "public-a" {
+		t.Fatal("explicit route alias lost")
+	}
+	for _, unsafe := range []string{backend.APIKey, "prefix-" + backend.APIKey, "sk-looks-like-a-key", backend.BaseURL, "private.example", "bad\nalias"} {
+		backend.RouteID = unsafe
+		if backend.PublicRouteID() != "" {
+			t.Error("unsafe alias was advertised")
+		}
+	}
+	backend.RouteID = ""
+	if backend.PublicRouteID() != "desk-a" {
+		t.Fatal("explicit backend name lost")
+	}
+	legacy := (&Config{OpenAIKey: "fixture-secret", OpenAIBaseURL: "https://legacy.test/v1"}).ConfiguredProxyBackends()
+	if len(legacy) != 1 || legacy[0].PublicRouteID() != "" {
+		t.Fatal("legacy credential acquired an invented alias")
+	}
+}
+
 func writeTestConfig(t *testing.T, content string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "starfire_config.json")
@@ -186,6 +283,33 @@ func TestValidateConfigAcceptsProxyBackendKey(t *testing.T) {
 
 	if err := ValidateConfig(cfg); err != nil {
 		t.Fatalf("proxy backend key should satisfy OpenAI requirement: %v", err)
+	}
+}
+
+func TestProxyModeRequiresBackendFromFile(t *testing.T) {
+	for _, tc := range []struct{ name, fields, envKey, envBase string }{
+		{"environment key only", ``, "unrelated", ""},
+		{"empty list", `,"proxy_backends":[]`, "unrelated", "https://env.test"},
+		{"legacy key only", `,"proxy_api_key":"fixture"`, "", ""},
+		{"missing address", `,"proxy_api_key":"fixture"`, "", "https://env.test"},
+		{"missing key", `,"proxy_base_url":"https://file.test"`, "unrelated", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OPENAI_API_KEY", tc.envKey)
+			t.Setenv("OPENAI_API_BASE", tc.envBase)
+			oldFlags, oldArgs := flag.CommandLine, os.Args
+			t.Cleanup(func() { flag.CommandLine, os.Args = oldFlags, oldArgs })
+			flag.CommandLine = flag.NewFlagSet(t.Name(), flag.ContinueOnError)
+			path := writeTestConfig(t, `{"host":"https://server.test","token":"fixture"`+tc.fields+`}`)
+			os.Args = []string{"starfire", "-engine", "openai", "-config", path}
+			cfg, err := LoadConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(cfg.ConfiguredProxyBackends()) != 0 || ValidateConfig(cfg) == nil {
+				t.Fatal("proxy mode accepted a backend without an explicit address and key in the file")
+			}
+		})
 	}
 }
 

@@ -38,6 +38,7 @@ const goldenRequestAnthropic = `{
 
 const goldenResponseAnthropic = `{
   "id": "msg_123",
+  "model": "claude-3-5-sonnet",
   "type": "message",
   "role": "assistant",
   "content": [ { "type": "text", "text": "北京今天晴，气温 25°C。" } ],
@@ -152,6 +153,30 @@ func TestAnthropicConverter_MaxTokensDefault(t *testing.T) {
 	}
 }
 
+func TestAnthropicConverter_ToolCallsWithoutContent(t *testing.T) {
+	cr := &public.CanonicalRequest{Model: "M", Messages: []public.CanonicalMessage{{
+		Role: "assistant",
+		ToolCalls: []public.CanonicalToolCall{
+			{ID: "f", Name: "lookup", Arguments: marshalString(`{"id":42}`)},
+			{ID: "c", Name: "edit", ToolType: "custom", Arguments: marshalString(`{"input":"literal"}`)},
+		},
+	}}}
+	body, err := (&AnthropicConverter{}).BuildUpstreamRequest(cr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req struct {
+		Messages []struct{ Content []anthropicContentBlock }
+	}
+	if err := json.Unmarshal(body, &req); err != nil || len(req.Messages) != 1 || len(req.Messages[0].Content) != 2 {
+		t.Fatalf("missing tool calls: %s, %v", body, err)
+	}
+	blocks := req.Messages[0].Content
+	if blocks[0].ID != "f" || string(blocks[0].Input) != `{"id":42}` || blocks[1].ID != "c" || string(blocks[1].Input) != `{"input":"{\"input\":\"literal\"}"}` {
+		t.Errorf("incorrect tool inputs: %s", body)
+	}
+}
+
 func TestAnthropicConverter_RequestRoundTrip(t *testing.T) {
 	c := &AnthropicConverter{}
 	got1, err := c.ParseRequest([]byte(goldenRequestAnthropic))
@@ -206,6 +231,28 @@ func TestAnthropicConverter_ParseUpstreamResponse(t *testing.T) {
 	}
 }
 
+func TestUpstreamFunctionArguments(t *testing.T) {
+	for _, tc := range []struct{ args, want string }{
+		{`{"n":1}`, `{"n":1}`}, {`{}`, `{}`}, {``, `{}`},
+		{`{"n":`, ``}, {`null`, ``}, {`[]`, ``}, {`"{}"`, ``}, {`42`, ``},
+	} {
+		arg := string(marshalString(tc.args))
+		for conv, data := range map[Converter]string{
+			&OpenAIConverter{}:    `{"choices":[{"message":{"tool_calls":[{"id":"c","function":{"name":"f","arguments":` + arg + `}}]}}]}`,
+			&ResponsesConverter{}: `{"status":"completed","output":[{"type":"function_call","call_id":"c","name":"f","arguments":` + arg + `}]}`,
+			&AnthropicConverter{}: `{"content":[{"type":"tool_use","id":"c","name":"f","input":` + firstNonEmpty(tc.args, "{}") + `}]}`,
+		} {
+			if !json.Valid([]byte(data)) {
+				continue // Anthropic input is a native JSON value, not a string containing JSON.
+			}
+			resp, err := conv.ParseUpstreamResponse([]byte(data))
+			if err != nil || len(resp.Content) != 1 || string(resp.Content[0].Input) != tc.want {
+				t.Errorf("%T: arguments %q: response=%+v err=%v, want input %q", conv, tc.args, resp, err, tc.want)
+			}
+		}
+	}
+}
+
 func TestAnthropicConverter_ResponseRoundTrip(t *testing.T) {
 	c := &AnthropicConverter{}
 	got1, err := c.ParseUpstreamResponse([]byte(goldenResponseAnthropic))
@@ -220,6 +267,9 @@ func TestAnthropicConverter_ResponseRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-ParseUpstreamResponse error: %v", err)
 	}
+	if got2.Model != "claude-3-5-sonnet" {
+		t.Errorf("lost model on round trip: %s", out)
+	}
 	if got2.FinishReason != got1.FinishReason {
 		t.Errorf("FinishReason round-trip: %q vs %q", got2.FinishReason, got1.FinishReason)
 	}
@@ -228,6 +278,129 @@ func TestAnthropicConverter_ResponseRoundTrip(t *testing.T) {
 	}
 	if got2.Usage != got1.Usage {
 		t.Errorf("Usage round-trip: %+v vs %+v", got2.Usage, got1.Usage)
+	}
+}
+
+func TestAnthropicTranslatedUsage(t *testing.T) {
+	conv := &AnthropicConverter{}
+	for _, tc := range []struct {
+		name                      string
+		reads, created, wantInput int
+		missing                   bool
+	}{
+		{"cached", 60, 0, 40, false},
+		{"all cached", 100, 0, 0, false},
+		{"created", 0, 30, 70, true},
+		{"mixed", 60, 30, 10, false},
+		{"unmeasured", 0, 0, 100, true},
+		{"measured zero", 0, 0, 100, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := public.CanonicalUsage{InputTokens: 100, OutputTokens: 1, TotalTokens: 101, CachedTokens: tc.reads, CacheCreationTokens: tc.created, CacheReadMissing: tc.missing}
+			body, err := conv.BuildResponse(&public.CanonicalResponse{Usage: u})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var resp anthropicResponse
+			if err := json.Unmarshal(body, &resp); err != nil {
+				t.Fatal(err)
+			}
+			got := resp.Usage
+			if got.InputTokens != tc.wantInput || got.OutputTokens != 1 || got.CacheCreationInputTokens != tc.created ||
+				(got.CacheReadInputTokens == nil) != tc.missing || got.CacheReadInputTokens != nil && *got.CacheReadInputTokens != tc.reads {
+				t.Fatalf("wrong Messages usage: %s", body)
+			}
+			parsed, err := conv.ParseUpstreamResponse(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rebuilt, err := conv.BuildResponse(parsed)
+			if err != nil || !bytes.Equal(rebuilt, body) {
+				t.Fatalf("unstable Messages usage: %s -> %s, err=%v", body, rebuilt, err)
+			}
+		})
+	}
+}
+
+func TestAnthropicTranslatedStreamUsage(t *testing.T) {
+	conv := &AnthropicConverter{}
+	u := &public.CanonicalUsage{InputTokens: 100, OutputTokens: 1, TotalTokens: 101, CachedTokens: 60}
+	done := &public.CanonicalStreamEvent{Type: public.StreamEventDone, FinishReason: "stop", Usage: u}
+	check := func(data []byte, wantType string, known bool) {
+		t.Helper()
+		var frame struct {
+			Type    string
+			Message struct{ Usage anthropicUsage }
+			Usage   anthropicUsage
+		}
+		if err := json.Unmarshal(data, &frame); err != nil || frame.Type != wantType {
+			t.Fatalf("expected %s, got %s (%v)", wantType, data, err)
+		}
+		got := frame.Usage
+		if wantType == "message_start" {
+			got = frame.Message.Usage
+		}
+		if known {
+			if got.InputTokens != 40 || got.OutputTokens != 1 || got.CacheCreationInputTokens != 0 || got.CacheReadInputTokens == nil || *got.CacheReadInputTokens != 60 {
+				t.Errorf("wrong cumulative usage: %s", data)
+			}
+		} else if got.CacheReadInputTokens != nil {
+			t.Errorf("invented cache measurement: %s", data)
+		}
+	}
+	for _, early := range []bool{false, true} {
+		writer := conv.NewUserStreamWriter()
+		text := &public.CanonicalStreamEvent{Type: public.StreamEventTextDelta, Text: "hello"}
+		if early {
+			text.Usage = u
+		}
+		start, err := writer.Write(text)
+		if err != nil || len(start) != 3 || !bytes.Contains(start[2], []byte(`"hello"`)) {
+			t.Fatalf("text not streamed immediately: %s, %v", start, err)
+		}
+		check(start[0], "message_start", early)
+		end, err := writer.Write(done)
+		if err != nil || len(end) != 3 {
+			t.Fatalf("unexpected terminal frames: %s, %v", end, err)
+		}
+		check(end[0], "content_block_stop", false)
+		check(end[1], "message_delta", true)
+		check(end[2], "message_stop", false)
+		if more, err := writer.Flush(); err != nil || len(more) != 0 {
+			t.Fatalf("duplicate terminal frames: %s, %v", more, err)
+		}
+	}
+	data, err := conv.BuildUserStreamEvent(done)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(data, "message_delta", true)
+}
+
+func TestAnthropicCumulativeUsage(t *testing.T) {
+	const full = `{"input_tokens":10,"cache_creation_input_tokens":30,"cache_read_input_tokens":60,"output_tokens":1}`
+	conv := &AnthropicConverter{}
+	for _, tc := range []struct{ name, start, delta, want string }{
+		{"output only", full, `{"output_tokens":2}`, `{"input_tokens":10,"cache_creation_input_tokens":30,"cache_read_input_tokens":60,"output_tokens":2}`},
+		{"late usage", `{"input_tokens":0,"output_tokens":0}`, full, full},
+		{"absent start", `null`, full, full},
+		{"explicit zero", full, `{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}`, `{"cache_read_input_tokens":0,"output_tokens":1}`},
+		{"missing reads", `{"input_tokens":10}`, `{"cache_creation_input_tokens":5,"output_tokens":2}`, `{"input_tokens":10,"cache_creation_input_tokens":5,"output_tokens":2}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := feedAll(t, conv.NewStreamAccumulator(), []string{
+				`{"type":"message_start","message":{"usage":` + tc.start + `}}`,
+				`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":` + tc.delta + `}`,
+				`{"type":"message_stop"}`,
+			})
+			want, err := conv.ParseUpstreamResponse([]byte(`{"usage":` + tc.want + `}`))
+			if err != nil || len(events) != 1 || events[0].Usage == nil {
+				t.Fatalf("missing final usage: %+v, %v", events, err)
+			}
+			if *events[0].Usage != want.Usage {
+				t.Fatalf("stream usage %+v, want %+v", *events[0].Usage, want.Usage)
+			}
+		})
 	}
 }
 
@@ -323,6 +496,100 @@ func TestAnthropicConverter_StreamToolCall(t *testing.T) {
 	}
 }
 
+func TestAnthropicStreamLifecycle(t *testing.T) {
+	const (
+		start = `{"type":"message_start","message":{}}`
+		block = `{"type":"content_block_start","index":0,"content_block":{"type":"text"}}`
+		text  = `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}}`
+		end   = `{"type":"content_block_stop","index":0}`
+		stop  = `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`
+		done  = `{"type":"message_stop"}`
+	)
+	for name, frames := range map[string][]string{
+		"no start":           {stop, done},
+		"missing message":    {`{"type":"message_start"}`, stop, done},
+		"duplicate start":    {start, start},
+		"no block":           {start, text},
+		"missing index":      {start, block, `{"type":"content_block_stop"}`},
+		"negative index":     {start, `{"type":"content_block_start","index":-1,"content_block":{"type":"text"}}`},
+		"duplicate block":    {start, block, block},
+		"reused block":       {start, block, end, block},
+		"wrong delta type":   {start, block, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}`},
+		"wrong index":        {start, block, `{"type":"content_block_stop","index":1}`},
+		"delta after close":  {start, block, end, text},
+		"already closed":     {start, block, end, end},
+		"unclosed block":     {start, block, stop, done},
+		"no reason":          {start, done},
+		"blank reason":       {start, `{"type":"message_delta","delta":{"stop_reason":" "}}`, done},
+		"block after reason": {start, stop, block},
+		"repeated stop":      {start, stop, done, done},
+	} {
+		t.Run(name, func(t *testing.T) {
+			acc := (&AnthropicConverter{}).NewStreamAccumulator()
+			for _, frame := range frames {
+				events, err := acc.Feed([]byte(frame))
+				if err != nil && len(events) == 0 {
+					return
+				}
+			}
+			t.Fatal("accepted invalid lifecycle")
+		})
+	}
+}
+
+func TestAnthropicStreamToolInput(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, input, delta, stop, want, finish string
+	}{
+		{"empty object", "f", `{ }`, "", "tool_use", `{}`, "tool_calls"},
+		{"initial object", "f", `{"a": 1}`, "", "tool_use", `{"a":1}`, "tool_calls"},
+		{"placeholder", "f", `{}`, `{"a":1}`, "tool_use", `{"a":1}`, "tool_calls"},
+		{"truncated", "f", `{}`, `{"a":`, "max_tokens", `{"a":`, "length"},
+		{"filtered", "f", `{}`, `{`, "refusal", `{`, "content_filter"},
+		{"freeform", "apply_patch", `{}`, "patch text", "tool_use", "patch text", "tool_calls"},
+		{"invalid json", "f", `{}`, `{`, "tool_use", "", ""},
+		{"non-object", "f", `{}`, `[]`, "tool_use", "", ""},
+		{"invalid initial", "f", `"{}"`, "", "tool_use", "", ""},
+		{"conflicting input", "f", `{"a":1}`, `{"a":2}`, "tool_use", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			acc := (&AnthropicConverter{}).NewStreamAccumulator()
+			frames := []string{
+				`{"type":"message_start","message":{}}`,
+				`{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"call","name":"` + tc.tool + `","input":` + tc.input + `}}`,
+			}
+			if tc.delta != "" {
+				frames = append(frames, `{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":`+string(marshalString(tc.delta))+`}}`)
+			}
+			frames = append(frames, `{"type":"content_block_stop","index":2}`, `{"type":"message_delta","delta":{"stop_reason":"`+tc.stop+`"}}`, `{"type":"message_stop"}`)
+			var args, finish string
+			for _, frame := range frames {
+				events, err := acc.Feed([]byte(frame))
+				if err != nil {
+					if tc.finish == "" && len(events) == 0 {
+						return
+					}
+					t.Fatalf("Feed(%s): %v", frame, err)
+				}
+				for _, ev := range events {
+					if call := ev.ToolCall; call != nil {
+						if call.ID != "call" || call.Name != tc.tool || call.Index == nil || *call.Index != 0 || tc.tool == "apply_patch" && call.ToolType != "custom" {
+							t.Fatalf("wrong tool identity: %+v", call)
+						}
+						args += rawToString(call.Arguments)
+					}
+					if ev.Type == public.StreamEventDone {
+						finish = ev.FinishReason
+					}
+				}
+			}
+			if tc.finish == "" || args != tc.want || finish != tc.finish {
+				t.Fatalf("args=%q finish=%q, want %q / %q", args, finish, tc.want, tc.finish)
+			}
+		})
+	}
+}
+
 func TestAnthropicConverter_StreamError(t *testing.T) {
 	acc := (&AnthropicConverter{}).NewStreamAccumulator()
 	events := feedAll(t, acc, []string{`{"type":"error","error":{"type":"overloaded_error","message":"模型负载过高，请重试"}}`})
@@ -343,19 +610,21 @@ func TestAnthropicConverter_StreamIsolation(t *testing.T) {
 	// 两路流交错喂入，互不串扰。
 	feedNoErr(t, acc1, `{"type":"message_start","message":{"usage":{"input_tokens":100}}}`)
 	feedNoErr(t, acc2, `{"type":"message_start","message":{"usage":{"input_tokens":200}}}`)
+	for _, acc := range []StreamAccumulator{acc1, acc2} {
+		feedNoErr(t, acc, `{"type":"content_block_start","index":0,"content_block":{"type":"text"}}`)
+	}
 	feedNoErr(t, acc1, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"A"}}`)
 	feedNoErr(t, acc2, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"B"}}`)
 
-	e1, err := acc1.Flush()
-	if err != nil {
-		t.Fatalf("acc1.Flush error: %v", err)
-	}
-	e2, err := acc2.Flush()
-	if err != nil {
-		t.Fatalf("acc2.Flush error: %v", err)
-	}
-	if e1.Usage.InputTokens != 100 || e2.Usage.InputTokens != 200 {
-		t.Errorf("usage cross-contamination: acc1=%d acc2=%d", e1.Usage.InputTokens, e2.Usage.InputTokens)
+	for i, acc := range []StreamAccumulator{acc1, acc2} {
+		events := feedAll(t, acc, []string{
+			`{"type":"content_block_stop","index":0}`,
+			`{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`,
+			`{"type":"message_stop"}`,
+		})
+		if len(events) != 1 || events[0].Usage == nil || events[0].Usage.InputTokens != 100*(i+1) {
+			t.Errorf("acc%d: wrong terminal usage: %+v", i+1, events)
+		}
 	}
 }
 

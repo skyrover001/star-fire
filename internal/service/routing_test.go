@@ -58,6 +58,18 @@ func TestResolveRoutingInvalidFallsBackToDefault(t *testing.T) {
 	}
 }
 
+func TestBodyRoutingFieldsValidateIndependently(t *testing.T) {
+	const prefix = `{"model":"M","input":"hello",`
+	p := preparedTextPlan(t, "responses", prefix+`"routing":"cost","max_latency_ms":"bad","min_stability":0.8}`)
+	if s := p.selection; s.Routing != RoutingCost || s.MaxLatency != 0 || s.MinStability != 0.8 {
+		t.Fatalf("mixed body controls = (%q,%d,%v)", s.Routing, s.MaxLatency, s.MinStability)
+	}
+	p = preparedTextPlan(t, "responses", prefix+`"routing":1,"max_latency_ms":500,"min_stability":2}`)
+	if s := p.selection; s.Routing != "" || s.MaxLatency != 500 || s.MinStability != 0 {
+		t.Fatalf("independent validation = (%q,%d,%v)", s.Routing, s.MaxLatency, s.MinStability)
+	}
+}
+
 func TestResolveTolerance(t *testing.T) {
 	c, _ := newTestGinContext()
 	c.Request = httptest.NewRequest("POST", "/", nil)

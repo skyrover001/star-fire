@@ -10,7 +10,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -24,6 +23,10 @@ import (
 // OpenAI（openai/responses）使用 {"error":{"message","type","param","code"}}；
 // Anthropic 使用 {"type":"error","error":{"type","message"}}。
 func writeAPIError(c *gin.Context, status int, isAnthropic bool, errType, message string) {
+	writeAPIErrorParam(c, status, isAnthropic, errType, message, nil)
+}
+
+func writeAPIErrorParam(c *gin.Context, status int, isAnthropic bool, errType, message string, param *string) {
 	if isAnthropic {
 		c.JSON(status, gin.H{
 			"type": "error",
@@ -38,7 +41,7 @@ func writeAPIError(c *gin.Context, status int, isAnthropic bool, errType, messag
 		"error": gin.H{
 			"message": message,
 			"type":    errType,
-			"param":   nil,
+			"param":   param,
 			"code":    errType,
 		},
 	})
@@ -56,9 +59,7 @@ func usesDoneTerminator(userConv format.Converter) bool {
 // 流程（对应 docs/multi-format-api-design.md 第四章）：
 //  1. 按 userFormat 解析请求体 → CanonicalRequest
 //  2. 复用现有鉴权/余额/限流（基于 canonical.Model）
-//  3. 负载均衡选 client，读取 client 上游格式 UpstreamFormat
-//  4. Canonical → 上游格式请求，发给 client（携带 Format）
-//  5. 收到上游响应 → Canonical → 用户格式响应，返回给调用方
+//  3. 选定 Direct 或 Personal 路由后，优先原生透传，仅在协议不同时双向转换。
 func HandleMultiFormatChatRequest(c *gin.Context, server *models.Server, userFormat string) {
 	// 1. 读取请求体
 	body, err := io.ReadAll(c.Request.Body)
@@ -105,7 +106,11 @@ func HandleMultiFormatChatRequest(c *gin.Context, server *models.Server, userFor
 	userID, _ := c.Get("user_id")
 	userIDStr, _ := userID.(string)
 
-	balance, _, _ := server.UserDB.GetBalance(userIDStr)
+	balance, _, balanceErr := server.UserDB.GetBalance(userIDStr)
+	if balanceErr != nil {
+		writeAPIError(c, http.StatusServiceUnavailable, format.IsAnthropic(userConv), "api_error", "Account balance is temporarily unavailable.")
+		return
+	}
 	if balance <= 0 {
 		writeAPIError(c, http.StatusPaymentRequired, format.IsAnthropic(userConv), "insufficient_quota", "You exceeded your current quota, please check your plan and billing details.")
 		return
@@ -134,247 +139,7 @@ func HandleMultiFormatChatRequest(c *gin.Context, server *models.Server, userFor
 	}
 
 	// 4. 负载均衡选 client + 转发（含重试）
-	handleMultiFormatWithRetry(c, server, canonical, userConv, userIDStr)
-}
-
-// handleMultiFormatWithRetry 多格式请求的重试转发。
-// 与 handleChatWithRetry 结构一致，但基于 CanonicalRequest，且响应按用户格式回传。
-func handleMultiFormatWithRetry(c *gin.Context, server *models.Server, canonical *public.CanonicalRequest, userConv format.Converter, userIDStr string) {
-	// 模型存在性校验：模型完全未知时直接 404，避免把「模型不存在」误报为 503。
-	if !server.HasModel(canonical.Model) {
-		writeAPIError(c, http.StatusNotFound, format.IsAnthropic(userConv), "not_found_error", fmt.Sprintf("The model `%s` does not exist or you do not have access to it.", canonical.Model))
-		return
-	}
-
-	failedClients := map[string]bool{}
-	start := time.Now()
-	streamDeadline := nodeStreamDeadline(start, canonical.Stream)
-
-	// P1-M2: 多格式路径无 body 路由字段，从 header 解析路由偏好 + 容忍度。
-	routing := resolveRouting(c, "")
-	maxLatencyMs, minStability := resolveTolerance(c)
-
-	// P2: 会话亲和 L0 短路（多格式）。优先用显式 prompt_cache_key/thread_id，否则回退内容指纹。
-	var affinityKey string
-	var affinityClient *models.Client
-	if server.Affinity != nil {
-		affinityKey = extractConversationKey(canonical)
-		if affinityKey == "" {
-			affinityKey = affinityKeyFromCanonical(canonical)
-		}
-		if affinityKey == "" {
-			affinityKey = userIDStr + ":" + canonical.Model
-		}
-		if entry, ok := server.Affinity.Get(affinityKey); ok {
-			if ac := server.ResolveAffinity(entry, canonical.Model, userIDStr); ac != nil {
-				affinityClient = ac
-			} else {
-				server.Affinity.MarkLease(affinityKey)
-			}
-		}
-	}
-
-	ctx := c.Request.Context()
-	for attempt := 0; attempt < public.MAX_CHAT_RETRY; attempt++ {
-		if ctx.Err() != nil {
-			return
-		}
-		if time.Since(start) > public.CHAT_RETRY_TOTAL_TIMEOUT*time.Second || (!streamDeadline.IsZero() && time.Until(streamDeadline) <= 0) {
-			break
-		}
-
-		// 0. Direct 主力池优先（M1 stability 路由，仅支持 openai 后端）：
-		//    命中则把 canonical 转成 openai 上游请求体，经 RawBody 直连固定后端。
-		//    cost 路由：PickCheapest 已并入 Direct，此处不再单独优先。
-		if configs.Config.DirectBackendsEnabled && routing != RoutingCost {
-			if b := server.PickDirect(canonical.Model, userIDStr, failedClients); b != nil {
-				failedClients["direct:"+b.ID] = true
-				// M1 只支持 openai 后端（非 openai 在 LoadDirectBackends 时已跳过）
-				openaiConv, err := format.GetConverter(public.FormatOpenAI)
-				if err == nil {
-					if upstreamBody, berr := openaiConv.BuildUpstreamRequest(canonical); berr == nil {
-						directReq := public.ExtendedChatRequest{}
-						directReq.Model = canonical.Model
-						directReq.Stream = canonical.Stream
-						directReq.RawBody = json.RawMessage(upstreamBody)
-						if handleDirectChat(c, server, b, directReq, userIDStr, userConv) {
-							return
-						}
-						time.Sleep(backoff(attempt))
-						continue
-					} else {
-						log.Printf("direct %s: build upstream request failed (attempt=%d): %v", b.ID, attempt, berr)
-					}
-				} else {
-					log.Printf("direct %s: get OpenAI converter failed: %v", b.ID, err)
-				}
-				time.Sleep(backoff(attempt))
-				continue
-			}
-		}
-
-		// 1. 选 client（排除已失败的）。attempt 0 且亲和命中 → 直接用粘住 client。
-		var client *models.Client
-		affinityHit := attempt == 0 && affinityClient != nil
-		if affinityHit {
-			client = affinityClient
-		} else {
-			switch routing {
-			case RoutingCost:
-				cc, cb := server.PickCheapest(canonical.Model, userIDStr, failedClients)
-				if cb != nil {
-					failedClients["direct:"+cb.ID] = true
-					openaiConv, err := format.GetConverter(public.FormatOpenAI)
-					if err == nil {
-						if upstreamBody, berr := openaiConv.BuildUpstreamRequest(canonical); berr == nil {
-							directReq := public.ExtendedChatRequest{}
-							directReq.Model = canonical.Model
-							directReq.Stream = canonical.Stream
-							directReq.RawBody = json.RawMessage(upstreamBody)
-							if handleDirectChat(c, server, cb, directReq, userIDStr, userConv) {
-								return
-							}
-							time.Sleep(backoff(attempt))
-							continue
-						} else {
-							log.Printf("direct %s: build upstream request failed (attempt=%d): %v", cb.ID, attempt, berr)
-						}
-					} else {
-						log.Printf("direct %s: get OpenAI converter failed: %v", cb.ID, err)
-					}
-					time.Sleep(backoff(attempt))
-					continue
-				}
-				client = cc
-			case RoutingBalanced:
-				client = server.LoadBalanceBalanced(canonical.Model, userIDStr, failedClients, maxLatencyMs, minStability)
-				if client == nil && configs.Config.DirectBackendsEnabled {
-					if b := server.PickDirect(canonical.Model, userIDStr, failedClients); b != nil {
-						failedClients["direct:"+b.ID] = true
-						openaiConv, err := format.GetConverter(public.FormatOpenAI)
-						if err == nil {
-							if upstreamBody, berr := openaiConv.BuildUpstreamRequest(canonical); berr == nil {
-								directReq := public.ExtendedChatRequest{}
-								directReq.Model = canonical.Model
-								directReq.Stream = canonical.Stream
-								directReq.RawBody = json.RawMessage(upstreamBody)
-								if handleDirectChat(c, server, b, directReq, userIDStr, userConv) {
-									return
-								}
-								time.Sleep(backoff(attempt))
-								continue
-							} else {
-								log.Printf("direct %s: build upstream request failed (attempt=%d): %v", b.ID, attempt, berr)
-							}
-						} else {
-							log.Printf("direct %s: get OpenAI converter failed: %v", b.ID, err)
-						}
-						time.Sleep(backoff(attempt))
-						continue
-					}
-				}
-			default: // stability
-				client = server.LoadBalanceWithTolerance(canonical.Model, userIDStr, failedClients, maxLatencyMs, minStability)
-			}
-		}
-		if client == nil {
-			break
-		}
-		failedClients[client.ID] = true
-
-		node := reserveNodeAttempt(server, client, canonical.Model)
-		if node == nil {
-			continue
-		}
-		dispatched := false
-		handled := func() bool {
-			defer node.close()
-			upstreamFormat := node.model.UpstreamFormat
-			if upstreamFormat == "" {
-				upstreamFormat = public.FormatOpenAI
-			}
-			upstreamConv, err := format.GetConverter(upstreamFormat)
-			if err != nil {
-				log.Printf("unsupported upstream format %q: %v", upstreamFormat, err)
-				return false
-			}
-			content, err := buildNodeRequest(canonical, upstreamConv, upstreamFormat)
-			if err != nil {
-				log.Printf("convert to upstream format %q failed: %v", upstreamFormat, err)
-				return false
-			}
-			dispatched = true
-			respConn, err := node.open(ctx, public.WSMessage{Type: public.MESSAGE, Content: content, Format: upstreamFormat}, streamDeadline)
-			if err != nil {
-				log.Printf("attempt %d: dispatch to client %s failed: %v", attempt, client.ID, err)
-				return false
-			}
-			response, err := respConn.readFrame()
-			if err != nil {
-				log.Printf("attempt %d: read first msg failed: %v", attempt, err)
-				return false
-			}
-			if ctx.Err() != nil {
-				return true
-			}
-			chatStream := canonical.Stream && upstreamFormat == public.FormatOpenAI
-			switch {
-			case response.Type == public.MESSAGE, response.Type == public.MESSAGE_STREAM, chatStream && response.isChatDoneClose():
-				client.ResetFailures()
-				rememberNodeAffinity(c, server, affinityKey, client.ID, affinityHit)
-				m := node.model
-				node.finished = handleMultiFormatResponse(c, server, node.fingerprint, client.ID, m.IPPM, m.OPPM, m.CIPPM, m.Name, response, respConn, userConv, upstreamConv, upstreamFormat, m.Engine)
-				return true
-			case response.Type == public.CLOSE:
-				node.finished = true
-				log.Printf("attempt %d: client %s closed before first token", attempt, client.ID)
-			case response.Type == public.MODEL_ERROR:
-				node.finished = true
-				msg := response.errorMessage()
-				log.Printf("attempt %d: model error from client %s: %s", attempt, client.ID, msg)
-				if isClientRequestError(msg) {
-					if isModelNotFound(msg) {
-						writeAPIError(c, http.StatusNotFound, format.IsAnthropic(userConv), "not_found_error", msg)
-					} else {
-						writeAPIError(c, http.StatusBadRequest, format.IsAnthropic(userConv), "invalid_request_error", msg)
-					}
-					return true
-				}
-			default:
-				log.Printf("attempt %d: unexpected first msg type %s", attempt, response.Type)
-			}
-			return false
-		}()
-		if handled || ctx.Err() != nil {
-			return
-		}
-		if dispatched {
-			client.IncrFailures()
-			time.Sleep(backoff(attempt))
-		}
-	}
-
-	if ctx.Err() != nil {
-		return
-	}
-	// 调试日志：503 归因（多格式路径）
-	log.Printf("[chat-503][multi-format] model=%s routing=%s elapsed=%dms excluded=%v directEnabled=%v directSupply=%v",
-		canonical.Model, routing, time.Since(start).Milliseconds(),
-		failedClients, configs.Config.DirectBackendsEnabled, server.HasDirectSupply(canonical.Model))
-	writeAPIError(c, http.StatusServiceUnavailable, format.IsAnthropic(userConv), "overloaded_error", "All clients failed, please retry")
-}
-
-func buildNodeRequest(canonical *public.CanonicalRequest, conv format.Converter, upstreamFormat string) (json.RawMessage, error) {
-	body, err := conv.BuildUpstreamRequest(canonical)
-	if err != nil || upstreamFormat != public.FormatOpenAI || !containsVideoInput(body) {
-		return body, err
-	}
-	// The typed OpenAI request drops video_url. Forward the original body in RawBody.
-	return json.Marshal(struct {
-		Model   string          `json:"model"`
-		Stream  bool            `json:"stream"`
-		RawBody json.RawMessage `json:"raw_body"`
-	}{Model: canonical.Model, Stream: canonical.Stream, RawBody: body})
+	routeChat(c, server, canonical.Model, userIDStr, chatPlan{raw: body, canonical: canonical, userConv: userConv, userFormat: userFormat})
 }
 
 func (f nodeResponseFrame) isChatDoneClose() bool {
@@ -387,48 +152,6 @@ func (f nodeResponseFrame) errorMessage() string {
 		return s
 	}
 	return string(f.Content)
-}
-
-// handleMultiFormatResponse 处理已读到的首帧。响应连接和 fingerprint 由本次尝试统一清理。
-func handleMultiFormatResponse(c *gin.Context, server *models.Server, fingerPrint, clientID string, ippm, oppm, cippm float64, reqModel string, response nodeResponseFrame, respConn *nodeResponseReader, userConv, upstreamConv format.Converter, upstreamFormat, engine string) bool {
-	if response.Type == public.MESSAGE {
-		canonicalResp, err := upstreamConv.ParseUpstreamResponse(response.Content)
-		if err != nil {
-			log.Println("parse upstream response error:", err)
-			writeAPIError(c, http.StatusBadGateway, format.IsAnthropic(userConv), "server_error", "Invalid node response")
-			return true
-		}
-		saveResponseReasoning(c, server, canonicalResp)
-		canonicalResp.StopSequences = stopSequencesFromContext(c)
-		userBody, err := userConv.BuildResponse(canonicalResp)
-		if err != nil {
-			log.Println("build user response error:", err)
-			writeAPIError(c, http.StatusBadGateway, format.IsAnthropic(userConv), "server_error", "Could not convert node response")
-			return true
-		}
-		c.Data(http.StatusOK, "application/json", userBody)
-		recordCanonicalUsage(c, server, fingerPrint, reqModel, canonicalResp.Usage, clientID, ippm, oppm, cippm)
-		return true
-	}
-
-	writer := newUserStreamWriter(c, userConv, reqModel)
-	usage, err := readMultiFormatStream(c, server, respConn, response, userConv, writer, upstreamConv, upstreamFormat, engine)
-	if c.Request.Context().Err() != nil {
-		return false
-	}
-	if err != nil {
-		log.Printf("%s stream: %v", upstreamFormat, err)
-		if !errors.Is(err, errUserStreamWrite) {
-			if err := finishUserStream(c, userConv, writer, true); err != nil {
-				log.Printf("write stream failure: %v", err)
-			}
-		}
-		return false
-	}
-	if usage != nil && usage.TotalTokens > 0 {
-		recordCanonicalUsage(c, server, fingerPrint, reqModel, *usage, clientID, ippm, oppm, cippm)
-	}
-	return true
 }
 
 var errUserStreamWrite = errors.New("write SSE to user")
@@ -575,13 +298,15 @@ func stopSequencesFromContext(c *gin.Context) []string {
 	return stops
 }
 
-// newUserStreamWriter 为需要状态化输出的用户格式（Responses）创建 writer。
-// 同时把请求中的停止序列注入 writer（Anthropic done 事件启发式需要）。
-func newUserStreamWriter(c *gin.Context, userConv format.Converter, model string) format.UserStreamWriter {
-	if wc, ok := userConv.(format.UserStreamWriterConverter); ok {
+// Only translated streams use a writer; upstream metering is independent of caller options.
+func (p *chatPlan) newUserStreamWriter(c *gin.Context) format.UserStreamWriter {
+	if wc, ok := p.userConv.(format.UserStreamWriterConverter); ok {
 		w := wc.NewUserStreamWriter()
 		if setter, ok := w.(interface{ SetModel(string) }); ok {
-			setter.SetModel(model)
+			setter.SetModel(p.canonical.Model)
+		}
+		if setter, ok := w.(interface{ SetIncludeUsage(bool) }); ok {
+			setter.SetIncludeUsage(!p.omitStreamUsage)
 		}
 		if setter, ok := w.(interface{ SetStopSequences([]string) }); ok {
 			setter.SetStopSequences(stopSequencesFromContext(c))
@@ -589,6 +314,14 @@ func newUserStreamWriter(c *gin.Context, userConv format.Converter, model string
 		return w
 	}
 	return nil
+}
+
+func (p *chatPlan) finishFailedStream(c *gin.Context) {
+	if p.userFormat == public.FormatOpenAI {
+		finishChatStream(c)
+	} else if err := finishUserStream(c, p.userConv, nil, true); err != nil {
+		log.Printf("chat: terminal write failed: %v", err)
+	}
 }
 
 // finishUserStream 仅在正常兼容收尾时调用 writer.Flush；错误收尾不合成成功事件。
@@ -608,92 +341,6 @@ func finishUserStream(c *gin.Context, userConv format.Converter, userWriter form
 		}
 	}
 	return writeUserStreamFrames(c, userConv, frames, true)
-}
-
-// readMultiFormatStream 只在成功写完终止事件后返回可计费的 usage。
-func readMultiFormatStream(c *gin.Context, server *models.Server, respConn *nodeResponseReader, frame nodeResponseFrame, userConv format.Converter, writer format.UserStreamWriter, upstreamConv format.Converter, upstreamFormat, engine string) (*public.CanonicalUsage, error) {
-	var acc format.StreamAccumulator
-	if conv, ok := upstreamConv.(format.AccumulatingConverter); ok {
-		acc = conv.NewStreamAccumulator()
-	}
-	for {
-		if err := c.Request.Context().Err(); err != nil {
-			return nil, err
-		}
-		var events []*public.CanonicalStreamEvent
-		var err error
-		switch frame.Type {
-		case public.MESSAGE_STREAM:
-			events, err = feedNodeStreamChunk(frame.Content, upstreamConv, acc, engine)
-		case public.CLOSE:
-			legacyClose := len(frame.Content) == 0 || bytes.Equal(frame.Content, []byte("null"))
-			switch {
-			case upstreamFormat == public.FormatOpenAI && acc != nil && frame.isChatDoneClose():
-				events, err = acc.Feed([]byte(public.ChatStreamDone))
-			case upstreamFormat == public.FormatOpenAI && acc != nil && legacyClose:
-				// 旧节点的普通 CLOSE 也可能只是 EOF，由累积器检查 finish_reason。
-				var done *public.CanonicalStreamEvent
-				done, err = acc.Flush()
-				events = []*public.CanonicalStreamEvent{done}
-			case upstreamFormat != public.FormatOpenAI && legacyClose:
-				return nil, finishUserStream(c, userConv, writer, false)
-			default:
-				return nil, fmt.Errorf("unexpected stream close: %s", frame.Content)
-			}
-		case public.MODEL_ERROR:
-			return nil, fmt.Errorf("node model error: %s", frame.errorMessage())
-		default:
-			return nil, fmt.Errorf("unexpected node stream message %q", frame.Type)
-		}
-		if err != nil {
-			return nil, err
-		}
-		for _, ev := range events {
-			if ev == nil {
-				continue
-			}
-			if err := writeUserStreamEvent(c, server, ev, userConv, writer); err != nil {
-				return nil, err
-			}
-			switch ev.Type {
-			case public.StreamEventDone:
-				return ev.Usage, nil
-			case public.StreamEventError:
-				return nil, nil // writer 已输出格式化错误。
-			}
-		}
-		if frame.Type == public.CLOSE {
-			return nil, nil // 重复收尾时累积器可以不再产生事件。
-		}
-		frame, err = respConn.readFrame()
-		if err != nil {
-			return nil, fmt.Errorf("read node stream: %w", err)
-		}
-	}
-}
-
-func feedNodeStreamChunk(data json.RawMessage, conv format.Converter, acc format.StreamAccumulator, engine string) ([]*public.CanonicalStreamEvent, error) {
-	if chat, ok := acc.(*format.ChatStreamAccumulator); ok && engine == "ollama" {
-		// 旧 Ollama 节点在 resp.Done 时同时发送 finish 和 usage，没有独立的 CLOSE。
-		chunk, err := public.DecodeChatStreamChunk(data)
-		if err != nil {
-			return nil, err
-		}
-		events, err := chat.FeedChunk(chunk)
-		if err != nil || chunk.Usage == nil || len(chunk.Choices) == 0 || chunk.Choices[0].FinishReason == "" {
-			return events, err
-		}
-		done, err := chat.Flush()
-		if err != nil {
-			return nil, err
-		}
-		return append(events, done), nil
-	}
-	if acc != nil {
-		return acc.Feed(data)
-	}
-	ev, err := conv.ParseUpstreamStreamEvent(data)
-	return []*public.CanonicalStreamEvent{ev}, err
 }
 
 // extractConversationKey 从 Canonical 请求中提取会话标识，用于跨请求保存/回传
@@ -733,8 +380,7 @@ func extractConversationKey(cr *public.CanonicalRequest) string {
 	return ""
 }
 
-// affinityKeyFromCanonical 会话指纹（多格式回退）：sha256(model + 前两条消息文本前 256B)[:16]。
-// 与 chat.go 的 affinityKeyFromChat 语义一致，保证同会话同 key。
+// 三种入口共用同一前缀指纹；提取到顶层的系统提示仍算第一条消息。
 func affinityKeyFromCanonical(cr *public.CanonicalRequest) string {
 	if cr == nil {
 		return ""
@@ -742,19 +388,28 @@ func affinityKeyFromCanonical(cr *public.CanonicalRequest) string {
 	h := sha256.New()
 	h.Write([]byte(cr.Model))
 	written := 0
+	writeMessage := func(role string, blocks []public.CanonicalContent) {
+		h.Write([]byte(role))
+		for _, b := range blocks {
+			text := b.Text
+			switch b.Type {
+			case "image":
+				text = b.ImageURL
+			case "video":
+				text = b.VideoURL
+			}
+			h.Write([]byte(text[:min(256, len(text))]))
+		}
+		written++
+	}
+	if len(cr.System) != 0 {
+		writeMessage("system", cr.System)
+	}
 	for _, m := range cr.Messages {
 		if written >= 2 {
 			break
 		}
-		h.Write([]byte(m.Role))
-		for _, b := range m.Content {
-			text := b.Text
-			if len(text) > 256 {
-				text = text[:256]
-			}
-			h.Write([]byte(text))
-		}
-		written++
+		writeMessage(m.Role, m.Content)
 	}
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
@@ -842,11 +497,4 @@ func HandleAnthropicCountTokens(c *gin.Context, server *models.Server) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"input_tokens": estimateCanonicalTokens(canonical)})
-}
-
-// recordCanonicalUsage 记录 Canonical 格式的 token 用量。
-func recordCanonicalUsage(c *gin.Context, server *models.Server, requestID string, model string, usage public.CanonicalUsage, clientID string, ippm, oppm, cippm float64) {
-	recordTokenUsage(c, server, requestID, model,
-		usage.InputTokens, usage.OutputTokens, usage.TotalTokens, usage.CachedTokens,
-		clientID, ippm, oppm, cippm)
 }

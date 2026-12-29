@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -16,6 +17,7 @@ import (
 	"star-fire/routes"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -28,6 +30,46 @@ func maskAPIKey(key string) string {
 		return "****"
 	}
 	return key[:4] + "****" + key[len(key)-4:]
+}
+
+func parseDirectModels(specs string) ([]*public.Model, error) {
+	var models []*public.Model
+	seen := make(map[string]bool)
+	for _, spec := range strings.Split(specs, ",") {
+		if strings.TrimSpace(spec) == "" {
+			continue
+		}
+		parts := strings.Split(spec, ":")
+		m := &public.Model{Name: strings.TrimSpace(parts[0])}
+		if m.Name == "" || (len(parts) != 1 && len(parts) != 4 && len(parts) != 5) {
+			return nil, fmt.Errorf("模型 %q 格式错误，应为 name 或 name:ippm:oppm:cippm[:格式1|格式2]", spec)
+		}
+		if seen[m.Name] {
+			return nil, fmt.Errorf("模型 %q 重复，请用 | 连接同一模型的多个协议", m.Name)
+		}
+		seen[m.Name] = true
+		if len(parts) >= 4 {
+			for i, price := range []*float64{&m.IPPM, &m.OPPM, &m.CIPPM} {
+				value, err := strconv.ParseFloat(strings.TrimSpace(parts[i+1]), 64)
+				if err != nil {
+					return nil, fmt.Errorf("模型 %q 价格格式错误: %w", m.Name, err)
+				}
+				*price = value
+			}
+		}
+		if len(parts) == 5 {
+			formats, err := public.NormalizeChatFormats("", strings.Split(parts[4], "|"))
+			if err != nil {
+				return nil, fmt.Errorf("模型 %q: %w", m.Name, err)
+			}
+			m.UpstreamFormat, m.UpstreamFormats = formats[0], public.NewChatFormats(formats)
+		}
+		models = append(models, m)
+	}
+	if len(models) == 0 {
+		return nil, fmt.Errorf("至少需要一个模型")
+	}
+	return models, nil
 }
 
 // printUsage 打印所有 CLI 命令的用法说明。
@@ -52,10 +94,11 @@ func printUsage() {
 	fmt.Println("                                     将 SQLite 数据迁移到 MySQL（目标由 DB_* 环境变量指定）")
 	fmt.Println()
 	fmt.Println("Direct 后端管理:")
-	fmt.Println("  starfire add-backend <id> <名称> <base_url> <api_key> <优先级> <并发> <模型列表>")
-	fmt.Println("                                     添加 Direct 后端；模型支持 name 或 name:ippm:oppm:cippm")
-	fmt.Println("                                     示例: starfire add-backend vllm-1 \"vLLM 集群 1\" http://vllm-1:8000/v1 sk-xxx 1 8 qwen3-32b:1.5:2.0:0.3,qwen3-8b")
-	fmt.Println("                                     对已存在的 id 重复执行即为编辑（覆盖名称/地址/密钥/优先级/并发/模型列表）")
+	fmt.Println("  starfire add-backend <id> <名称> <base_url> <api_key> <优先级> <并发> <模型列表> [格式列表，例 openai,anthropic,responses]")
+	fmt.Println("                                     添加 Direct 后端；模型支持 name 或 name:ippm:oppm:cippm[:格式1|格式2]（省略格式时继承后端默认值）")
+	fmt.Println("                                     openai-chat = openai；openai-responses = responses；anthropic = Messages")
+	fmt.Println("                                     示例: starfire add-backend vllm-1 \"vLLM 集群 1\" http://vllm-1:8000/v1 sk-xxx 1 8 \"qwen3-32b:1.5:2.0:0.3:openai|responses,qwen3-8b\"")
+	fmt.Println("                                     对已存在的 id 重复执行即为编辑（覆盖名称/地址/密钥/优先级/并发/模型列表/默认协议）")
 	fmt.Println("  starfire list-backends             列出所有 Direct 后端（含模型价格）")
 	fmt.Println("  starfire enable-backend <id>       启用 Direct 后端（30 秒内自动生效，无需重启）")
 	fmt.Println("  starfire disable-backend <id>      禁用 Direct 后端（30 秒内自动生效，无需重启）")
@@ -237,11 +280,12 @@ func main() {
 			}
 			return
 		case "add-backend":
-			// 用法: starfire add-backend <id> <name> <base_url> <api_key> <priority> <max_conns> <model1,model2,...>
-			// 模型参数支持 "name" 或 "name:ippm:oppm:cippm"（价格可选，缺省 0）。
-			// 示例: starfire add-backend vllm-1 "vLLM 集群 1" http://vllm-1:8000/v1 sk-xxx 1 8 qwen3-32b:1.5:2.0:0.3,qwen3-8b
-			if len(os.Args) < 9 {
-				log.Fatal("用法: starfire add-backend <id> <name> <base_url> <api_key> <priority> <max_conns> <model1,model2,...>")
+			if len(os.Args) < 9 || len(os.Args) > 10 {
+				log.Fatal("用法: starfire add-backend <id> <name> <base_url> <api_key> <priority> <max_conns> <model1,model2,...> [format1,format2,...]")
+			}
+			var formats []string
+			if len(os.Args) == 10 {
+				formats = strings.Split(os.Args[9], ",")
 			}
 			id := os.Args[2]
 			name := os.Args[3]
@@ -255,32 +299,9 @@ func main() {
 			if err != nil || maxConns <= 0 {
 				log.Fatal("max_conns 必须是大于 0 的整数")
 			}
-			modelSpecs := strings.Split(os.Args[8], ",")
-			var ms []*public.Model
-			for _, spec := range modelSpecs {
-				spec = strings.TrimSpace(spec)
-				if spec == "" {
-					continue
-				}
-				parts := strings.Split(spec, ":")
-				m := &public.Model{Name: strings.TrimSpace(parts[0])}
-				if m.Name == "" {
-					continue
-				}
-				// 可选价格 name:ippm:oppm:cippm
-				if len(parts) >= 4 {
-					ippm, e1 := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
-					oppm, e2 := strconv.ParseFloat(strings.TrimSpace(parts[2]), 64)
-					cippm, e3 := strconv.ParseFloat(strings.TrimSpace(parts[3]), 64)
-					if e1 != nil || e2 != nil || e3 != nil {
-						log.Fatalf("模型 %s 价格格式错误，应为 name:ippm:oppm:cippm", m.Name)
-					}
-					m.IPPM, m.OPPM, m.CIPPM = ippm, oppm, cippm
-				}
-				ms = append(ms, m)
-			}
-			if len(ms) == 0 {
-				log.Fatal("至少需要一个模型")
+			ms, err := parseDirectModels(os.Args[8])
+			if err != nil {
+				log.Fatal(err)
 			}
 			server := models.NewServer()
 			b := &models.DirectBackend{
@@ -288,7 +309,7 @@ func main() {
 				Name:     name,
 				BaseURL:  baseURL,
 				APIKey:   apiKey,
-				Format:   "openai",
+				Formats:  formats,
 				Enabled:  true,
 				MaxConns: maxConns,
 				Priority: priority,
@@ -297,7 +318,7 @@ func main() {
 			if err := server.DirectBackendDB.Save(b); err != nil {
 				log.Fatalf("添加后端失败: %v", err)
 			}
-			log.Printf("✓ 已添加后端 %s (%s)，模型: %s，优先级: %d，并发上限: %d", id, name, strings.Join(modelSpecs, ","), priority, maxConns)
+			log.Printf("✓ 已添加后端 %s (%s)，模型: %s，优先级: %d，并发上限: %d", id, name, os.Args[8], priority, maxConns)
 			log.Printf("  服务会在 30 秒内自动加载变更")
 			return
 		case "list-backends":
@@ -319,12 +340,12 @@ func main() {
 				}
 				models := make([]string, 0, len(b.Models))
 				for _, m := range b.Models {
-					models = append(models, fmt.Sprintf("%s(%.4g/%.4g/%.4g)", m.Name, m.IPPM, m.OPPM, m.CIPPM))
+					models = append(models, fmt.Sprintf("%s(%.4g/%.4g/%.4g; %s)", m.Name, m.IPPM, m.OPPM, m.CIPPM, strings.Join(b.ModelChatFormats(m).List(), "|")))
 				}
 				// APIKey 脱敏：仅显示前 4 + 后 4
 				masked := maskAPIKey(b.APIKey)
 				log.Printf("  %-16s %-20s 格式:%s 状态:%s 优先级:%d 并发:%d 模型:[%s] key:%s",
-					b.ID, b.Name, b.Format, status, b.Priority, b.MaxConns, strings.Join(models, ","), masked)
+					b.ID, b.Name, strings.Join(b.Formats, ","), status, b.Priority, b.MaxConns, strings.Join(models, ","), masked)
 			}
 			return
 		case "enable-backend":
@@ -367,25 +388,95 @@ func main() {
 	r := gin.Default()
 	routes.SetupRoutes(r, server)
 
-	srv := &http.Server{
-		Addr:    configs.Config.ServerPort,
-		Handler: r,
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	ln, err := net.Listen("tcp", configs.Config.ServerPort)
+	if err != nil {
+		log.Fatal("Error while starting server: ", err)
+	}
+	log.Println("Starting server on", ln.Addr())
+	if err := serveUntilSignal(ctx, ln, r, 10*time.Second); err != nil {
+		log.Fatal("Server stopped with error: ", err)
+	}
+}
+
+// Personal attempts may still need a new callback connection. Keep the listener
+// open until admitted requests finish, without waiting on node control sockets.
+type drainHandler struct {
+	next    http.Handler
+	mu      sync.Mutex
+	active  int
+	drained chan struct{}
+}
+
+func (h *drainHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	prefix, id, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	socket := r.Method == http.MethodGet && id != "" && !strings.Contains(id, "/")
+	callback := socket && prefix == "response"
+	control := socket && prefix == "register"
+
+	h.mu.Lock()
+	if h.drained != nil && !(callback && h.active > 0) {
+		h.mu.Unlock()
+		w.Header().Set("Connection", "close")
+		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	if !callback && !control {
+		h.active++
+		defer h.finish()
+	}
+	h.mu.Unlock()
+	h.next.ServeHTTP(w, r)
+}
+
+func (h *drainHandler) finish() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.active--
+	if h.drained != nil && h.active == 0 {
+		close(h.drained)
+	}
+}
+
+func (h *drainHandler) drain() <-chan struct{} {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.drained = make(chan struct{})
+	if h.active == 0 {
+		close(h.drained)
+	}
+	return h.drained
+}
+
+func serveUntilSignal(stop context.Context, ln net.Listener, handler http.Handler, grace time.Duration) error {
+	h := &drainHandler{next: handler}
+	srv := &http.Server{Handler: h}
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ln) }()
+	select {
+	case err := <-served:
+		return err
+	case <-stop.Done():
 	}
 
-	go func() {
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-		<-sigCh
-		log.Println("Shutting down server...")
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(ctx); err != nil {
-			log.Printf("Server shutdown error: %v", err)
-		}
-	}()
-
-	log.Println("Starting server on", configs.Config.ServerPort)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatal("Error while starting server:", err)
+	ctx, cancel := context.WithTimeout(context.Background(), grace)
+	defer cancel()
+	log.Println("Shutting down server...")
+	select {
+	case <-h.drain():
+	case <-ctx.Done():
+		_ = srv.Close()
+		return ctx.Err()
 	}
+	// Shutdown also waits for net/http to flush final responses. Serve returns
+	// ErrServerClosed as soon as the listener closes, before that wait ends.
+	if err := srv.Shutdown(ctx); err != nil {
+		_ = srv.Close()
+		return err
+	}
+	if err := <-served; err != http.ErrServerClosed {
+		return err
+	}
+	return nil
 }

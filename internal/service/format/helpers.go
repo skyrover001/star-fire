@@ -167,20 +167,20 @@ func isFreeformTool(name string, parameters any) bool {
 // 让模型把自由格式内容（如 patch 文本）放进 input 字段。
 const freeformInputSchema = `{"type":"object","properties":{"input":{"type":"string","description":"The freeform content (e.g. patch text). Do NOT wrap in JSON; put the raw content directly as the value of this field."}},"required":["input"]}`
 
-// extractFreeformInput 从工具调用参数中提取 FREEFORM 工具的 input 字段值。
-// 模型按注入的 schema 生成 {"input":"<content>"}，这里提取 input 字段并返回原始内容字符串。
-// 若参数不是 {"input":...} 格式（如模型仍返回 {} 或其他），则返回空字符串。
-func extractFreeformInput(arguments string) string {
-	if arguments == "" {
-		return ""
-	}
+// Unwrap the adapter's object once. Empty strings are valid custom inputs.
+func freeformInput(arguments string) string {
 	var obj struct {
-		Input string `json:"input"`
+		Input *string `json:"input"`
 	}
-	if json.Unmarshal([]byte(arguments), &obj) == nil && obj.Input != "" {
-		return obj.Input
+	if json.Unmarshal([]byte(arguments), &obj) == nil && obj.Input != nil {
+		return *obj.Input
 	}
-	return ""
+	return arguments
+}
+
+func wrapFreeformInput(input string) json.RawMessage {
+	b, _ := json.Marshal(map[string]string{"input": input})
+	return b
 }
 
 // extractWebSearchQuery 从 web_search 工具调用参数里提取查询词。
@@ -224,11 +224,6 @@ func webSearchActionMap(arguments string) map[string]any {
 	}
 }
 
-// isWebSearchTool 判断工具是否为 web_search（按 name 或 type 识别）。
-func isWebSearchTool(name, toolType string) bool {
-	return name == "web_search" || toolType == "web_search"
-}
-
 // normalizeToolArguments 把工具调用参数归一化为合法 JSON 字符串，供 Chat Completions
 // 上游使用。Chat Completions 协议要求 function.arguments 必须是 JSON 字符串，但上游
 // 模型（如 GLM-5.2）可能生成畸形工具调用——把自由文本（patch 内容等）直接塞进
@@ -246,8 +241,7 @@ func normalizeToolArguments(arguments string) string {
 	if json.Valid([]byte(arguments)) {
 		return arguments
 	}
-	b, _ := json.Marshal(map[string]string{"input": arguments})
-	return string(b)
+	return string(wrapFreeformInput(arguments))
 }
 
 // parseArgsToInput 把工具调用参数字符串解析为 JSON 对象存入 RawMessage（供 Anthropic
@@ -264,6 +258,17 @@ func parseArgsToInput(args string) json.RawMessage {
 		}
 	}
 	return marshalString(args)
+}
+
+func parseFunctionArgs(args string) json.RawMessage {
+	if strings.TrimSpace(args) == "" {
+		return json.RawMessage(`{}`)
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(args), &object); err != nil || object == nil {
+		return nil
+	}
+	return json.RawMessage(args)
 }
 
 // rawToArgsString 把 json.RawMessage 转回工具调用参数字符串。

@@ -30,6 +30,8 @@ type TokenUsage struct {
 	Fingerprint  string    `gorm:"index"`                   // 请求指纹
 	Timestamp    time.Time `gorm:"index;not null"`
 	CreatedAt    time.Time `gorm:"autoCreateTime"`
+
+	QuoteRevision string `gorm:"-" json:"-"` // optional reservation revision, persisted on ChatSettlement
 }
 
 // 声明一个模型的unitprice表，包含模型名、输入token单价、输出token单价，用户折扣率，用户id
@@ -49,7 +51,7 @@ type TokenUsageDB struct {
 // NewTokenUsageDB
 func NewTokenUsageDB(db *gorm.DB) *TokenUsageDB {
 	// AutoMigrate will create the table if it doesn't exist
-	if err := db.AutoMigrate(&TokenUsage{}); err != nil {
+	if err := db.AutoMigrate(&TokenUsage{}, &ChatSettlement{}); err != nil {
 		return nil
 	}
 	// and ModelPrice{}
@@ -113,15 +115,21 @@ func (tdb *TokenUsageDB) GetIncomeTokenUsage(clientIDs []string, startTime, endT
 // GetTotalTokensByClientIDs 按 client 聚合 total_tokens（since 为零值 = 全部历史，对齐现 perfScore 语义）。
 // 命中索引 idx_token_usages_client_timestamp。
 func (tdb *TokenUsageDB) GetTotalTokensByClientIDs(clientIDs []string, since time.Time) (map[string]int64, error) {
+	return totalTokensByClientIDs(tdb.db, clientIDs, since, time.Time{})
+}
+
+func totalTokensByClientIDs(db *gorm.DB, clientIDs []string, since, incomeUntil time.Time) (map[string]int64, error) {
 	type row struct {
 		ClientID string
 		Total    int64
 	}
 	var rows []row
-	q := tdb.db.Model(&TokenUsage{}).
+	q := db.Model(&TokenUsage{}).
 		Select("client_id, SUM(total_tokens) AS total").
 		Where("client_id IN ?", clientIDs)
-	if !since.IsZero() {
+	if !incomeUntil.IsZero() {
+		q = q.Where("timestamp BETWEEN ? AND ?", since, incomeUntil).Where("client_id <> '' AND client_id NOT LIKE 'direct:%'")
+	} else if !since.IsZero() {
 		q = q.Where("timestamp >= ?", since)
 	}
 	if err := q.Group("client_id").Scan(&rows).Error; err != nil {
@@ -231,41 +239,21 @@ func (tdb *TokenUsageDB) GetRevenueStats(clientIDs []string, startTime, endTime 
 }
 
 func (tdb *TokenUsageDB) GetTotalIncomeByUserID(id string, clientDB *ClientDB) (interface{}, interface{}) {
-	// 获取某个用户的总收益
-	// 1. 先获取该用户的所有客户端
-	// 2. 查询这些客户端的所有 token 使用记录
-	// 3. 计算总收益 = (IPPM × InputTokens + OPPM × OutputTokens) / 1,000,000
-
-	// 获取用户的所有客户端
-	userClients, err := clientDB.GetClientsByUserID(id)
-	if err != nil {
-		return 0.0, err
+	clients := clientDB.db.Model(&Client{}).Where("user_id = ?", id)
+	usage := tdb.db.Model(&TokenUsage{}).Where("client_id <> '' AND client_id NOT LIKE 'direct:%'")
+	if clientDB.db == tdb.db {
+		usage = usage.Where("client_id IN (?)", clients.Select("id"))
+	} else {
+		// A subquery would execute against the usage store, not the supplied client store.
+		var ids []string
+		if err := clients.Pluck("id", &ids).Error; err != nil || len(ids) == 0 {
+			return 0.0, err
+		}
+		usage = usage.Where("client_id IN ?", ids)
 	}
 
-	if len(userClients) == 0 {
-		// 没有客户端，返回 0
-		return 0.0, nil
-	}
-
-	// 获取所有客户端 ID
-	clientIDs := make([]string, 0, len(userClients))
-	for _, client := range userClients {
-		clientIDs = append(clientIDs, client.ID)
-	}
-
-	// 查询这些客户端的总收益（支持缓存命中分离计费）
-	// non_cached_income = (input_tokens - cached_tokens) * ippm
-	// cached_income = cached_tokens * cippm
-	// output_income = output_tokens * oppm
-	type Result struct {
-		TotalIncome float64
-	}
-
-	var result Result
-	err = tdb.db.Model(&TokenUsage{}).
-		Select("SUM(((input_tokens - cached_tokens) * ip_pm + cached_tokens * cippm + output_tokens * oppm) / 1000000.0) as total_income").
-		Where("client_id IN ?", clientIDs).
-		Where("client_id <> '' AND client_id NOT LIKE 'direct:%'").
+	var result struct{ TotalIncome float64 }
+	err := usage.Select("COALESCE(SUM(((input_tokens - cached_tokens) * ip_pm + cached_tokens * cippm + output_tokens * oppm) / 1000000.0), 0) as total_income").
 		Scan(&result).Error
 
 	if err != nil {
@@ -793,7 +781,7 @@ func maskUsername(name string) string {
 
 // GetModelRank 获取所有模型总的调用次数与 tokens 排名（跨所有用户，无时间过滤）
 func (tdb *TokenUsageDB) GetModelRank() ([]ModelRankEntry, error) {
-	var entries []ModelRankEntry
+	entries := make([]ModelRankEntry, 0)
 	err := tdb.db.Model(&TokenUsage{}).
 		Select(`
 			model,
@@ -907,7 +895,7 @@ func (tdb *TokenUsageDB) GetPublicHomepageStats(clientDB *ClientDB, userDB *User
 		return nil, err
 	}
 
-	var dailyTrend []PublicDailyTrend
+	dailyTrend := make([]PublicDailyTrend, 0)
 	if err := tdb.db.Model(&TokenUsage{}).
 		Select(`
 			DATE(timestamp) as date,
@@ -973,7 +961,7 @@ func (tdb *TokenUsageDB) GetDirectBackendUsage(model string, start, end time.Tim
 }
 
 func (tdb *TokenUsageDB) GetModelMarketStats(startTime, endTime time.Time) ([]ModelMarketStat, error) {
-	var stats []ModelMarketStat
+	stats := make([]ModelMarketStat, 0)
 	err := tdb.db.Model(&TokenUsage{}).
 		Select(`
 			model,

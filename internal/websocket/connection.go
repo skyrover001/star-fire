@@ -24,6 +24,14 @@ func Upgrade(w http.ResponseWriter, r *http.Request) (*websocket.Conn, error) {
 	return conn, nil
 }
 
+// UpgradeResponse reuses the HTTP buffers for per-request sockets. Unlike a
+// read limit, these buffer sizes do not cap the size of a response message.
+func UpgradeResponse(w http.ResponseWriter, r *http.Request) (*websocket.Conn, error) {
+	u := WebSocketUpgrader
+	u.ReadBufferSize, u.WriteBufferSize = 0, 0
+	return u.Upgrade(w, r, nil)
+}
+
 // Close websocket connection
 func CloseConnection(conn *websocket.Conn) {
 	if conn != nil {

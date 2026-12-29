@@ -4,12 +4,13 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"log"
 	"net/url"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
+
+	"star-fire/pkg/public"
 )
 
 const IPPM_MAX = 3.99
@@ -27,38 +28,105 @@ type ModelPrice struct {
 }
 
 type ProxyBackend struct {
-	Name    string `json:"name"`
-	BaseURL string `json:"base_url"`
-	APIKey  string `json:"api_key"`
-	Format  string `json:"format"` // openai | anthropic | responses，默认 openai
-	Enabled bool   `json:"enabled"`
+	Name         string              `json:"name"`
+	RouteID      string              `json:"route_id,omitempty"` // Optional public alias, never derived from the endpoint or credentials.
+	BaseURL      string              `json:"base_url"`
+	APIKey       string              `json:"api_key"`
+	Format       string              `json:"format"`                  // Primary protocol for discovery and legacy peers; defaults to openai.
+	Formats      []string            `json:"formats,omitempty"`       // Ordered protocols, including the primary, for multi-format proxies.
+	ModelFormats map[string][]string `json:"model_formats,omitempty"` // Exact model ID; replaces the backend defaults.
+	Enabled      bool                `json:"enabled"`
+}
+
+func (backend ProxyBackend) PublicRouteID() string {
+	id := backend.RouteID
+	if id == "" {
+		id = backend.Name
+	}
+	if len(id) == 0 || len(id) > 64 || id == backend.APIKey || strings.HasPrefix(strings.ToLower(id), "sk-") ||
+		backend.APIKey != "" && strings.Contains(id, backend.APIKey) || id == backend.BaseURL {
+		return ""
+	}
+	if u, err := url.Parse(backend.BaseURL); err == nil {
+		hostname := u.Hostname()
+		if hostname != "" && strings.Contains(strings.ToLower(id), strings.ToLower(hostname)) {
+			return ""
+		}
+	}
+	for _, c := range id {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+			return ""
+		}
+	}
+	return id
 }
 
 func (backend ProxyBackend) Usable() bool {
-	return backend.Enabled && backend.BaseURL != "" && backend.APIKey != ""
+	return backend.Enabled && strings.TrimSpace(backend.BaseURL) != "" && strings.TrimSpace(backend.APIKey) != ""
 }
 
-func (backend *ProxyBackend) UnmarshalJSON(data []byte) error {
-	type proxyBackendJSON struct {
-		Name    string `json:"name"`
-		BaseURL string `json:"base_url"`
-		APIKey  string `json:"api_key"`
-		Format  string `json:"format"`
-		Enabled *bool  `json:"enabled"`
+// Normalized returns an independent configuration snapshot for a proxy engine.
+func (backend ProxyBackend) Normalized() (ProxyBackend, error) {
+	formats, err := public.NormalizeChatFormats(backend.Format, backend.Formats)
+	if err != nil {
+		return ProxyBackend{}, err
 	}
-	var decoded proxyBackendJSON
+	backend.Format, backend.Formats = formats[0], nil
+	if len(formats) > 1 {
+		backend.Formats = formats
+	}
+	overrides := backend.ModelFormats
+	backend.ModelFormats = nil
+	if len(overrides) > 0 {
+		backend.ModelFormats = make(map[string][]string, len(overrides))
+		for model, names := range overrides {
+			if model == "" || strings.TrimSpace(model) != model || len(names) == 0 {
+				return ProxyBackend{}, fmt.Errorf("model_formats[%q] requires a model ID and at least one format", model)
+			}
+			normalized, err := public.NormalizeChatFormats("", names)
+			if err != nil {
+				return ProxyBackend{}, fmt.Errorf("model_formats[%q]: %w", model, err)
+			}
+			backend.ModelFormats[model] = normalized
+		}
+	}
+	return backend, nil
+}
+
+// NormalizeProxyBackends snapshots both the list and each protocol selection for live updates.
+func NormalizeProxyBackends(backends []ProxyBackend) ([]ProxyBackend, error) {
+	out := slices.Clone(backends)
+	for i, backend := range backends {
+		normalized, err := backend.Normalized()
+		if err != nil {
+			return nil, fmt.Errorf("proxy_backends[%d]: %w", i, err)
+		}
+		out[i] = normalized
+	}
+	return out, nil
+}
+
+type proxyBackendJSON ProxyBackend
+
+func (backend *ProxyBackend) UnmarshalJSON(data []byte) error {
+	decoded := proxyBackendJSON{Enabled: true}
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		return err
 	}
-	backend.Name = decoded.Name
-	backend.BaseURL = decoded.BaseURL
-	backend.APIKey = decoded.APIKey
-	backend.Format = decoded.Format
-	if backend.Format == "" {
-		backend.Format = "openai"
+	normalized, err := ProxyBackend(decoded).Normalized()
+	if err != nil {
+		return err
 	}
-	backend.Enabled = decoded.Enabled == nil || *decoded.Enabled
+	*backend = normalized
 	return nil
+}
+
+func (backend ProxyBackend) MarshalJSON() ([]byte, error) {
+	normalized, err := backend.Normalized()
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(proxyBackendJSON(normalized))
 }
 
 // UnmarshalJSON 支持字符串或数字格式的价格字段
@@ -119,7 +187,6 @@ type Config struct {
 	DesktopInventory                bool // The desktop owns live engine selection for this process.
 	ConfigFile                      string
 	ProxyBackends                   []ProxyBackend
-	ProxyBackendPinned              bool    `json:"-"` // A CLI or environment URL/key takes precedence over desktop backend lists.
 	BandwidthMbps                   float64 // 本机到 server 的上行带宽（Mbps），上报给 server 用于负载均衡
 	MaxConnections                  int     // 0 = 使用会员默认（托管模式跟随 Ollama 容量）
 	OllamaCapacity                  int     // 托管 Ollama 的本地请求上限，0 = 不启用本地限制
@@ -147,8 +214,6 @@ func LoadConfig() (*Config, error) {
 	flag.StringVar(&cfg.OllamaHost, "ollama-host", cfg.OllamaHost, "Ollama API 服务器地址")
 	flag.IntVar(&cfg.OllamaCapacity, "ollama-capacity", 0, "托管 Ollama 的本地请求上限（不修改 Ollama 服务配置）")
 	flag.IntVar(&cfg.MaxConnections, "max-connections", 0, "节点连接池大小（0 = 使用会员默认；托管时跟随 Ollama 容量）")
-	flag.StringVar(&cfg.OpenAIKey, "openai-key", "", "OpenAI API 密钥")
-	flag.StringVar(&cfg.OpenAIBaseURL, "openai-url", cfg.OpenAIBaseURL, "OpenAI API 基础URL")
 	flag.Float64Var(&cfg.InputTokenPricePerMillion, "ippm", IPPM_MAX, "每输入百万tokens初始定价 (默认: 3.99)")
 	flag.Float64Var(&cfg.OutputTokenPricePerMillion, "oppm", OPPM_MAX, "每输出百万tokens初始定价 (默认: 7.99)")
 	flag.Float64Var(&cfg.CachedInputTokenPricePerMillion, "cippm", CIPPM_MAX, "缓存命中输入百万tokens初始定价 (默认: 1.99)")
@@ -165,19 +230,16 @@ func LoadConfig() (*Config, error) {
 		_, _ = fmt.Fprintf(os.Stderr, "  %s [选项]\n\n", os.Args[0])
 		_, _ = fmt.Fprintf(os.Stderr, "选项:\n")
 		flag.PrintDefaults()
-		_, _ = fmt.Fprintf(os.Stderr, "\n提示: host/token/engine/api密钥等参数也可写入配置文件（默认 starfire_config.json，用 -config 指定路径），从而减少命令行必填参数。\n")
+		_, _ = fmt.Fprintf(os.Stderr, "\n提示: 代理后端仅从配置文件的 proxy_backends 读取（默认 starfire_config.json，用 -config 指定路径）。host/token/engine 也可写入该文件。\n")
 		_, _ = fmt.Fprintf(os.Stderr, "\n环境变量:\n")
 		_, _ = fmt.Fprintf(os.Stderr, "  STARFIRE_HOST         StarFire 服务器地址\n")
 		_, _ = fmt.Fprintf(os.Stderr, "  STARFIRE_TOKEN        StarFire 连接令牌\n")
 		_, _ = fmt.Fprintf(os.Stderr, "  STARFIRE_ENGINE       本地推理引擎类型\n")
 		_, _ = fmt.Fprintf(os.Stderr, "  OLLAMA_HOST           Ollama API 服务器地址\n")
-		_, _ = fmt.Fprintf(os.Stderr, "  OPENAI_API_KEY        OpenAI API 密钥\n")
-		_, _ = fmt.Fprintf(os.Stderr, "  OPENAI_API_BASE       OpenAI API 基础URL\n")
 		_, _ = fmt.Fprintf(os.Stderr, "  STARFIRE_PRICE_PER_M  每百万tokens定价\n")
 		_, _ = fmt.Fprintf(os.Stderr, "\n示例:\n")
 		_, _ = fmt.Fprintf(os.Stderr, "  %s -host=http://localhost:8080 -token=your-token\n", os.Args[0])
 		_, _ = fmt.Fprintf(os.Stderr, "  %s -host=http://localhost:8080 -token=your-token -price-per-million=10.0\n", os.Args[0])
-		_, _ = fmt.Fprintf(os.Stderr, "  %s -host=http://localhost:8080 -token=your-token -engine=openai -openai-key=your-key\n", os.Args[0])
 		_, _ = fmt.Fprintf(os.Stderr, "  %s -config=./starfire_config.json\n", os.Args[0])
 	}
 
@@ -204,12 +266,6 @@ func LoadConfig() (*Config, error) {
 	}
 	if ollamaHost := os.Getenv("OLLAMA_HOST"); ollamaHost != "" && !explicitFlags["ollama-host"] {
 		cfg.OllamaHost = ollamaHost
-	}
-	if openaiKey := os.Getenv("OPENAI_API_KEY"); openaiKey != "" && !explicitFlags["openai-key"] {
-		cfg.OpenAIKey = openaiKey
-	}
-	if openaiURL := os.Getenv("OPENAI_API_BASE"); openaiURL != "" && !explicitFlags["openai-url"] {
-		cfg.OpenAIBaseURL = openaiURL
 	}
 	if priceStr := os.Getenv("STAR_FIRE_INPUT_TOKEN_PRICE_PER_M"); priceStr != "" && !explicitFlags["ippm"] {
 		if price, err := strconv.ParseFloat(priceStr, 64); err == nil {
@@ -273,9 +329,12 @@ func ValidateConfig(cfg *Config) error {
 		return fmt.Errorf("-ollama-capacity 需要启用 Ollama 引擎")
 	}
 
+	if _, err := NormalizeProxyBackends(cfg.ProxyBackends); err != nil {
+		return err
+	}
 	requiresProxy := cfg.LocalInferenceType == "openai" || (cfg.LocalInferenceType == "all" && cfg.OpenAIOnly)
 	if requiresProxy && !slices.ContainsFunc(cfg.ConfiguredProxyBackends(), ProxyBackend.Usable) {
-		return fmt.Errorf("请配置至少一个已启用且包含地址和 API 密钥的代理后端，或使用 -openai-key / OPENAI_API_KEY")
+		return fmt.Errorf("请在配置文件的 proxy_backends 中至少启用一个同时包含 base_url 和 api_key 的代理后端")
 	}
 
 	// 验证价格参数
@@ -291,14 +350,10 @@ func ValidateConfig(cfg *Config) error {
 
 // An explicit desktop list (including []) replaces the legacy single backend.
 func (cfg *Config) ConfiguredProxyBackends() []ProxyBackend {
-	if cfg.ProxyBackends != nil || cfg.OpenAIKey == "" {
+	if cfg.ProxyBackends != nil || cfg.OpenAIKey == "" || cfg.OpenAIBaseURL == "" {
 		return cfg.ProxyBackends
 	}
-	baseURL := cfg.OpenAIBaseURL
-	if baseURL == "" {
-		baseURL = "https://api.openai.com/v1"
-	}
-	return []ProxyBackend{{Name: "default", BaseURL: baseURL, APIKey: cfg.OpenAIKey, Enabled: true}}
+	return []ProxyBackend{{BaseURL: cfg.OpenAIBaseURL, APIKey: cfg.OpenAIKey, Format: public.FormatOpenAI, Enabled: true}}
 }
 
 // Only the implicit default file is optional. Flags and environment take precedence.
@@ -306,7 +361,6 @@ func loadConfigFile(cfg *Config, explicitFlags map[string]bool) error {
 	canUseFile := func(flagName, envName string) bool {
 		return !explicitFlags[flagName] && (envName == "" || os.Getenv(envName) == "")
 	}
-	cfg.ProxyBackendPinned = !canUseFile("openai-url", "OPENAI_API_BASE") || !canUseFile("openai-key", "OPENAI_API_KEY")
 	data, err := os.ReadFile(cfg.ConfigFile)
 	if err != nil {
 		if os.IsNotExist(err) && !explicitFlags["config"] {
@@ -367,21 +421,15 @@ func loadConfigFile(cfg *Config, explicitFlags map[string]bool) error {
 	if fileCfg.OllamaHost != "" && canUseFile("ollama-host", "OLLAMA_HOST") {
 		cfg.OllamaHost = fileCfg.OllamaHost
 	}
-	if fileCfg.ProxyBaseURL != "" && canUseFile("openai-url", "OPENAI_API_BASE") {
-		cfg.OpenAIBaseURL = fileCfg.ProxyBaseURL
-	}
-	if fileCfg.ProxyAPIKey != "" && canUseFile("openai-key", "OPENAI_API_KEY") {
-		cfg.OpenAIKey = fileCfg.ProxyAPIKey
-	}
-	if !cfg.ProxyBackendPinned {
-		cfg.ProxyBackends = fileCfg.ProxyBackends
-		for index := range cfg.ProxyBackends {
-			if cfg.ProxyBackends[index].BaseURL != "" {
-				cfg.ProxyBackends[index].BaseURL = normalizeOpenAIURL(cfg.ProxyBackends[index].BaseURL)
-			}
+	cfg.OpenAIBaseURL = strings.TrimSpace(fileCfg.ProxyBaseURL)
+	cfg.OpenAIKey = strings.TrimSpace(fileCfg.ProxyAPIKey)
+	cfg.ProxyBackends = fileCfg.ProxyBackends
+	for index := range cfg.ProxyBackends {
+		backend := &cfg.ProxyBackends[index]
+		backend.BaseURL = strings.TrimSpace(backend.BaseURL)
+		if backend.BaseURL != "" {
+			backend.BaseURL = normalizeOpenAIURL(backend.BaseURL)
 		}
-	} else if len(fileCfg.ProxyBackends) > 0 {
-		log.Printf("忽略 %q 中的 proxy_backends：-openai-key、-openai-url、OPENAI_API_KEY 或 OPENAI_API_BASE 指定了单一后端", cfg.ConfigFile)
 	}
 	if fileCfg.APPPort > 0 && !explicitFlags["port"] {
 		cfg.APPPort = fileCfg.APPPort

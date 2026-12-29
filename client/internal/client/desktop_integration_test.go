@@ -25,7 +25,7 @@ import (
 	"star-fire/pkg/public"
 )
 
-func waitForInventory(t *testing.T, description string, ready func() bool) {
+func waitForInventory(t testing.TB, description string, ready func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(4 * time.Second)
 	for !ready() {
@@ -72,13 +72,24 @@ func TestDesktopSwitchServesBothSourcesOnOneRegistration(t *testing.T) {
 	var registrations atomic.Int32
 	var controlHandlers sync.WaitGroup
 	router := gin.New()
-	router.GET("/register/:id", func(c *gin.Context) {
+	requireNodeAgent := func(c *gin.Context) {
+		if c.Request.UserAgent() != "StarFireClient/1.0" {
+			t.Errorf("unexpected node User-Agent on %s: %q", c.FullPath(), c.Request.UserAgent())
+			c.AbortWithStatus(http.StatusForbidden)
+		}
+	}
+	router.GET("/register/:id", requireNodeAgent, func(c *gin.Context) {
 		controlHandlers.Add(1)
 		defer controlHandlers.Done()
 		registrations.Add(1)
 		handler.RegisterClient(c)
 	})
-	router.GET("/response/:fingerprint", handler.ResponseClient)
+	router.GET("/response/:fingerprint", requireNodeAgent, func(c *gin.Context) {
+		if c.GetHeader("X-Registration-Token") != "" {
+			t.Error("response socket received registration credentials")
+		}
+		handler.ResponseClient(c)
+	})
 	router.Use(func(c *gin.Context) { c.Set("user_id", "requester") })
 	router.POST("/v1/chat/completions", func(c *gin.Context) { service.HandleChatRequest(c, gateway) })
 	router.POST("/v1/messages", func(c *gin.Context) { service.HandleMultiFormatChatRequest(c, gateway, public.FormatAnthropic) })
@@ -94,6 +105,7 @@ func TestDesktopSwitchServesBothSourcesOnOneRegistration(t *testing.T) {
 			release := sync.OnceFunc(func() { close(resume) })
 			defer release()
 			localOnline.Store(start == "ollama")
+			const schema = `{"type":"object","properties":{"id":{"type":"integer","enum":[9007199254740993]}}}`
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				switch r.URL.Path {
@@ -119,13 +131,19 @@ func TestDesktopSwitchServesBothSourcesOnOneRegistration(t *testing.T) {
 				case "/v1/models":
 					fmt.Fprint(w, `{"data":[{"id":"remote"},{"id":"shared"},{"id":"native-msg"},{"id":"native-resp"}]}`)
 				default:
-					var request struct{ Model string }
+					var request struct {
+						Model  string
+						Format json.RawMessage
+					}
 					if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&request) != nil {
 						http.Error(w, "expected inference request", http.StatusBadRequest)
 						return
 					}
 					switch r.URL.Path {
 					case "/api/chat":
+						if start == "openai" && string(request.Format) != schema {
+							t.Errorf("lost Responses schema at Ollama: %s", request.Format)
+						}
 						fmt.Fprintf(w, `{"model":%q,"message":{"role":"assistant","content":%q},"done":true}`, request.Model, "via-ollama-"+request.Model)
 					case "/v1/chat/completions":
 						fmt.Fprintf(w, `{"model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}]}`, request.Model, "via-openai-"+request.Model)
@@ -216,6 +234,10 @@ func TestDesktopSwitchServesBothSourcesOnOneRegistration(t *testing.T) {
 				t.Helper()
 				path, body := "/v1/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}]}`, name)
 				switch owners[name] {
+				case "ollama":
+					if start == "openai" {
+						path, body = "/v1/responses", fmt.Sprintf(`{"model":%q,"input":"hi","text":{"format":{"type":"json_schema","name":"answer","schema":%s}}}`, name, schema)
+					}
 				case "anthropic":
 					path, body = "/v1/messages", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"max_tokens":10}`, name)
 				case "responses":

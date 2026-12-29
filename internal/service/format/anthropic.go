@@ -3,6 +3,7 @@ package format
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"star-fire/pkg/public"
@@ -11,7 +12,7 @@ import (
 // AnthropicConverter 实现 Anthropic Messages API ↔ Canonical 的双向转换。
 //
 // 详见 docs/multi-format-api-design.md 3.2 节。
-type AnthropicConverter struct{}
+type AnthropicConverter struct{ tools []public.CanonicalTool }
 
 func init() {
 	Register(public.FormatAnthropic, &AnthropicConverter{})
@@ -32,9 +33,11 @@ type anthropicRequest struct {
 	System        json.RawMessage    `json:"system,omitempty"` // string 或 block 数组
 	Messages      []anthropicMessage `json:"messages"`
 	Tools         []anthropicTool    `json:"tools,omitempty"`
+	ToolChoice    json.RawMessage    `json:"tool_choice,omitempty"`
 	Temperature   *float64           `json:"temperature,omitempty"`
 	TopP          *float64           `json:"top_p,omitempty"`
 	Thinking      json.RawMessage    `json:"thinking,omitempty"`
+	OutputConfig  json.RawMessage    `json:"output_config,omitempty"`
 	StopSequences []string           `json:"stop_sequences,omitempty"`
 	Metadata      json.RawMessage    `json:"metadata,omitempty"`
 	Stream        bool               `json:"stream,omitempty"`
@@ -57,6 +60,8 @@ type anthropicTool struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+	Strict      *bool           `json:"strict,omitempty"`
+	Type        string          `json:"type,omitempty"`
 }
 
 type anthropicContentBlock struct {
@@ -79,6 +84,7 @@ type anthropicContentBlock struct {
 
 type anthropicResponse struct {
 	ID         string                  `json:"id"`
+	Model      string                  `json:"model"`
 	Type       string                  `json:"type"`
 	Role       string                  `json:"role"`
 	Content    []anthropicContentBlock `json:"content"`
@@ -87,10 +93,10 @@ type anthropicResponse struct {
 }
 
 type anthropicUsage struct {
-	InputTokens              int `json:"input_tokens"`
-	OutputTokens             int `json:"output_tokens"`
-	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+	InputTokens              int  `json:"input_tokens"`
+	OutputTokens             int  `json:"output_tokens"`
+	CacheReadInputTokens     *int `json:"cache_read_input_tokens,omitempty"`
+	CacheCreationInputTokens int  `json:"cache_creation_input_tokens"`
 }
 
 // ---- 默认 max_tokens ----
@@ -98,6 +104,42 @@ type anthropicUsage struct {
 const defaultAnthropicMaxTokens = 4096
 
 // ---- 请求解析 ----
+
+func readAnthropicOutputConfig(cr *public.CanonicalRequest, raw json.RawMessage) {
+	var config map[string]json.RawMessage
+	if json.Unmarshal(raw, &config) != nil {
+		unmapped(cr, "output_config", "expected an output configuration object")
+		return
+	}
+	if v := config["effort"]; v != nil && string(v) != "null" {
+		effort := rawToString(v)
+		switch effort {
+		case "max":
+			effort = "xhigh"
+		case "low", "medium", "high", "xhigh":
+		default:
+			unmapped(cr, "output_config.effort", "unsupported reasoning effort")
+			return
+		}
+		if reasoningEffort(cr.Thinking) != "none" {
+			cr.Thinking = marshalString(effort)
+		}
+	}
+	if v := config["format"]; v != nil && string(v) != "null" {
+		var spec map[string]json.RawMessage
+		var schema struct{ Type string }
+		if json.Unmarshal(v, &spec) != nil || len(spec) != 2 || string(spec["type"]) != `"json_schema"` || json.Unmarshal(spec["schema"], &schema) != nil || schema.Type != "object" {
+			unmapped(cr, "output_config.format", "expected a JSON schema with an object root")
+			return
+		}
+		cr.OutputSchema = spec["schema"]
+	}
+	delete(config, "effort")
+	delete(config, "format")
+	if len(config) != 0 {
+		unmapped(cr, "output_config", "unsupported output configuration options")
+	}
+}
 
 func (c *AnthropicConverter) ParseRequest(body []byte) (*public.CanonicalRequest, error) {
 	var req anthropicRequest
@@ -127,42 +169,85 @@ func (c *AnthropicConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 	if len(req.StopSequences) > 0 {
 		cr.StopSequences = req.StopSequences
 	}
-	if len(req.System) > 0 {
+	if len(req.System) > 0 && string(req.System) != "null" && string(req.System) != `""` {
 		cr.System = parseAnthropicSystem(req.System)
+		if cr.System == nil && string(compactJSON(req.System)) != "[]" {
+			unmapped(cr, "system", "expected text or system blocks")
+		}
 	}
-	if len(req.Thinking) > 0 {
-		cr.Thinking = req.Thinking
+	cr.Thinking = req.Thinking
+	if len(req.OutputConfig) != 0 {
+		readAnthropicOutputConfig(cr, req.OutputConfig)
 	}
 	// 非标准顶层字段（chat_template_kwargs 等）→ Extra，供下游透传。
-	cr.Extra = extractAnthropicExtra(body)
+	cr.Extra = extractRawTopLevelFields(body, "chat_template_kwargs", "metadata", "prompt_cache_key", "client_metadata")
+	readToolChoice(cr, req.ToolChoice)
 
-	for _, t := range req.Tools {
-		ct := public.CanonicalTool{Type: "function", Name: t.Name, Description: t.Description}
+	for i, t := range req.Tools {
+		if t.Type != "" && t.Type != "function" && t.Type != "custom" {
+			cr.StatefulInput = true
+			unmapped(cr, fmt.Sprintf("tools[%d].type", i), "hosted or unsupported tool requires native Messages")
+		}
+		ct := public.CanonicalTool{Type: "function", Name: t.Name, Description: t.Description, Strict: t.Strict}
 		if len(t.InputSchema) > 0 {
 			ct.Parameters = t.InputSchema
 		}
 		cr.Tools = append(cr.Tools, ct)
 	}
 
-	for _, m := range req.Messages {
+	for i, m := range req.Messages {
 		blocks := parseAnthropicContent(m.Content)
-
+		start := len(cr.Messages)
 		cm := public.CanonicalMessage{Role: m.Role}
-		for _, b := range blocks {
+		for j, b := range blocks {
 			switch b.Type {
+			case "text", "thinking":
+				// Ignore only empty placeholders alongside real content, never signed state.
+				if b.Type == "text" && b.Text == "" || b.Type == "thinking" && b.Thinking == "" && b.Signature == "" {
+					continue
+				}
+				if b.Type == "thinking" && b.Thinking == "" {
+					unmapped(cr, fmt.Sprintf("messages[%d].content[%d].signature", i, j), "signed thinking without readable text requires native Messages")
+				}
+				cm.Content = append(cm.Content, anthropicBlockToCanonical(b))
+			case "server_tool_use", "mcp_tool_use", "mcp_tool_result", "web_search_tool_result", "redacted_thinking":
+				reason := "hosted tool history requires native Messages"
+				if b.Type == "redacted_thinking" {
+					reason = "redacted_thinking cannot be reconstructed as text"
+				} else {
+					cr.StatefulInput = true
+				}
+				unmapped(cr, fmt.Sprintf("messages[%d].content[%d].type", i, j), reason)
+				cm.Content = append(cm.Content, anthropicBlockToCanonical(b))
 			case "tool_result":
 				// Canonical 给每个结果一个 tool 消息，前后的普通块各自保留在原位。
 				if len(cm.Content) > 0 {
 					cr.Messages = append(cr.Messages, cm)
 					cm = public.CanonicalMessage{Role: m.Role}
 				}
+				parts := anthropicToolResultToCanonical(b.Content)
+				if b.ToolUseID == "" {
+					unmapped(cr, fmt.Sprintf("messages[%d].content[%d].tool_use_id", i, j), "tool result requires a call ID")
+				}
+				if parts == nil && len(b.Content) != 0 && string(compactJSON(b.Content)) != "[]" {
+					unmapped(cr, fmt.Sprintf("messages[%d].content[%d].content", i, j), "unsupported tool result")
+				}
+				var mediaParam string
+				for _, part := range parts {
+					if part.Type == "image" || part.Type == "video" {
+						mediaParam = fmt.Sprintf("messages[%d].content[%d].content", i, j)
+					} else if part.Type != "text" {
+						unmapped(cr, fmt.Sprintf("messages[%d].content[%d].content", i, j), "unsupported tool result block")
+					}
+				}
 				cr.Messages = append(cr.Messages, public.CanonicalMessage{
-					Role:       "tool",
-					ToolCallID: b.ToolUseID,
+					Role:           "tool",
+					ToolCallID:     b.ToolUseID,
+					MediaToolParam: mediaParam,
 					Content: []public.CanonicalContent{{
 						Type:    "tool_result",
 						ID:      b.ToolUseID,
-						Content: anthropicToolResultToCanonical(b.Content),
+						Content: parts,
 						IsError: b.IsError,
 					}},
 				})
@@ -179,22 +264,21 @@ func (c *AnthropicConverter) ParseRequest(body []byte) (*public.CanonicalRequest
 					Arguments: marshalString(rawToArgsString(b.Input)),
 				})
 			default:
+				if b.Type != "image" && b.Type != "video" {
+					unmapped(cr, fmt.Sprintf("messages[%d].content[%d].type", i, j), "unsupported Messages content block")
+				}
 				cm.Content = append(cm.Content, anthropicBlockToCanonical(b))
 			}
 		}
-		if len(cm.Content) > 0 || len(blocks) == 0 {
+		if len(cm.Content) > 0 {
+			cr.Messages = append(cr.Messages, cm)
+		} else if len(cr.Messages) == start {
+			unmapped(cr, fmt.Sprintf("messages[%d].content", i), "message has no usable content")
 			cr.Messages = append(cr.Messages, cm)
 		}
 	}
 
 	return cr, nil
-}
-
-// extractAnthropicExtra 从原始请求 JSON 中提取需要透传的非标准顶层字段。
-// 只提取 anthropicExtraKeys 中列出的键，避免把 Anthropic 标准字段
-// （model/messages/max_tokens 等）重复塞进 Extra。
-func extractAnthropicExtra(body []byte) map[string]json.RawMessage {
-	return extractRawTopLevelFields(body, anthropicExtraKeys...)
 }
 
 // BuildUpstreamRequest 将 Canonical 请求 → Anthropic MessageCreateParams。
@@ -212,9 +296,8 @@ func (c *AnthropicConverter) BuildUpstreamRequest(cr *public.CanonicalRequest) (
 	if len(cr.StopSequences) > 0 {
 		req.StopSequences = cr.StopSequences
 	}
-	if len(cr.Thinking) > 0 {
-		req.Thinking = cr.Thinking
-	}
+	req.Thinking = anthropicThinking(cr.Thinking, req.MaxTokens)
+	req.ToolChoice = anthropicToolChoice(cr)
 
 	// system：单文本块用 string 形式，否则用 block 数组。
 	if len(cr.System) > 0 {
@@ -228,41 +311,52 @@ func (c *AnthropicConverter) BuildUpstreamRequest(cr *public.CanonicalRequest) (
 	// Extra 透传：canonical.Extra 中的非标准字段（chat_template_kwargs 等）
 	// 序列化后追加到请求 JSON 顶层，保证 Anthropic→Anthropic 往返不丢字段。
 	// （Anthropic→OpenAI 方向由 OpenAIConverter.BuildUpstreamRequest 处理。）
-	extraKeys := sortedExtraKeys(cr.Extra)
-
 	for _, t := range cr.Tools {
+		schema := t.Parameters
+		if len(schema) == 0 {
+			schema = json.RawMessage(`{"type":"object","properties":{}}`)
+		}
+		if t.Type == "custom" {
+			schema = json.RawMessage(freeformInputSchema)
+		}
 		req.Tools = append(req.Tools, anthropicTool{
 			Name:        t.Name,
 			Description: t.Description,
-			InputSchema: t.Parameters,
+			InputSchema: schema,
+			Strict:      t.Strict,
 		})
 	}
 
-	for _, cm := range cr.Messages {
+	var results []anthropicContentBlock
+	for i, cm := range cr.Messages {
 		if cm.Role == "tool" {
-			blocks := []anthropicContentBlock{}
+			start := len(results)
 			for _, b := range cm.Content {
 				if b.Type != "tool_result" {
 					continue
 				}
-				blocks = append(blocks, anthropicContentBlock{
+				results = append(results, anthropicContentBlock{
 					Type:      "tool_result",
 					ToolUseID: firstNonEmpty(b.ID, cm.ToolCallID),
 					Content:   canonicalToolResultToAnthropic(b.Content),
 					IsError:   b.IsError,
 				})
 			}
-			if len(blocks) == 0 {
-				blocks = append(blocks, anthropicContentBlock{
+			if len(results) == start {
+				results = append(results, anthropicContentBlock{
 					Type:      "tool_result",
 					ToolUseID: cm.ToolCallID,
 					Content:   marshalString(blocksToText(cm.Content)),
 				})
 			}
-			req.Messages = append(req.Messages, anthropicMessage{
-				Role:    "user",
-				Content: marshalAnthropicBlocks(blocks),
-			})
+			// Anthropic expects all parallel tool results in the next user message.
+			if i+1 == len(cr.Messages) || cr.Messages[i+1].Role != "tool" {
+				req.Messages = append(req.Messages, anthropicMessage{
+					Role:    "user",
+					Content: marshalAnthropicBlocks(results),
+				})
+				results = results[:0]
+			}
 			continue
 		}
 
@@ -270,12 +364,23 @@ func (c *AnthropicConverter) BuildUpstreamRequest(cr *public.CanonicalRequest) (
 		if len(blocks) == 0 {
 			// Content 为空但有 ToolCalls 时，从 ToolCalls 重建 tool_use 块。
 			for _, tc := range cm.ToolCalls {
+				input := tc.Arguments
+				if tc.ToolType != "custom" {
+					input = parseArgsToInput(rawToString(input))
+				}
 				blocks = append(blocks, anthropicContentBlock{
-					Type:  "tool_use",
-					ID:    tc.ID,
-					Name:  tc.Name,
-					Input: parseArgsToInput(rawToString(tc.Arguments)),
+					Type: "tool_use", ID: tc.ID, Name: tc.Name, Input: input,
 				})
+			}
+		}
+		for i := range blocks {
+			b := &blocks[i]
+			if b.Type == "tool_use" {
+				if len(b.Input) == 0 {
+					b.Input = json.RawMessage(`{}`)
+				} else if b.Input[0] != '{' {
+					b.Input = wrapFreeformInput(rawToString(b.Input))
+				}
 			}
 		}
 		// Anthropic 只接受 user/assistant 角色；developer/system 归一为 user
@@ -291,15 +396,11 @@ func (c *AnthropicConverter) BuildUpstreamRequest(cr *public.CanonicalRequest) (
 	}
 
 	// Extra 透传：注入到序列化后的请求 JSON 顶层。
-	if len(extraKeys) > 0 {
-		raw, err := json.Marshal(req)
-		if err != nil {
-			return nil, err
-		}
-		return injectExtraFields(raw, cr.Extra, extraKeys), nil
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
 	}
-
-	return json.Marshal(req)
+	return injectExtraFields(raw, cr.Extra, anthropicExtraKeys), nil
 }
 
 // ParseUpstreamResponse 解析 Anthropic Message → Canonical。
@@ -311,15 +412,18 @@ func (c *AnthropicConverter) ParseUpstreamResponse(data []byte) (*public.Canonic
 
 	cr := &public.CanonicalResponse{
 		ID:           resp.ID,
+		Model:        resp.Model,
 		FinishReason: anthropicStopReasonToCanonical(resp.StopReason),
 	}
 	for _, b := range resp.Content {
 		if b.Type == "tool_use" {
+			input := compactJSON(b.Input)
+			kind := declaredToolType(c.tools, b.Name)
+			if kind == "function" && (len(input) == 0 || input[0] != '{') {
+				input = nil
+			}
 			cr.Content = append(cr.Content, public.CanonicalContent{
-				Type:  "tool_use",
-				ID:    b.ID,
-				Name:  b.Name,
-				Input: compactJSON(b.Input),
+				Type: "tool_use", ID: b.ID, Name: b.Name, Input: input, ToolType: kind,
 			})
 			continue
 		}
@@ -333,6 +437,7 @@ func (c *AnthropicConverter) ParseUpstreamResponse(data []byte) (*public.Canonic
 func (c *AnthropicConverter) BuildResponse(cr *public.CanonicalResponse) ([]byte, error) {
 	resp := anthropicResponse{
 		ID:         anthropicMessageID(cr.ID),
+		Model:      cr.Model,
 		Type:       "message",
 		Role:       "assistant",
 		Content:    canonicalToAnthropicBlocks(cr.Content),
@@ -362,32 +467,41 @@ func anthropicMessageID(id string) string {
 	return "msg_" + randSuffix()
 }
 
-// anthropicToolUseID 保证 tool_use id 以 toolu_ 前缀开头（符合 Anthropic 标准）。
+// Preserve the caller's ID: tool_result and cached reasoning both refer to it.
 func anthropicToolUseID(id string) string {
-	if strings.HasPrefix(id, "toolu_") {
-		return id
+	if id == "" {
+		return "toolu_" + randSuffix()
 	}
-	return "toolu_" + randSuffix()
+	return id
 }
 
 // ---- 流式 ----
 
 func (c *AnthropicConverter) NewStreamAccumulator() StreamAccumulator {
-	return &anthropicAccumulator{}
+	return &anthropicAccumulator{tools: c.tools}
 }
 
 // ParseUpstreamStreamEvent 是单帧便捷方法（无状态），完整流式解析请使用
 // NewStreamAccumulator。
 func (c *AnthropicConverter) ParseUpstreamStreamEvent(line []byte) (*public.CanonicalStreamEvent, error) {
-	acc := c.NewStreamAccumulator()
-	evs, err := acc.Feed(line)
-	if err != nil {
+	var frame struct {
+		Type  string                      `json:"type"`
+		Delta struct{ Type, Text string } `json:"delta"`
+	}
+	if err := json.Unmarshal(line, &frame); err != nil {
 		return nil, err
 	}
-	if len(evs) > 0 {
+	if frame.Type == "content_block_delta" && frame.Delta.Type == "text_delta" {
+		return &public.CanonicalStreamEvent{Type: public.StreamEventTextDelta, Text: frame.Delta.Text}, nil
+	}
+	if frame.Type == "error" {
+		evs, err := c.NewStreamAccumulator().Feed(line)
+		if err != nil {
+			return nil, err
+		}
 		return evs[0], nil
 	}
-	return acc.Flush()
+	return nil, nil
 }
 
 // BuildUserStreamEvent 将 Canonical 流式事件 → Anthropic 流式事件 JSON。
@@ -409,12 +523,16 @@ func (c *AnthropicConverter) BuildUserStreamEvent(ev *public.CanonicalStreamEven
 			"delta": map[string]any{"type": "input_json_delta", "partial_json": rawToString(ev.ToolCall.Arguments)},
 		})
 	case public.StreamEventDone:
-		return json.Marshal(map[string]any{
+		frame := map[string]any{
 			"type": "message_delta",
 			"delta": map[string]any{
 				"stop_reason": canonicalFinishToAnthropicStopReason(ev.FinishReason),
 			},
-		})
+		}
+		if ev.Usage != nil {
+			frame["usage"] = canonicalToAnthropicUsage(*ev.Usage)
+		}
+		return json.Marshal(frame)
 	default:
 		return json.Marshal(map[string]any{"type": "error"})
 	}
@@ -451,7 +569,7 @@ type anthropicUserWriter struct {
 	finished     bool // message_stop 是否已发（防止异常路径重复收尾）
 	model        string
 	messageID    string
-	usage        public.CanonicalUsage
+	usage        anthropicUsage
 	finishReason string
 
 	// stopSequences/hasText 用于停止序列启发式（见
@@ -483,7 +601,7 @@ type anthropicStreamTool struct {
 
 func (w *anthropicUserWriter) Write(ev *public.CanonicalStreamEvent) ([][]byte, error) {
 	if ev.Usage != nil {
-		w.usage = *ev.Usage
+		w.usage = canonicalToAnthropicUsage(*ev.Usage)
 	}
 	if ev.FinishReason != "" {
 		w.finishReason = ev.FinishReason
@@ -552,7 +670,7 @@ func (w *anthropicUserWriter) Write(ev *public.CanonicalStreamEvent) ([][]byte, 
 					"stop_reason":   stopReason,
 					"stop_sequence": nil,
 				},
-				"usage": map[string]any{"output_tokens": w.usage.OutputTokens},
+				"usage": w.usage,
 			}),
 			marshalStream(map[string]any{"type": "message_stop"}),
 		)
@@ -628,10 +746,7 @@ func (w *anthropicUserWriter) startMessage() [][]byte {
 			"model":         w.model,
 			"stop_reason":   nil,
 			"stop_sequence": nil,
-			"usage": map[string]any{
-				"input_tokens":  w.usage.InputTokens,
-				"output_tokens": w.usage.OutputTokens,
-			},
+			"usage":         w.usage,
 		},
 	})}
 }
@@ -742,38 +857,28 @@ func marshalStream(m map[string]any) []byte {
 
 // anthropicAccumulator 是有状态的上游 SSE 解析器。
 type anthropicAccumulator struct {
-	inputTokens  int
-	outputTokens int
-	cachedTokens int
-	stopReason   string
-	done         bool
-
-	// blocks 记录 content block 序号 → 工具身份，使 input_json_delta 分片能带上
-	// 完整 ID/名称与 Chat 工具序号（Anthropic 的块序号含正文块，不能直接当工具序号）。
-	blocks    map[int]*streamTool
-	toolCount int
+	tools         []public.CanonicalTool
+	usage         *anthropicUsage
+	stopReason    string
+	started, done bool
+	blocks        map[int]*anthropicBlockState
+	toolCount     int
 }
 
-// toolBlock 返回指定块序号的工具状态；块未登记时按出现顺序补登记。
-func (a *anthropicAccumulator) toolBlock(index int) *streamTool {
-	if a.blocks == nil {
-		a.blocks = map[int]*streamTool{}
-	}
-	if tool, ok := a.blocks[index]; ok {
-		return tool
-	}
-	tool := &streamTool{index: a.toolCount}
-	a.toolCount++
-	a.blocks[index] = tool
-	return tool
+type anthropicBlockState struct {
+	kind    string
+	closed  bool
+	tool    *streamTool
+	initial string
+	args    strings.Builder
 }
 
 func (a *anthropicAccumulator) Feed(data []byte) ([]*public.CanonicalStreamEvent, error) {
 	var ev struct {
 		Type         string                 `json:"type"`
-		Index        int                    `json:"index"`
+		Index        *int                   `json:"index"`
 		Delta        json.RawMessage        `json:"delta"`
-		Usage        *anthropicUsage        `json:"usage"`
+		Usage        json.RawMessage        `json:"usage"`
 		ContentBlock *anthropicContentBlock `json:"content_block"`
 		Message      *struct {
 			Usage *anthropicUsage `json:"usage"`
@@ -787,21 +892,50 @@ func (a *anthropicAccumulator) Feed(data []byte) ([]*public.CanonicalStreamEvent
 		return nil, err
 	}
 
+	if a.done {
+		return nil, errors.New("anthropic: event after termination")
+	}
+	var block *anthropicBlockState
+	if strings.HasPrefix(ev.Type, "content_block_") {
+		if !a.started || a.stopReason != "" || ev.Index == nil || *ev.Index < 0 {
+			return nil, errors.New("anthropic: unexpected block event")
+		}
+		block = a.blocks[*ev.Index]
+		if ev.Type != "content_block_start" && (block == nil || block.closed) {
+			return nil, errors.New("anthropic: block is not open")
+		}
+	}
 	switch ev.Type {
 	case "message_start":
-		// message_start 的 usage 嵌套在 message.usage 内。
-		if ev.Message != nil && ev.Message.Usage != nil {
-			a.inputTokens = ev.Message.Usage.InputTokens
-			a.cachedTokens = ev.Message.Usage.CacheReadInputTokens + ev.Message.Usage.CacheCreationInputTokens
+		if a.started || ev.Message == nil {
+			return nil, errors.New("anthropic: invalid message_start")
 		}
+		a.started = true
+		a.blocks = make(map[int]*anthropicBlockState)
+		a.usage = ev.Message.Usage
 		return nil, nil
 
 	case "content_block_start":
-		if ev.ContentBlock != nil && ev.ContentBlock.Type == "tool_use" {
-			tool := a.toolBlock(ev.Index)
-			tool.id = ev.ContentBlock.ID
-			tool.name = ev.ContentBlock.Name
-			return []*public.CanonicalStreamEvent{tool.delta("")}, nil
+		b := ev.ContentBlock
+		if block != nil || b == nil || b.Type == "" {
+			return nil, errors.New("anthropic: invalid block start")
+		}
+		block = &anthropicBlockState{kind: b.Type}
+		a.blocks[*ev.Index] = block
+		if b.Type == "tool_use" {
+			if strings.TrimSpace(b.ID) == "" || strings.TrimSpace(b.Name) == "" {
+				return nil, errors.New("anthropic: missing tool identity")
+			}
+			block.tool = &streamTool{id: b.ID, name: b.Name, toolType: declaredToolType(a.tools, b.Name), index: a.toolCount}
+			a.toolCount++
+			block.initial = string(compactJSON(b.Input))
+			if block.initial != "" && block.initial[0] != '{' {
+				return nil, errors.New("anthropic: invalid initial tool input")
+			}
+			return []*public.CanonicalStreamEvent{block.tool.delta("")}, nil
+		}
+		if b.Type == "text" && b.Text != "" {
+			return []*public.CanonicalStreamEvent{{Type: public.StreamEventTextDelta, Text: b.Text}}, nil
 		}
 		return nil, nil
 
@@ -816,13 +950,43 @@ func (a *anthropicAccumulator) Feed(data []byte) ([]*public.CanonicalStreamEvent
 		}
 		switch delta.Type {
 		case "text_delta":
+			if block.kind != "text" {
+				return nil, errors.New("anthropic: unexpected text delta")
+			}
 			return []*public.CanonicalStreamEvent{{Type: public.StreamEventTextDelta, Text: delta.Text}}, nil
 		case "input_json_delta":
-			return []*public.CanonicalStreamEvent{a.toolBlock(ev.Index).delta(delta.PartialJSON)}, nil
+			if block.kind == "server_tool_use" {
+				return nil, nil
+			}
+			if block.tool == nil || block.initial != "" && block.initial != "{}" {
+				return nil, errors.New("anthropic: unexpected tool delta")
+			}
+			block.args.WriteString(delta.PartialJSON)
+			return []*public.CanonicalStreamEvent{block.tool.delta(delta.PartialJSON)}, nil
+		}
+		return nil, nil
+
+	case "content_block_stop":
+		block.closed = true
+		// The initial {} is a placeholder only if argument fragments followed.
+		if block.tool != nil && block.args.Len() == 0 {
+			if block.initial == "" {
+				return nil, errors.New("anthropic: missing tool input")
+			}
+			block.args.WriteString(block.initial)
+			return []*public.CanonicalStreamEvent{block.tool.delta(block.initial)}, nil
 		}
 		return nil, nil
 
 	case "message_delta":
+		if !a.started || a.stopReason != "" {
+			return nil, errors.New("anthropic: unexpected message_delta")
+		}
+		for _, block := range a.blocks {
+			if !block.closed {
+				return nil, errors.New("anthropic: unclosed content block")
+			}
+		}
 		var delta struct {
 			StopReason string `json:"stop_reason"`
 		}
@@ -830,19 +994,34 @@ func (a *anthropicAccumulator) Feed(data []byte) ([]*public.CanonicalStreamEvent
 			return nil, err
 		}
 		a.stopReason = delta.StopReason
-		if ev.Usage != nil {
-			a.outputTokens = ev.Usage.OutputTokens
+		// Counts are cumulative. Decode into the start snapshot so explicit zeros
+		// replace previous values while omitted fields keep their last measurement.
+		if len(ev.Usage) != 0 && string(ev.Usage) != "null" {
+			if err := json.Unmarshal(ev.Usage, &a.usage); err != nil {
+				return nil, err
+			}
 		}
 		return nil, nil
 
 	case "message_stop":
+		if !a.started || strings.TrimSpace(a.stopReason) == "" {
+			return nil, errors.New("anthropic: missing stop reason")
+		}
+		reason := anthropicStopReasonToCanonical(a.stopReason)
+		if reason != "length" && reason != "content_filter" {
+			for _, block := range a.blocks {
+				if block.tool != nil && block.tool.toolType == "function" && parseFunctionArgs(block.args.String()) == nil {
+					return nil, errors.New("anthropic: invalid function arguments")
+				}
+			}
+		}
 		a.done = true
-		u := a.buildUsage()
-		return []*public.CanonicalStreamEvent{{
-			Type:         public.StreamEventDone,
-			FinishReason: anthropicStopReasonToCanonical(a.stopReason),
-			Usage:        &u,
-		}}, nil
+		done := &public.CanonicalStreamEvent{Type: public.StreamEventDone, FinishReason: reason}
+		if a.usage != nil {
+			u := anthropicUsageToCanonical(*a.usage)
+			done.Usage = &u
+		}
+		return []*public.CanonicalStreamEvent{done}, nil
 
 	case "error":
 		a.done = true
@@ -859,21 +1038,7 @@ func (a *anthropicAccumulator) Flush() (*public.CanonicalStreamEvent, error) {
 	if a.done {
 		return nil, nil
 	}
-	u := a.buildUsage()
-	return &public.CanonicalStreamEvent{
-		Type:         public.StreamEventDone,
-		FinishReason: anthropicStopReasonToCanonical(a.stopReason),
-		Usage:        &u,
-	}, nil
-}
-
-func (a *anthropicAccumulator) buildUsage() public.CanonicalUsage {
-	return public.CanonicalUsage{
-		InputTokens:  a.inputTokens,
-		OutputTokens: a.outputTokens,
-		TotalTokens:  a.inputTokens + a.outputTokens,
-		CachedTokens: a.cachedTokens,
-	}
+	return nil, errors.New("anthropic: stream ended without message_stop")
 }
 
 // ---- 块映射辅助 ----
@@ -1033,20 +1198,43 @@ func canonicalFinishToAnthropicStopReasonWithStops(fr string, stops []string, ha
 }
 
 func anthropicUsageToCanonical(u anthropicUsage) public.CanonicalUsage {
-	return public.CanonicalUsage{
-		InputTokens:  u.InputTokens,
-		OutputTokens: u.OutputTokens,
-		TotalTokens:  u.InputTokens + u.OutputTokens,
-		CachedTokens: u.CacheReadInputTokens + u.CacheCreationInputTokens,
+	cu := public.CanonicalUsage{
+		InputTokens:         u.InputTokens,
+		OutputTokens:        u.OutputTokens,
+		TotalTokens:         u.InputTokens + u.OutputTokens,
+		CachedTokens:        u.CacheCreationInputTokens,
+		CacheCreationTokens: u.CacheCreationInputTokens,
+		CacheReadMissing:    u.CacheReadInputTokens == nil,
+		AnthropicRaw:        true,
 	}
+	if u.CacheReadInputTokens != nil {
+		cu.CachedTokens += *u.CacheReadInputTokens
+	}
+	return cu
 }
 
 func canonicalToAnthropicUsage(cu public.CanonicalUsage) anthropicUsage {
-	return anthropicUsage{
-		InputTokens:          cu.InputTokens,
-		OutputTokens:         cu.OutputTokens,
-		CacheReadInputTokens: cu.CachedTokens,
+	input, reads, created := cu.InputTokens, cu.CachedTokens, cu.CacheCreationTokens
+	if input < 0 || cu.OutputTokens < 0 || created < 0 || reads < 0 {
+		return anthropicUsage{}
 	}
+	if cu.AnthropicRaw {
+		reads -= created
+	} else {
+		// Chat and Responses include both cache categories in the input total.
+		if reads > input || created > input-reads {
+			return anthropicUsage{}
+		}
+		input -= reads + created
+	}
+	if reads < 0 {
+		return anthropicUsage{}
+	}
+	u := anthropicUsage{InputTokens: input, OutputTokens: cu.OutputTokens, CacheCreationInputTokens: created}
+	if !cu.CacheReadMissing {
+		u.CacheReadInputTokens = &reads
+	}
+	return u
 }
 
 // firstNonEmpty 返回第一个非空字符串。

@@ -20,7 +20,7 @@ func TestInterleavedChatTools(t *testing.T) {
 	t.Run("Responses", func(t *testing.T) {
 		w := (&ResponsesConverter{}).NewUserStreamWriter()
 		var items, deltas [2]string
-		var closed [2]bool
+		var argsDone, closed [2]bool
 		var terminal int
 		for _, ev := range events {
 			frames, err := w.Write(ev)
@@ -29,11 +29,11 @@ func TestInterleavedChatTools(t *testing.T) {
 			}
 			for _, f := range frames {
 				var e struct {
-					Type, Delta string
-					Index       int    `json:"output_index"`
-					ItemID      string `json:"item_id"`
-					Item        responsesItem
-					Response    responsesResponse
+					Type, Delta, Name, Arguments string
+					Index                        int    `json:"output_index"`
+					ItemID                       string `json:"item_id"`
+					Item                         responsesItem
+					Response                     responsesResponse
 				}
 				if err := json.Unmarshal(f, &e); err != nil {
 					t.Fatal(err)
@@ -53,16 +53,23 @@ func TestInterleavedChatTools(t *testing.T) {
 						}
 						items[i] = e.Item.ID
 					} else {
-						if closed[i] || e.Item.ID != items[i] || e.Item.Arguments != args[i] {
+						if !argsDone[i] || closed[i] || e.Item.ID != items[i] || e.Item.Arguments != args[i] {
 							t.Fatalf("invalid close: %s", f)
 						}
 						closed[i] = true
 					}
-				case "response.function_call_arguments.delta":
-					if i < 0 || i >= len(ids) || items[i] == "" || e.ItemID != items[i] || closed[i] {
-						t.Fatalf("misrouted delta: %s", f)
+				case "response.function_call_arguments.delta", "response.function_call_arguments.done":
+					if i < 0 || i >= len(ids) || items[i] == "" || e.ItemID != items[i] || argsDone[i] {
+						t.Fatalf("misrouted or late arguments: %s", f)
 					}
-					deltas[i] += e.Delta
+					if e.Type == "response.function_call_arguments.delta" {
+						deltas[i] += e.Delta
+					} else {
+						if e.Name != names[i] || e.Arguments != deltas[i] {
+							t.Fatalf("wrong final arguments: %s", f)
+						}
+						argsDone[i] = true
+					}
 				case "response.completed":
 					terminal++
 					out := e.Response.Output
@@ -310,11 +317,27 @@ func TestResponsesConflictingSnapshot(t *testing.T) {
 }
 
 func TestResponsesToolReferenceConflict(t *testing.T) {
+	const added = `{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc","call_id":"call","name":"f"}}`
 	for _, tc := range []struct {
 		name   string
 		before []string
 		final  string
 	}{
+		{
+			name:   "call ID changed in final response",
+			before: []string{added},
+			final:  `{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc","call_id":"other","name":"f","arguments":"{}"}]}}`,
+		},
+		{
+			name:   "function name changed",
+			before: []string{added},
+			final:  `{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc","call_id":"call","name":"g","arguments":"{}"}}`,
+		},
+		{
+			name:   "tool type changed",
+			before: []string{added},
+			final:  `{"type":"response.output_item.done","output_index":0,"item":{"type":"custom_tool_call","id":"fc","call_id":"call","name":"f","input":"{}"}}`,
+		},
 		{
 			name: "identifiers refer to different calls",
 			before: []string{
