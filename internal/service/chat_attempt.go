@@ -130,18 +130,16 @@ func (x *chatExchange) readNode(c *gin.Context, node *nodeAttempt, reader *nodeR
 		}
 		if frame.Type == public.MODEL_ERROR {
 			node.finished = true
-			if x.legacy && !c.Writer.Written() && (frame.Fingerprint == "" || frame.Fingerprint == x.fp) {
-				msg := frame.errorMessage()
-				if isClientRequestError(msg) {
-					status, kind := http.StatusBadRequest, "invalid_request_error"
-					if x.plan.userFormat != public.FormatOpenAI && isModelNotFound(msg) {
-						status, kind = http.StatusNotFound, "not_found_error"
-					}
-					writeAPIError(c, status, format.IsAnthropic(x.plan.userConv), kind, msg)
-					return chatResult{dispatched: true, forwardedError: true}
+			failure := nodeFailure(frame, x.fp, x.target, time.Now())
+			if x.legacy && failure.status != 0 && !c.Writer.Written() {
+				kind := "invalid_request_error"
+				if failure.status == http.StatusNotFound {
+					kind = "not_found_error"
 				}
+				writeAPIError(c, failure.status, format.IsAnthropic(x.plan.userConv), kind, frame.errorMessage())
+				return chatResult{dispatched: true, forwardedError: true}
 			}
-			return chatResult{failure: nodeFailure(frame, x.fp, x.target, time.Now()), dispatched: true}
+			return chatResult{failure: failure, dispatched: true}
 		}
 		if frame.Fingerprint != "" && frame.Fingerprint != x.fp {
 			return chatResult{failure: transient("unverified_frame"), dispatched: true}
@@ -210,14 +208,16 @@ func (x *chatExchange) direct(c *gin.Context, body []byte, deadline, launchEnd t
 		return chatResult{failure: transient("transport")}
 	}
 	defer resp.Body.Close()
-	if x.legacy && resp.StatusCode >= 400 && resp.StatusCode < 500 {
-		body, _ := io.ReadAll(resp.Body)
-		c.Data(resp.StatusCode, "application/json", body)
-		return chatResult{forwardedError: true}
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		return chatResult{failure: classifyChatError(public.HTTPErrorInfo(resp.StatusCode, resp.Header, data), x.target.Binding.Provider, time.Now())}
+		failure := classifyChatError(public.HTTPErrorInfo(resp.StatusCode, resp.Header, data), x.target.Binding.Provider, time.Now())
+		if x.legacy && resp.StatusCode >= 400 && resp.StatusCode < 500 && failure.reason != "deployment_unavailable" {
+			// Preserve the control group's original 4xx response, including large bodies.
+			rest, _ := io.ReadAll(resp.Body)
+			c.Data(resp.StatusCode, "application/json", append(data, rest...))
+			return chatResult{forwardedError: true}
+		}
+		return chatResult{failure: failure}
 	}
 	if !x.plan.canonical.Stream || strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
 		data, err := io.ReadAll(resp.Body)

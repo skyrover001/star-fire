@@ -36,15 +36,27 @@ type DirectBackend struct {
 	ActiveConns        int32           `json:"-" gorm:"-"` // atomic
 	activePool         *int32          // shared by every registry revision of this backend ID
 	affinityGeneration string          // stable across price changes, reset on endpoint/credential changes
-	RecentFailures     int32           `json:"-" gorm:"-"` // atomic
-	CooldownUntil      int64           `json:"-" gorm:"-"` // atomic, unix ns
-	LatencyEMA         uint64          `json:"-" gorm:"-"` // atomic float64bits（健康检查 RTT ms）
-	Healthy            int32           `json:"-" gorm:"-"` // atomic bool（健康检查结果）
-	cacheHit           cacheHitEMA
-	cachePool          *cacheHitEMA // shared only within the same endpoint and credential generation
-	ReliabilityEMA     uint64       `json:"-" gorm:"-"` // atomic float64bits（真实请求可靠性 EMA，未初始化=0.5 中性值）
-	TTFTEMA            uint64       `json:"-" gorm:"-"`
-	ResponseEMA        uint64       `json:"-" gorm:"-"`
+	runtime            *directRuntime  // shared only within the same endpoint and credential generation
+	local              directRuntime
+}
+
+// In-flight probes and requests can finish after a registry refresh.
+type directRuntime struct {
+	RecentFailures int32
+	Healthy        int32
+	CooldownUntil  int64 // Unix nanoseconds
+	LatencyEMA     uint64
+	ReliabilityEMA uint64
+	TTFTEMA        uint64
+	ResponseEMA    uint64
+	cacheHit       cacheHitEMA
+}
+
+func (b *DirectBackend) state() *directRuntime {
+	if b.runtime != nil {
+		return b.runtime
+	}
+	return &b.local
 }
 
 type DirectBackendView struct {
@@ -80,9 +92,9 @@ type DirectSupplySummary struct {
 }
 
 func (b *DirectBackend) ObserveRequestLatency(ms float64, stream bool) {
-	field := &b.ResponseEMA
+	field := &b.state().ResponseEMA
 	if stream {
-		field = &b.TTFTEMA
+		field = &b.state().TTFTEMA
 	}
 	for {
 		old := atomic.LoadUint64(field)
@@ -97,25 +109,18 @@ func (b *DirectBackend) ObserveRequestLatency(ms float64, stream bool) {
 }
 
 func (b *DirectBackend) GetTTFTEMA() float64 {
-	return math.Float64frombits(atomic.LoadUint64(&b.TTFTEMA))
+	return math.Float64frombits(atomic.LoadUint64(&b.state().TTFTEMA))
 }
 
 func (b *DirectBackend) GetResponseEMA() float64 {
-	return math.Float64frombits(atomic.LoadUint64(&b.ResponseEMA))
+	return math.Float64frombits(atomic.LoadUint64(&b.state().ResponseEMA))
 }
 
-func (b *DirectBackend) cacheCounter() *cacheHitEMA {
-	if b.cachePool != nil {
-		return b.cachePool
-	}
-	return &b.cacheHit
-}
-
-func (b *DirectBackend) UpdateCacheHit(h float64) { b.cacheCounter().update(h) }
-func (b *DirectBackend) GetCacheHitEMA() float64  { return b.cacheCounter().value() }
+func (b *DirectBackend) UpdateCacheHit(h float64) { b.state().cacheHit.update(h) }
+func (b *DirectBackend) GetCacheHitEMA() float64  { return b.state().cacheHit.value() }
 
 // UpdateReliability 以 EMA(alpha=0.2) 更新真实请求可靠性。
-// 每次真实 Direct 请求成功采样 1、5xx/网络错误采样 0；健康检查不得调用本方法（不伪造成功样本）。
+// 真实 Direct 请求成功采样 1、部署故障/5xx/网络错误采样 0；健康检查不采样。
 // 未初始化时以 0.5 中性值起步，避免新后端被误判。
 func (b *DirectBackend) UpdateReliability(sample float64) {
 	if sample < 0 {
@@ -125,8 +130,9 @@ func (b *DirectBackend) UpdateReliability(sample float64) {
 		sample = 1
 	}
 	const alpha = 0.2
+	field := &b.state().ReliabilityEMA
 	for {
-		old := atomic.LoadUint64(&b.ReliabilityEMA)
+		old := atomic.LoadUint64(field)
 		var prev float64
 		if old == 0 {
 			prev = 0.5 // 中性值
@@ -134,7 +140,7 @@ func (b *DirectBackend) UpdateReliability(sample float64) {
 			prev = math.Float64frombits(old)
 		}
 		next := alpha*sample + (1-alpha)*prev
-		if atomic.CompareAndSwapUint64(&b.ReliabilityEMA, old, math.Float64bits(next)) {
+		if atomic.CompareAndSwapUint64(field, old, math.Float64bits(next)) {
 			return
 		}
 	}
@@ -142,7 +148,7 @@ func (b *DirectBackend) UpdateReliability(sample float64) {
 
 // GetReliabilityEMA 返回当前可靠性 EMA；未初始化返回 0.5 中性值。
 func (b *DirectBackend) GetReliabilityEMA() float64 {
-	old := atomic.LoadUint64(&b.ReliabilityEMA)
+	old := atomic.LoadUint64(&b.state().ReliabilityEMA)
 	if old == 0 {
 		return 0.5
 	}
@@ -269,19 +275,19 @@ func (b *DirectBackend) tryReserve() bool {
 }
 
 func (b *DirectBackend) IncrFailures() {
-	atomic.AddInt32(&b.RecentFailures, 1)
+	atomic.AddInt32(&b.state().RecentFailures, 1)
 	// Direct 冷却始终开启（不受 LB_COOLDOWN_ENABLED 开关限制）：
 	// 无 P0 前置时也需要故障隔离。
 	b.TripCooldown()
 }
 
 func (b *DirectBackend) ResetFailures() {
-	atomic.StoreInt32(&b.RecentFailures, 0)
+	atomic.StoreInt32(&b.state().RecentFailures, 0)
 	b.ClearCooldown()
 }
 
 func (b *DirectBackend) GetFailures() int32 {
-	return atomic.LoadInt32(&b.RecentFailures)
+	return atomic.LoadInt32(&b.state().RecentFailures)
 }
 
 // TripCooldown 按 RecentFailures 指数退避设置冷却：base × 2^(failures-1)，上限 max。
@@ -303,16 +309,16 @@ func (b *DirectBackend) TripCooldown() {
 	if n > 30 || d > max || d <= 0 {
 		d = max
 	}
-	atomic.StoreInt64(&b.CooldownUntil, time.Now().Add(d).UnixNano())
+	atomic.StoreInt64(&b.state().CooldownUntil, time.Now().Add(d).UnixNano())
 }
 
 func (b *DirectBackend) InCooldown() bool {
-	u := atomic.LoadInt64(&b.CooldownUntil)
+	u := atomic.LoadInt64(&b.state().CooldownUntil)
 	return u != 0 && time.Now().UnixNano() < u
 }
 
 func (b *DirectBackend) ClearCooldown() {
-	atomic.StoreInt64(&b.CooldownUntil, 0)
+	atomic.StoreInt64(&b.state().CooldownUntil, 0)
 }
 
 // SetLatencyEMA 更新健康检查 RTT 的 EMA 平滑值（alpha 复用 LBEMAAplha）。
@@ -321,18 +327,18 @@ func (b *DirectBackend) SetLatencyEMA(ms float64) {
 	if alpha <= 0 || alpha > 1 {
 		alpha = 0.3
 	}
-	prev := math.Float64frombits(atomic.LoadUint64(&b.LatencyEMA))
+	prev := b.GetLatencyEMA()
 	var next float64
 	if prev == 0 {
 		next = ms
 	} else {
 		next = alpha*ms + (1-alpha)*prev
 	}
-	atomic.StoreUint64(&b.LatencyEMA, math.Float64bits(next))
+	atomic.StoreUint64(&b.state().LatencyEMA, math.Float64bits(next))
 }
 
 func (b *DirectBackend) GetLatencyEMA() float64 {
-	return math.Float64frombits(atomic.LoadUint64(&b.LatencyEMA))
+	return math.Float64frombits(atomic.LoadUint64(&b.state().LatencyEMA))
 }
 
 func (b *DirectBackend) SetHealthy(ok bool) {
@@ -340,11 +346,11 @@ func (b *DirectBackend) SetHealthy(ok bool) {
 	if ok {
 		v = 1
 	}
-	atomic.StoreInt32(&b.Healthy, v)
+	atomic.StoreInt32(&b.state().Healthy, v)
 }
 
 func (b *DirectBackend) IsHealthy() bool {
-	return atomic.LoadInt32(&b.Healthy) == 1
+	return atomic.LoadInt32(&b.state().Healthy) == 1
 }
 
 func (b *DirectBackend) modelOffer(model string) (ChatPrice, public.ChatFormats, bool) {

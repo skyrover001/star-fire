@@ -311,34 +311,6 @@ func isClientRequestError(content interface{}) bool {
 	return false
 }
 
-// isModelNotFound 判断上游错误是否为「模型不存在」，此类错误应返回 404 not_found_error。
-func isModelNotFound(content interface{}) bool {
-	msg := ""
-	switch v := content.(type) {
-	case string:
-		msg = v
-	case error:
-		msg = v.Error()
-	default:
-		msg = fmt.Sprintf("%v", v)
-	}
-	lower := strings.ToLower(msg)
-	markers := []string{
-		"model not found",
-		"invalid model",
-		"model_not_found",
-		"status code: 404",
-		"status: 404",
-		"api error: status=404",
-	}
-	for _, marker := range markers {
-		if strings.Contains(lower, marker) {
-			return true
-		}
-	}
-	return false
-}
-
 func rememberNodeAffinity(c *gin.Context, server *models.Server, key, clientID string, hit bool) {
 	if server.Affinity == nil {
 		return

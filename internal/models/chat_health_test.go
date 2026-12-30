@@ -141,6 +141,70 @@ func TestFailoverProbeReleaseAndFailure(t *testing.T) {
 	}
 }
 
+func TestFailoverDiscoveryDuringRefresh(t *testing.T) {
+	s := &Server{DirectBackendDB: newTestDirectBackendDB(t)}
+	b := testBackend("A", 0, 1, "M")
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if err := s.LoadDirectBackends(); err != nil {
+			t.Error(err)
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer up.Close()
+	b.BaseURL = up.URL
+	if err := s.DirectBackendDB.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.LoadDirectBackends(); err != nil {
+		t.Fatal(err)
+	}
+	old := registryBackend(t, s, "A")
+	s.directHealthCheckOnce(2 * time.Second)
+	live := registryBackend(t, s, "A")
+	if live == old || live.IsHealthy() || s.GetAllModels()[0].Direct.Healthy != 0 {
+		t.Fatal("registry refresh lost the in-flight discovery failure")
+	}
+	b.APIKey = "rotated"
+	if err := s.DirectBackendDB.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.LoadDirectBackends(); err != nil {
+		t.Fatal(err)
+	}
+	old.SetHealthy(false)
+	old.IncrFailures()
+	stale, _ := old.ChatCandidate("M")
+	route, _ := stale.Scope("route", "M")
+	if err := s.CoolChat(t.Context(), route, "deployment_unavailable", time.Now(), time.Time{}, false); err != nil {
+		t.Fatal(err)
+	}
+	if view := s.DirectBackendViews("M")[0]; !view.Healthy || view.InCooldown {
+		t.Fatal("old probe or request affected a new credential generation")
+	}
+}
+
+func TestFailoverMarketplaceRouteCooldown(t *testing.T) {
+	s := &Server{DirectBackendDB: newTestDirectBackendDB(t)}
+	for _, id := range []string{"A", "B"} {
+		if err := s.DirectBackendDB.Save(testBackend(id, 0, 1, "M", "other")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.LoadDirectBackends(); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := registryBackend(t, s, "A").ChatCandidate("M")
+	route, _ := c.Scope("route", "M")
+	if err := s.CoolChat(t.Context(), route, "deployment_unavailable", time.Now(), time.Time{}, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range s.GetAllModels() {
+		if m.Direct.Count != 2 || m.Direct.Healthy != map[string]int{"M": 1, "other": 2}[m.Name] {
+			t.Fatalf("incorrect model isolation for %s: %+v", m.Name, m.Direct)
+		}
+	}
+}
+
 func TestFailoverDiscoveryKeepsInferenceIsolation(t *testing.T) {
 	s, c := chatHealthServer(t)
 	s.DirectBackendDB = NewDirectBackendDB(s.DB)
@@ -166,13 +230,18 @@ func TestFailoverDiscoveryKeepsInferenceIsolation(t *testing.T) {
 	if err := s.CoolChat(ctx, scope, "quota_exhausted", now, now.Add(time.Hour), true); err != nil {
 		t.Fatal(err)
 	}
-	registryBackend(t, s, "A").SetHealthy(false)
+	b := registryBackend(t, s, "A")
+	b.SetHealthy(false)
+	b.IncrFailures()
 	s.directHealthCheckOnce(time.Second)
 	if err := s.LoadDirectBackends(); err != nil {
 		t.Fatal(err)
 	}
 	if polls.Load() != 1 || !registryBackend(t, s, "A").IsHealthy() {
 		t.Fatal("Direct endpoint failed to recover through /models and inventory reload")
+	}
+	if live := registryBackend(t, s, "A"); !live.InCooldown() || live.GetFailures() != 1 {
+		t.Fatal("discovery reset the inference cooldown")
 	}
 	if ok, _, err := s.AdmitChat(ctx, c, "M", now, true, time.Minute); err != nil || ok {
 		t.Fatalf("discovery reopened inference quota: admitted=%t, err=%v", ok, err)

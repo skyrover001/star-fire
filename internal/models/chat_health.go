@@ -328,6 +328,8 @@ func chatBackoff(reason string, durable bool) (time.Duration, time.Duration) {
 		return 15 * time.Minute, 6 * time.Hour
 	}
 	switch reason {
+	case "deployment_unavailable":
+		return 5 * time.Second, 5 * time.Minute
 	case "rate_limited", "credential_invalid", "balance_exhausted", "account_locked", "quota_exhausted":
 		return time.Second, 30 * time.Second
 	default:

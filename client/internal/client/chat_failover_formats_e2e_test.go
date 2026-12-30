@@ -672,6 +672,77 @@ func TestFailoverE2EFormatEligibility(t *testing.T) {
 	}
 }
 
+func TestFailoverE2EDeploymentMigration(t *testing.T) {
+	const req = `{"model":"M","input":"hello","stream":true,"store":false,"tools":[{"type":"function","name":"lookup"},{"type":"custom","name":"apply_patch"},{"type":"namespace","name":"collaboration"},{"type":"tool_search","execution":"client"},{"type":"web_search"}]}`
+	for _, mode := range []string{"off", "shadow", "enforce"} {
+		for _, pair := range [][2]string{{"direct", "direct"}, {"personal", "direct"}, {"direct", "personal"}, {"personal", "personal"}} {
+			t.Run(mode+"/"+pair[0]+"-to-"+pair[1], func(t *testing.T) {
+				f := newFailoverFixture(t)
+				gwconfig.Config.ChatFailoverMode = mode
+				f.backend(pair[0], "A", quoteA, chatHTTPError(404, "404 page not found", ""), "openai")
+				winner := f.backend(pair[1], "B", quoteB, formatSuccess("openai"), "responses", "openai")
+				clear(gwconfig.Config.ChatFailoverBindings)
+				assertAnswer(t, "responses", true, f.post("responses", req, 200))
+				f.waitHandlers(1)
+				f.sequence("A", "B")
+				for _, body := range f.bodies {
+					if !bytes.Contains(body, []byte(`"apply_patch"`)) || !bytes.Contains(body, []byte(`"lookup"`)) || bytes.Contains(body, []byte(`"web_search"`)) || bytes.Contains(body, []byte(`"namespace"`)) || bytes.Contains(body, []byte(`"tool_search"`)) {
+						t.Fatalf("fallback changed the converted tool set: %s", body)
+					}
+				}
+				f.expectLedger("", mode == "enforce", chatBill{winner, quoteB, 1})
+				f.released()
+			})
+		}
+	}
+}
+
+func TestFailoverE2EDeploymentBoundaries(t *testing.T) {
+	const path = "responses"
+	for _, mode := range []string{"off", "enforce"} {
+		t.Run(mode+"/native-hosted", func(t *testing.T) {
+			f := newFailoverFixture(t)
+			gwconfig.Config.ChatFailoverMode = mode
+			f.backend("direct", "A", quoteA, chatHTTPError(404, "", ""), "responses")
+			f.backend("direct", "B", quoteB, formatSuccess("openai"), "openai")
+			status := 503
+			if mode == "enforce" {
+				status = 502
+			}
+			f.post(path, `{"model":"M","input":"hi","tools":[{"type":"web_search"}]}`, status)
+			f.sequence("A")
+			f.expectBills()
+			f.released()
+		})
+		for _, kind := range []string{"direct", "personal"} {
+			t.Run(mode+"/resource/"+kind, func(t *testing.T) {
+				f := newFailoverFixture(t)
+				gwconfig.Config.ChatFailoverMode = mode
+				const missing = `{"error":{"code":"file_not_found","type":"not_found_error"}}`
+				f.backend(kind, "A", quoteA, chatHTTPError(404, missing, ""))
+				f.backend("direct", "B", quoteB, chatSuccess)
+				got := f.post(path, requestBody(path, false), 404)
+				if mode == "off" && kind == "direct" && got != missing {
+					t.Fatalf("legacy resource error was not preserved: %s", got)
+				}
+				f.sequence("A")
+				f.expectBills()
+				f.released()
+			})
+		}
+	}
+	t.Run("exhausted", func(t *testing.T) {
+		f := newFailoverFixture(t)
+		f.backend("direct", "A", quoteA, chatHTTPError(404, "", ""))
+		f.backend("direct", "B", quoteB, chatHTTPError(404, `{"error":{"code":"model_not_found"}}`, ""))
+		assertPublicError(t, f.post(path, requestBody(path, false), 503), path, "no_available_backend")
+		f.post(path, requestBody(path, false), 503)
+		f.sequence("A", "B")
+		f.expectBills()
+		f.released()
+	})
+}
+
 func TestFailoverE2EFormatMigration(t *testing.T) {
 	for _, kind := range []string{"direct", "personal"} {
 		for _, mode := range []string{"off", "shadow", "enforce"} {

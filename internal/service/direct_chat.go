@@ -70,6 +70,9 @@ func (p *chatPlan) serveLegacy(c *gin.Context, s *models.Server) {
 		hit := target != nil && affinity != nil && target.Node == affinity
 		affinity = nil
 		if err == errChatConversion {
+			if attempts > 0 {
+				continue
+			}
 			p.writeConversionError(c)
 			return
 		}
@@ -93,7 +96,7 @@ func (p *chatPlan) serveLegacy(c *gin.Context, s *models.Server) {
 			continue
 		}
 		attempts++
-		if !p.replay || attempts >= public.MAX_CHAT_RETRY || time.Until(launchEnd) <= backoff(attempts-1) {
+		if !p.prepareRetry(target.Format) || attempts >= public.MAX_CHAT_RETRY || time.Until(launchEnd) <= backoff(attempts-1) {
 			break
 		}
 		select {
@@ -201,7 +204,7 @@ func (x *chatExchange) finishLegacy(c *gin.Context, s *models.Server, hit bool, 
 		writeAPIError(c, http.StatusInternalServerError, x.plan.userFormat == public.FormatAnthropic, "adapter_error", "Failed to build upstream request.")
 		return true
 	}
-	if !local && res.dispatched {
+	if !local && res.dispatched && !res.failure.requestOnly {
 		if b != nil {
 			b.IncrFailures()
 			b.UpdateReliability(0)

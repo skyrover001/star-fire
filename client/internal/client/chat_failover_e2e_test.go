@@ -1157,6 +1157,36 @@ func TestUnifiedAffinityHandoff(t *testing.T) {
 	}
 }
 
+func TestUnifiedAffinityDeploymentHandoff(t *testing.T) {
+	f := newAffinityFixture(t)
+	gwconfig.Config.ChatFailoverWait = false
+	var calls atomic.Int32
+	a := f.backend("direct", "A", quoteA, func(w http.ResponseWriter, r *http.Request, stream bool) {
+		if calls.Add(1) == 2 {
+			chatHTTPError(http.StatusNotFound, "not found", "")(w, r, stream)
+			return
+		}
+		chatSuccess(w, r, stream)
+	})
+	const path = "chat/completions"
+	const body = `{"model":"M","prompt_cache_key":"codex-thread","messages":[{"role":"user","content":"hello"}],"max_tokens":32}`
+	post := func(turn int) {
+		t.Helper()
+		assertAnswer(t, path, false, f.post(path, body, http.StatusOK))
+		f.waitHandlers(turn)
+	}
+	post(1)
+	b := f.backend("direct", "B", quoteB, chatSuccess)
+	post(2)
+	post(3)
+	f.sequence("A", "A", "B", "B")
+	f.expectBills(chatBill{a, quoteA, 1}, chatBill{b, quoteB, 2})
+	if got := f.s.Affinity.Stats(); got != (models.AffinityStats{Hits: 2, TemporaryFallbacks: 2}) {
+		t.Fatalf("failed pinned route did not hand off smoothly: %+v", got)
+	}
+	f.released()
+}
+
 func TestUnifiedAffinityAcrossTurns(t *testing.T) {
 	f := newAffinityFixture(t)
 	f.backend("personal", "A", quoteA, chatSuccess)

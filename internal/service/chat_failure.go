@@ -167,7 +167,12 @@ func classifyChatError(info *public.UpstreamErrorInfo, provider string, now time
 	if event && has("authentication_failed", "authentication_error", "billing_error") {
 		return transient("upstream_account")
 	}
-	if (status == 403 || status == 404 || event) && has("model_not_found", "model_access_denied") {
+	if (status == 403 || status == 404 || event) && has("model_not_found", "model_access_denied", "deployment_not_found", "DeploymentNotFound", "endpoint_not_found", "route_not_found") {
+		return transient("deployment_unavailable")
+	}
+	// The gateway already matched a registered model. A bare inference 404
+	// usually comes from a missing endpoint, unlike a named request resource.
+	if info.IsGenericNotFound() {
 		return transient("deployment_unavailable")
 	}
 	if status >= 400 && status < 500 || event && has("invalid_request_error", "invalid_request", "context_length_exceeded") {
@@ -206,6 +211,15 @@ func nodeFailure(frame nodeResponseFrame, fp string, c models.ChatCandidate, now
 		f.durable = false
 		f.requestOnly = true
 		return f
+	}
+	// Only recognize a standalone legacy diagnosis, not a 404 quoted in a validation error.
+	diagnosis, _, _ := strings.Cut(msg, ":")
+	switch strings.ToLower(strings.TrimSpace(diagnosis)) {
+	case "model not found", "model_not_found", "invalid model", "deployment_not_found":
+		return chatFailure{reason: "deployment_unavailable", scope: "route", requestOnly: true}
+	}
+	if isClientRequestError(msg) {
+		return chatFailure{reason: "invalid_request", status: http.StatusBadRequest}
 	}
 	return chatFailure{reason: "legacy_error", scope: "route", requestOnly: true}
 }
