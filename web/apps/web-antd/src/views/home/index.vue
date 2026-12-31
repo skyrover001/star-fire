@@ -15,7 +15,6 @@ interface ModelMarketStat {
   calls: number;
   client_count: number;
   direct_calls: number;
-  direct_count: number;
   direct_tokens: number;
   model: string;
   personal_calls: number;
@@ -213,11 +212,6 @@ function formatCompact(n = 0) {
   return String(n);
 }
 
-// 直连供给：已注册的直连后端数量
-function directBackendCount(model: MarketplaceModel) {
-  return model.direct?.count ?? getModelStat(model.name)?.direct_count ?? 0;
-}
-
 // 个人供给：贡献该模型的去重用户数（贡献者）
 function personalContributorCount(model: MarketplaceModel) {
   const contributors = new Set<string>();
@@ -226,6 +220,10 @@ function personalContributorCount(model: MarketplaceModel) {
     if (id) contributors.add(id);
   }
   return contributors.size;
+}
+
+function modelOnline(model: MarketplaceModel) {
+  return (model.direct?.healthy ?? 0) > 0 || (model.client_models?.length ?? 0) > 0;
 }
 
 // ---- data loading ----
@@ -1104,7 +1102,7 @@ watch(currentLang, () => {
                   <span class="supply-dot"></span>
                   {{ $t('page.home.directBackend') }}
                   <span class="supply-count" :title="$t('page.home.directBackends')">
-                    {{ directBackendCount(model) }}
+                    {{ model.direct?.healthy ?? 0 }} / {{ model.direct?.count ?? 0 }}
                   </span>
                 </span>
                 <span class="supply-values">
@@ -1140,7 +1138,10 @@ watch(currentLang, () => {
                 </span>
               </div>
             </div>
-            <div class="status"><span class="dot"></span> {{ $t('page.home.online') }}</div>
+            <div class="status" :class="{ offline: !modelOnline(model) }">
+              <span class="dot"></span>
+              {{ $t(modelOnline(model) ? 'page.home.online' : 'page.home.offline') }}
+            </div>
           </div>
           <button
             v-if="homepage.models.length > modelPreviewLimit"
@@ -1453,7 +1454,8 @@ watch(currentLang, () => {
 .model-card .supply-item.personal .supply-values { color: var(--purple); }
 .model-card .supply-item .sv-sep { color: var(--text-muted); font-weight: 400; }
 .model-card .status { display: flex; align-items: center; gap: 6px; font-size: 0.7rem; color: var(--green); margin-top: 2px; }
-.model-card .status .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--green); display: inline-block; }
+.model-card .status.offline { color: var(--text-muted); }
+.model-card .status .dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; display: inline-block; }
 
 /* Client */
 .client-section { background: var(--card); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }

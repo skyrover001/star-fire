@@ -35,6 +35,13 @@ func TestFailoverEvidenceScope(t *testing.T) {
 		{"unknown provider weekly quota", "", 429, "week_allocated_quota_exceeded", "", "quota_exhausted", "quota", true, false, 0},
 		{"policy before credential", "openai", 403, "content_policy_violation", "authentication_error", "policy_rejection", "", false, false, 403},
 		{"deployment access", "openai", 403, "model_access_denied", "", "deployment_unavailable", "route", false, false, 0},
+		{"missing endpoint", "", 404, "", "", "deployment_unavailable", "route", false, false, 0},
+		{"missing deployment", "", 404, "DeploymentNotFound", "", "deployment_unavailable", "route", false, false, 0},
+		{"missing model", "openai", 404, "model_not_found", "invalid_request_error", "deployment_unavailable", "route", false, false, 0},
+		{"missing file", "", 404, "file_not_found", "not_found_error", "invalid_request", "", false, false, 404},
+		{"normalized resource error", "", 404, "resource_not_found", "not_found_error", "invalid_request", "", false, false, 404},
+		{"missing previous response", "", 404, "previous_response_not_found", "", "invalid_request", "", false, false, 404},
+		{"request error", "", 404, "", "invalid_request_error", "invalid_request", "", false, false, 404},
 		{"503 with key code", "deepseek", 503, "invalid_api_key", "", "upstream_unavailable", "route", false, false, 0},
 		{"402 with rate code", "deepseek", 402, "rate_limit_exceeded", "", "conflicting_evidence", "route", false, false, 0},
 		{"429 with contradictory fields", "openai", 429, "rate_limit_exceeded", "credit_balance_exhausted", "conflicting_evidence", "route", false, false, 0},
@@ -86,6 +93,24 @@ func TestFailoverLegacyTransientRequestOnly(t *testing.T) {
 		f := nodeFailure(nodeResponseFrame{Content: content}, "fp", models.ChatCandidate{Key: "A"}, time.Now())
 		if !f.requestOnly || f.durable {
 			t.Errorf("%q: unexpected legacy decision: %+v", msg, f)
+		}
+	}
+}
+
+func TestFailoverLegacyNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		msg    string
+		status int
+	}{
+		{"API error: status=404, body=404 page not found", 0},
+		{"model not found: M", 0},
+		{`responses upstream error 404: {"error":{"code":"file_not_found"}}`, 404},
+		{"invalid request: validation error: status code: 404", 400},
+	} {
+		content, _ := json.Marshal(tc.msg)
+		f := nodeFailure(nodeResponseFrame{Content: content}, "fp", models.ChatCandidate{Key: "A"}, time.Now())
+		if f.status != tc.status || f.durable || tc.status == 0 && (f.reason != "deployment_unavailable" || !f.requestOnly) {
+			t.Errorf("%q: unexpected legacy decision: %+v", tc.msg, f)
 		}
 	}
 }

@@ -41,13 +41,15 @@ func HTTPErrorInfo(status int, header http.Header, body []byte) *UpstreamErrorIn
 		if info == nil {
 			return nil
 		}
+		info.HTTPStatus = status
 	} else {
-		info = &UpstreamErrorInfo{Version: 1, Origin: OriginUpstreamHTTP}
+		info = &UpstreamErrorInfo{Version: 1, Origin: OriginUpstreamHTTP, HTTPStatus: status}
 		if envelope := decodeErrorEnvelope(body); envelope != nil {
 			envelope.details(info)
+		} else if status == http.StatusNotFound && len(body) <= 64 {
+			info.noteNotFoundMessage(string(body))
 		}
 	}
-	info.HTTPStatus = status
 	info.RetryAfter = retryAfter(header.Values("Retry-After"))
 	// Anthropic documents these headers as RFC3339 instants. A reset for a
 	// bucket with remaining capacity is not evidence of a recovery deadline.
@@ -187,11 +189,35 @@ func (e *errorEnvelope) details(info *UpstreamErrorInfo) {
 	if _, err := strconv.ParseInt(string(f.Code), 10, 64); err == nil {
 		info.Code = string(f.Code)
 	}
+	if info.IsGenericNotFound() {
+		info.noteNotFoundMessage(f.Message.text())
+	}
 	// Some Coding Plan endpoints return the same generic code for each quota.
 	// Keep the exact message evidence separate so a conflicting vendor code survives.
 	switch message := f.Message.text(); message {
 	case "hour allocated quota exceeded", "week allocated quota exceeded", "month allocated quota exceeded", "concurrency allocated quota exceeded":
 		info.QuotaBucket = strings.TrimSuffix(message, " allocated quota exceeded")
+	}
+}
+
+// IsGenericNotFound reports whether an HTTP 404 lacks a more specific code or type.
+func (info *UpstreamErrorInfo) IsGenericNotFound() bool {
+	return info.HTTPStatus == http.StatusNotFound && genericNotFoundCode(info.Code) && genericNotFoundCode(info.ErrorType)
+}
+
+func (info *UpstreamErrorInfo) noteNotFoundMessage(message string) {
+	switch strings.ToLower(strings.TrimSpace(message)) {
+	case "file not found", "previous response not found", "response not found":
+		info.Code = "resource_not_found"
+	}
+}
+
+func genericNotFoundCode(value string) bool {
+	switch strings.ToLower(value) {
+	case "", "404", "error", "not_found", "not_found_error", "notfound":
+		return true
+	default:
+		return false
 	}
 }
 

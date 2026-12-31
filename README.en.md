@@ -26,18 +26,16 @@ MaaS-layer Personal Computing Power Service Platform
 
 ## Key Features
 
-Star-fire provides a rich set of features:
-
-1. One-click connection of local LLMs to the star-fire cloud service, offering OpenAI chat, responses, and Anthropic messages standard LLM API services to all registered users
-2. Automatic discovery and real-time registration of inference engines and models; supports proxy mode for forwarding model services, stable direct backends, and simultaneous routing to direct backends and contributors
-3. Model-level load balancing with streaming chat support
-4. User login, registration, token management, contributor membership, and user membership tier settings
-5. Token-based billing per user, model, and conversation
-6. Multimodal model support (image-to-text)\Embedding model support
-7. Model marketplace: users can browse and select their preferred models
-8. Revenue statistics: users can view earnings from shared models
-9. Usage statistics: users can track their own model usage
-10. Contributors can set prices for their shared models; users can set price caps; the platform automatically selects the optimal server and provides affinity and prefix-cache-hit intelligent routing
+1. Connect local models to Star Fire in one click and serve registered users through the OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages APIs.
+2. Discover and register inference engines and models automatically, forward requests through proxies, and route requests across Direct backends and contributor (Personal) nodes.
+3. Balance load per model and stream chat responses.
+4. Manage sign-in, registration, tokens, and membership tiers for contributors and users.
+5. Track and bill token usage by user, model, and conversation.
+6. Run multimodal (image-to-text) and embedding models.
+7. Browse and select models in the marketplace.
+8. Track earnings from shared models.
+9. Review personal usage statistics by model.
+10. Contributors set model prices, and users set price caps. The gateway selects eligible backends using session affinity and prefix-cache hit rates.
 
 ## TODO
 
@@ -60,7 +58,9 @@ Run `make install` to compile and install. After completion, you will find execu
 
 1. Run with Go: `go run main.go` (default port 8080)
 2. Build and run: `go build -o server main.go && ./server`
-3. Build and run via Dockerfile
+3. Build and run the Docker image using the Dockerfile.
+
+If several Direct or Personal backends serve the same model, enable [chat failover and session affinity](docs/USER_GUIDE.md#direct-和-personal-聊天故障转移) (guide in Chinese). When a deployment returns a 404, the gateway can retry the same request on another eligible backend. It will not retry after sending output to the caller or when replay is unsafe. The homepage shows Direct counts as **healthy / enabled**.
 
 ### User
 
@@ -91,18 +91,18 @@ Click "Refresh Model List" to rediscover models. Both modes share the "Run Log" 
 
 Click the close button of the main window and choose "Yes" to minimize and keep the service running. On Windows, you can restore it from the tray menu via "Show Window"; if the system does not show a tray icon, restore it from the taskbar. Choosing "No" stops the service and exits, and "Cancel" keeps the window open.
 
-**CLI Mode:**
+**Command-line client**
 
-1. Download the client or compile locally: `make client` (files are in `build/client`)
-2. Go to the Model Marketplace page, click "Register to Star Fire", and obtain a registration token
-3. Register the client:
+1. Download the client or run `make client` to build it in `build/client`.
+2. On the Model Marketplace page, click **Register to Star Fire** to obtain a registration token.
+3. Replace `HOST` and `TOKEN` with the server address and registration token, then register the client:
 
-    - **Windows:** `starfire.exe -host (host) -token {register token} -config ./config.json`
-    - **macOS:** `starfire -host (host) -token {register token} -config ./config.json`
-    - **Linux:** `./starfire -host (host) -token {register token} -config ./config.json`
+   - **Windows:** `starfire.exe -host HOST -token TOKEN -config ./config.json`
+   - **macOS:** `starfire -host HOST -token TOKEN -config ./config.json`
+   - **Linux:** `./starfire -host HOST -token TOKEN -config ./config.json`
 
-4. Run models locally with ollama, or proxy third-party models in proxy mode; the client automatically pushes model info to the server, prepares to serve, and earns real-time revenue
-5. Check the Revenue page to view earnings from all your shared models
+4. Run models locally with Ollama or proxy third-party models. The client automatically publishes the models to the server and reports earnings in real time.
+5. Check the Revenue page to see earnings from all your shared models.
 
 **Per-model pricing via configuration file**
 

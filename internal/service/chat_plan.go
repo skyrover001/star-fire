@@ -72,6 +72,8 @@ type chatPlan struct {
 	observed          models.AffinityEntry
 	selection         models.ChatSelection
 	replay, translate bool
+	replayChat        bool
+	retryChatOnly     bool
 	mediaToolResult   bool
 	orderedSystem     bool
 	conversionParam   string
@@ -203,6 +205,13 @@ func (p *chatPlan) prepare() error {
 			block(key, "expected nonempty stop sequences")
 		}
 	}
+	if slices.ContainsFunc(p.canonical.Tools, func(t public.CanonicalTool) bool { return t.Type != "function" }) {
+		// On the Chat wire, optional hosted tools are absent and custom
+		// declarations become caller-executed functions. Native is still unsafe.
+		p.replayChat = p.replay && p.translate && p.userFormat == public.FormatResponses &&
+			p.converted != nil && len(p.converted.Tools) < len(p.canonical.Tools)
+		p.replay = false
+	}
 	for _, k := range []string{"routing", "max_latency_ms", "min_stability", "raw_body"} {
 		delete(fields, k)
 	}
@@ -263,9 +272,6 @@ func (p *chatPlan) normalizeToolControls(fields map[string]json.RawMessage) stri
 
 func (p *chatPlan) prepareTools() (string, string) {
 	tools := p.canonical.Tools
-	if slices.ContainsFunc(tools, func(t public.CanonicalTool) bool { return t.Type != "function" }) {
-		p.replay = false
-	}
 	if !p.translate {
 		return "", ""
 	}
@@ -515,6 +521,18 @@ func (p *chatPlan) encryptedHistoryFormats() public.ChatFormats {
 	return formats
 }
 
+// Never reintroduce hosted operations that were stripped from a dispatched request.
+func (p *chatPlan) prepareRetry(sent string) bool {
+	if p.replay {
+		return true
+	}
+	if p.replayChat && sent == public.FormatOpenAI {
+		p.retryChatOnly = true
+		return true
+	}
+	return false
+}
+
 func (p *chatPlan) selectFormat(c models.ChatCandidate) (models.ChatCandidate, bool) {
 	formats := c.Formats
 	if formats[0] == "" {
@@ -610,6 +628,9 @@ func (p *chatPlan) formatRestriction(target string) (string, string) {
 }
 
 func (p *chatPlan) supportsFormat(target string) bool {
+	if p.retryChatOnly && target != public.FormatOpenAI {
+		return false
+	}
 	if target != p.userFormat {
 		if !p.translate {
 			return false

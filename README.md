@@ -60,6 +60,7 @@ make install 进行编译安装，完成后，可在build目录下找到server�
 2. 编译后运行：go build -o server main.go & ./server
 3. 使用dockerfile 进行build->run
 
+同一模型有多个 Direct 或 Personal 后端时，可开启[聊天故障转移与会话亲和](docs/USER_GUIDE.md#direct-和-personal-聊天故障转移)。部署类 404 等故障发生时，网关可在同一请求内改选合格后端；已向调用方输出内容或不能安全重放时不会重试。首页的直连数量显示为「健康数 / 已启用总数」。
 
 ### user端
 

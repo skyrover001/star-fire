@@ -26,6 +26,14 @@ func TestUpstreamErrorEvidence(t *testing.T) {
 		{"other fields do not hide errors", `{"response":false,"type":{},"error":{"code":"rate_limit_exceeded"}}`, 200, OriginUpstreamEvent, "rate_limit_exceeded", ""},
 		{"unsafe fields", `{"error":{"code":"sk-test-secret","type":"private prompt\nhttps://example.test"},"route_id":"fake","origin":"node","http_status":402,"retry_after":"800"}`, 200, OriginUpstreamEvent, "", ""},
 		{"large identifier", `{"error":{"code":"` + strings.Repeat("a", 65) + `","message":"private prompt"}}`, 503, OriginUpstreamHTTP, "", ""},
+		{"plain resource 404", "File not found\n", 404, OriginUpstreamHTTP, "resource_not_found", ""},
+		{"plain endpoint 404", "404 page not found\n", 404, OriginUpstreamHTTP, "", ""},
+		{"resource message file 404", `{"error":{"message":"File not found"}}`, 404, OriginUpstreamHTTP, "resource_not_found", ""},
+		{"resource message previous response 404", `{"error":{"message":"Previous response not found"}}`, 404, OriginUpstreamHTTP, "resource_not_found", ""},
+		{"unknown 404 remains generic", `{"error":{"message":"No deployment is configured"}}`, 404, OriginUpstreamHTTP, "", ""},
+		{"explicit model 404 preserved", `{"error":{"code":"model_not_found","message":"Model not found"}}`, 404, OriginUpstreamHTTP, "model_not_found", ""},
+		{"invalid request type prevents resource inference", `{"error":{"type":"invalid_request_error","message":"File not found"}}`, 404, OriginUpstreamHTTP, "", "invalid_request_error"},
+		{"explicit resource not found code", `{"error":{"code":"file_not_found"}}`, 404, OriginUpstreamHTTP, "file_not_found", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := []byte(tc.body)
