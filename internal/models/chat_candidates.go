@@ -651,5 +651,9 @@ func (c ChatCandidate) Scope(kind, model string) (string, bool) {
 	if ref != "" && b.Provider != "" && b.Domain != "" {
 		return chatScopeKey(kind, b.Domain, strings.ToLower(b.Provider), ref, version, partition), true
 	}
+	// Local route failures belong to the endpoint that actually handled the request.
+	if c.Direct != nil && c.Direct.affinityGeneration != "" {
+		return chatScopeKey("route", c.Key, model, c.Direct.affinityGeneration), false
+	}
 	return chatScopeKey("route", c.Key, model), false
 }

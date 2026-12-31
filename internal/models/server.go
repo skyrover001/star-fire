@@ -1099,8 +1099,14 @@ func (s *Server) DirectBackendViews(model string) []DirectBackendView {
 	backends := append([]*DirectBackend(nil), s.directBackends[model]...)
 	s.directBackendsMu.RUnlock()
 	views := make([]DirectBackendView, 0, len(backends))
+	now := time.Now()
 	for _, backend := range backends {
-		quote, formats, priced := backend.modelOffer(model)
+		candidate, priced := backend.ChatCandidate(model)
+		quote, formats := candidate.Quote, candidate.Formats
+		route, _ := candidate.Scope("route", model)
+		s.ChatHealth.mu.RLock()
+		isolated := cooling(s.ChatHealth.local[route], now)
+		s.ChatHealth.mu.RUnlock()
 		maxConns := backend.MaxConns
 		if maxConns <= 0 {
 			maxConns = 1
@@ -1108,9 +1114,9 @@ func (s *Server) DirectBackendViews(model string) []DirectBackendView {
 		views = append(views, DirectBackendView{
 			ID: backend.ID, Name: backend.Name, Format: formats[0], Formats: formats, Priority: backend.Priority,
 			IPPM: quote.IPPM, OPPM: quote.OPPM, CIPPM: quote.CIPPM, Priced: priced,
-			Healthy: backend.IsHealthy(), InCooldown: backend.InCooldown(), ActiveConns: backend.GetActive(), MaxConns: maxConns,
-			HealthLatencyMs: backend.GetLatencyEMA(), TTFTMs: math.Float64frombits(atomic.LoadUint64(&backend.TTFTEMA)),
-			ResponseLatencyMs: math.Float64frombits(atomic.LoadUint64(&backend.ResponseEMA)),
+			Healthy: backend.IsHealthy(), InCooldown: backend.InCooldown() || isolated, ActiveConns: backend.GetActive(), MaxConns: maxConns,
+			HealthLatencyMs: backend.GetLatencyEMA(), TTFTMs: backend.GetTTFTEMA(),
+			ResponseLatencyMs: backend.GetResponseEMA(),
 			ReliabilityEMA:    backend.GetReliabilityEMA(), CacheHitEMA: backend.GetCacheHitEMA(), RecentFailures: backend.GetFailures(),
 		})
 	}
@@ -1263,24 +1269,13 @@ func (s *Server) LoadDirectBackends() error {
 			s.directPools[b.ID] = new(int32)
 		}
 		b.activePool = s.directPools[b.ID]
-		if old := previous[b.ID]; old != nil {
-			atomic.StoreInt32(&b.RecentFailures, old.GetFailures())
-			atomic.StoreInt64(&b.CooldownUntil, atomic.LoadInt64(&old.CooldownUntil))
-			atomic.StoreUint64(&b.LatencyEMA, atomic.LoadUint64(&old.LatencyEMA))
-			atomic.StoreInt32(&b.Healthy, atomic.LoadInt32(&old.Healthy))
-			if b.BaseURL == old.BaseURL && b.APIKey == old.APIKey {
-				b.affinityGeneration = old.affinityGeneration
-				b.cachePool = old.cacheCounter()
-			}
-			atomic.StoreUint64(&b.ReliabilityEMA, atomic.LoadUint64(&old.ReliabilityEMA))
-			atomic.StoreUint64(&b.TTFTEMA, atomic.LoadUint64(&old.TTFTEMA))
-			atomic.StoreUint64(&b.ResponseEMA, atomic.LoadUint64(&old.ResponseEMA))
+		if old := previous[b.ID]; old != nil && b.BaseURL == old.BaseURL && b.APIKey == old.APIKey {
+			b.affinityGeneration = old.affinityGeneration
+			b.runtime = old.state()
 		} else {
-			b.SetHealthy(true) // 初始乐观，健康检查会纠正
-		}
-		if b.affinityGeneration == "" {
 			b.affinityGeneration = uuid.NewString()
-			b.cachePool = new(cacheHitEMA)
+			b.runtime = new(directRuntime)
+			b.SetHealthy(true) // 初始乐观，健康检查会纠正
 		}
 		for _, mod := range b.Models {
 			if mod == nil || mod.Name == "" {
@@ -1379,7 +1374,7 @@ func (s *Server) pickDirect(p ChatSelection, exclude map[string]bool) *DirectBac
 			continue
 		case b.InCooldown():
 			reasons = append(reasons, fmt.Sprintf("%s:cooldown-until-%s(failures=%d)",
-				b.ID, time.Unix(0, atomic.LoadInt64(&b.CooldownUntil)).Format("15:04:05"), b.GetFailures()))
+				b.ID, time.Unix(0, atomic.LoadInt64(&b.state().CooldownUntil)).Format("15:04:05"), b.GetFailures()))
 			continue
 		}
 		maxc := b.MaxConns
@@ -1557,7 +1552,7 @@ func (s *Server) pickCheapest(p ChatSelection, exclude map[string]bool, affinity
 
 // runDirectHealthCheck 每 30s GET {BaseURL}/models（Bearer APIKey），5s 超时。
 // 成功：SetHealthy(true) + SetLatencyEMA(rtt)；失败：SetHealthy(false)。
-// 连续 3 次失败打 WARN 日志（一次性，不刷屏）。
+// 发现接口恢复不代表推理恢复，不能清除真实请求触发的冷却。
 func (s *Server) runDirectHealthCheck() {
 	const interval = 30 * time.Second
 	const timeout = 5 * time.Second
@@ -1604,7 +1599,6 @@ func (s *Server) directHealthCheckOnce(timeout time.Duration) {
 			}
 			b.SetHealthy(true)
 			b.SetLatencyEMA(float64(time.Since(start).Milliseconds()))
-			b.ResetFailures()
 		} else {
 			log.Printf("[health] direct %s: GET %s → status %d in %dms → unhealthy", b.ID, url, resp.StatusCode, time.Since(start).Milliseconds())
 			b.SetHealthy(false)

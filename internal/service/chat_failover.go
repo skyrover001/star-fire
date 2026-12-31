@@ -200,7 +200,7 @@ next:
 			continue
 		}
 		initial, ok := r.allowed[b.Key]
-		if !ok || initial.Node != b.Node {
+		if !ok || initial.Node != b.Node || len(r.excluded) > 0 && !r.plan.supports(b) {
 			continue
 		}
 		// A Direct price refresh can be re-ranked. A changed endpoint or credential
@@ -349,7 +349,7 @@ func (r *chatRetry) serve(c *gin.Context) {
 			}
 			// Scoped isolation owns the retry deadline. Only infrastructure failures
 			// contribute to endpoint quality, without tripping a second cooldown.
-			if b.Direct != nil && res.dispatched && (f.reason == "transport" || f.reason == "upstream_unavailable" || f.reason == "protocol") {
+			if b.Direct != nil && res.dispatched && (f.reason == "transport" || f.reason == "upstream_unavailable" || f.reason == "deployment_unavailable" || f.reason == "protocol") {
 				b.Direct.UpdateReliability(0)
 			}
 			scope, trusted := b.Scope(f.scope, model)
@@ -371,7 +371,7 @@ func (r *chatRetry) serve(c *gin.Context) {
 			writeAPIError(c, f.status, anthropic, f.reason, http.StatusText(f.status))
 			return
 		}
-		if !p.replay && res.dispatched {
+		if res.dispatched && !p.prepareRetry(b.Format) {
 			writeAPIError(c, 502, anthropic, "upstream_result_unknown", "The upstream result could not be confirmed.")
 			return
 		}
